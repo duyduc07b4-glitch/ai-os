@@ -2,7 +2,6 @@
 // Điểm lắp ráp (composition root): nơi duy nhất nối ui -> domain -> infra.
 // Đọc cấu hình cổng chính sách từ <data>/config.json nếu có (không có thì
 // dùng cấu hình mặc định trong domain), dựng nhân, rồi giao cho CLI.
-import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Kernel } from "./domain/kernel.js";
 import { defaultPolicyConfig, type PolicyConfig } from "./domain/policy.js";
@@ -10,7 +9,9 @@ import {
   AgentWorker,
   type AgentWorkerConfig,
 } from "./infra/agentWorker.js";
+import { ConfigFileError, readConfigFile } from "./infra/configFile.js";
 import { FileArtifactInventory } from "./infra/fileArtifactInventory.js";
+import { FileDataLock } from "./infra/fileDataLock.js";
 import {
   FileWorktreeApplier,
   FileWorktreeInventory,
@@ -56,38 +57,63 @@ interface LoadedConfig {
 }
 
 async function loadConfig(dataDir: string): Promise<LoadedConfig> {
-  try {
-    const raw = await readFile(join(dataDir, "config.json"), "utf8");
-    const parsed = JSON.parse(raw) as OsConfigFile;
-    const { agentWorker, dashboardToken: rawDashboardToken, ...policyOverrides } =
-      parsed;
-    const dashboardToken =
-      typeof rawDashboardToken === "string" && rawDashboardToken.length > 0
-        ? rawDashboardToken
-        : null;
-    const agentConfig: AgentWorkerConfig | null =
-      agentWorker && typeof agentWorker.command === "string"
-        ? {
-            command: agentWorker.command,
-            args: Array.isArray(agentWorker.args)
-              ? agentWorker.args.filter(
-                  (arg): arg is string => typeof arg === "string",
-                )
-              : [],
-          }
-        : null;
+  const configPath = join(dataDir, "config.json");
+  // File không tồn tại → null → cấu hình mặc định (chuyện bình thường).
+  // File tồn tại mà HỎNG cú pháp → readConfigFile ném ConfigFileError:
+  // lỗi đó KHÔNG được nuốt thành mặc định — nó đi thẳng ra ngoài và
+  // điểm khởi động dừng hẳn kèm thông điệp rõ ràng (xem dưới).
+  const parsedRaw = await readConfigFile(configPath);
+  if (parsedRaw === null) {
     return {
-      policy: { ...defaultPolicyConfig, ...policyOverrides },
-      agentWorker: agentConfig,
-      dashboardToken,
+      policy: defaultPolicyConfig,
+      agentWorker: null,
+      dashboardToken: null,
     };
-  } catch {
-    return { policy: defaultPolicyConfig, agentWorker: null, dashboardToken: null };
   }
+  if (
+    typeof parsedRaw !== "object" ||
+    Array.isArray(parsedRaw)
+  ) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath} phải là một object JSON ({ ... }) — nội dung hiện tại không phải object. Sửa file rồi chạy lại; OS không chạy với cấu hình mặc định khi file cấu hình tồn tại mà sai dạng.`,
+    );
+  }
+  const parsed = parsedRaw as OsConfigFile;
+  const { agentWorker, dashboardToken: rawDashboardToken, ...policyOverrides } =
+    parsed;
+  const dashboardToken =
+    typeof rawDashboardToken === "string" && rawDashboardToken.length > 0
+      ? rawDashboardToken
+      : null;
+  const agentConfig: AgentWorkerConfig | null =
+    agentWorker && typeof agentWorker.command === "string"
+      ? {
+          command: agentWorker.command,
+          args: Array.isArray(agentWorker.args)
+            ? agentWorker.args.filter(
+                (arg): arg is string => typeof arg === "string",
+              )
+            : [],
+        }
+      : null;
+  return {
+    policy: { ...defaultPolicyConfig, ...policyOverrides },
+    agentWorker: agentConfig,
+    dashboardToken,
+  };
 }
 
 const { dataDir, rest } = extractDataDir(process.argv.slice(2));
-const loaded = await loadConfig(dataDir);
+let loaded: LoadedConfig;
+try {
+  loaded = await loadConfig(dataDir);
+} catch (err) {
+  // Cấu hình hỏng là lỗi của NGƯỜI CHẠY phải thấy tận mắt: in thông
+  // điệp rõ ràng (tên file + vị trí lỗi do readConfigFile dựng) và
+  // thoát mã 1 — không khởi động OS trên nền cấu hình sai.
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
 const config = loaded.policy;
 
 // Múi giờ của tiến trình cho LỊCH GIỜ TƯỜNG hằng ngày (--daily): Intl tự
@@ -98,8 +124,15 @@ const osTimeZone =
   Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC";
 
 const hasher = new Sha256Hasher();
+// KHOÁ thư mục dữ liệu: ĐÚNG MỘT thể hiện cho cả tiến trình — nhân
+// giữ nó quanh mọi thao tác sửa trạng thái, nhật ký giữ nó quanh
+// bước đọc-băm-cuối + ghi-thêm (hai nơi dùng chung một thể hiện nên
+// tính lồng nhau của khoá xử lý được việc nhân gọi nhật ký trong lúc
+// đang giữ khoá). Tiến trình ai-os thứ hai trên cùng thư mục dữ liệu
+// sẽ nhận DataDirLockedError rõ ràng thay vì ghi đè lẫn nhau.
+const dataLock = new FileDataLock(join(dataDir, "LOCK"));
 const store = new FileJobStore(join(dataDir, "queue.json"));
-const journal = new FileJournal(join(dataDir, "journal.jsonl"), hasher);
+const journal = new FileJournal(join(dataDir, "journal.jsonl"), hasher, dataLock);
 const stopSignal = new FileStopSignal(join(dataDir, "STOP"));
 
 // Cổng môi trường chạy đã thắt chặt, DÙNG CHUNG cho mọi worker thật:
@@ -136,6 +169,7 @@ const kernel = new Kernel({
   store,
   journal,
   stopSignal,
+  dataLock,
   // Bộ kiểm kê sản phẩm đầu ra trên CÙNG gốc hộp cát mà cổng môi trường
   // cho worker chạy: việc "done" xong là nhân kiểm kê thư mục riêng của
   // nó và lưu danh sách file (kèm mã băm) vào hồ sơ việc.
