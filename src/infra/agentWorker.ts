@@ -1,0 +1,354 @@
+// Bộ chạy worker AGENT — bước v0.2: việc được làm bởi một AGENT NGOÀI
+// (ví dụ một CLI agent) thay vì một lệnh shell thường.
+// Việc loại "agent" mang theo PROMPT trong trường commandLine. Adapter này
+// khởi chạy lệnh agent đã cấu hình (tên lệnh + tham số, đọc từ config.json
+// của OS — KHÔNG gắn cứng nhà cung cấp nào), truyền prompt qua stdin,
+// thu đầu ra có trần kích thước, và áp trần thời gian như worker shell:
+// quá hạn thì tiến trình bị giết. Mã thoát khác 0 → kết quả thất bại,
+// và nhân điều phối áp cơ chế thử lại (maxRetries) như mọi loại việc khác.
+// Việc tới được đây nghĩa là prompt đã qua cổng chính sách.
+//
+// Agent chạy qua CÙNG cổng thắt chặt như worker shell (xem
+// infra/workerEnvironment.ts và infra/shellWorker.ts):
+// - Thư mục làm việc RIÊNG của việc + biến môi trường ĐÃ GỘT — cả hai xin
+//   từ cổng môi trường: agent không thấy bí mật (*KEY*/*TOKEN*/...) của
+//   tiến trình cha, HOME trỏ vào thư mục riêng của việc, và file agent
+//   ghi theo đường TƯƠNG ĐỐI rơi vào hộp của việc. Hệ quả thực tế: agent
+//   nào cần cấu hình/khoá riêng của nó phải tự mang theo (đường dẫn tuyệt
+//   đối hoặc tham số cấu hình), vì $HOME của nó ở đây là hộp cát.
+// - Giới hạn bộ nhớ ảo bằng `ulimit -v` theo cùng cấu hình
+//   workerMemoryLimitMb: cơ chế spawn trực tiếp không có shell để đặt
+//   ulimit, nên khi có trần (> 0) lệnh agent được bọc qua
+//   `sh -c 'ulimit -v <KB>; exec "$@"'` — exec giữ nguyên tiến trình
+//   (cùng PID) nên trần thời gian (AbortSignal) và việc giết khi vượt
+//   trần đầu ra vẫn trúng đúng agent, và tham số đi qua "$@" nên không
+//   bị diễn giải lại bởi shell. Trần <= 0 thì spawn trực tiếp như cũ.
+//   LƯU Ý đã kiểm chứng (xem KET-QUA-CHAY-THAT.md): ulimit -v tính theo
+//   KHÔNG GIAN ĐỊA CHỈ ẢO — agent chạy bằng Node/V8 đặt trước hơn 1GB
+//   địa chỉ ảo nên KHÔNG khởi động nổi dưới trần mặc định 512MB (thoát
+//   133 cả ở trần 1GB; sống ở 4GB). Agent dạng đó cần nâng
+//   workerMemoryLimitMb trong config.json hoặc đặt <= 0 để tắt trần —
+//   đúng cùng lưu ý như việc shell chạy node bên trong.
+// - TẦNG CÁCH LY mức hệ điều hành (tuỳ chọn, qua cổng JobIsolator — xem
+//   infra/isolation.ts): khi được lắp, argv khởi chạy của agent (đã gồm
+//   vỏ ulimit nếu có trần bộ nhớ) được bọc thêm `unshare` ở NGOÀI CÙNG:
+//   agent chạy trong network namespace rỗng (mạng tắt) + mount
+//   namespace riêng như việc shell. Worker agent spawn theo MẢNG tham
+//   số nên tầng cách ly bọc theo đúng mảng đó (JobIsolator.wrapArgv) —
+//   tham số không bị nối chuỗi qua shell. Thứ tự cuối cùng khi có cả
+//   hai lớp: unshare → sh (đặt ulimit) → exec → agent: ulimit áp bên
+//   TRONG namespace cho đúng tiến trình agent (exec giữ nguyên tiến
+//   trình), prompt vẫn truyền qua stdin của tiến trình con trực tiếp
+//   (unshare chuyển tiếp stdin nguyên vẹn xuống agent). Kỷ luật giết
+//   có một khác biệt đã kiểm chứng thật: unshare CHẶN SIGTERM trong
+//   lúc chờ việc con, nên khi lệnh thực sự chạy sau unshare (mức
+//   namespaces/network), trần thời gian + trần đầu ra giết tiến trình
+//   con trực tiếp (unshare) bằng SIGKILL — lúc đó cờ --kill-child mới
+//   kéo đúng agent chết theo ngay; các trường hợp còn lại vẫn SIGTERM
+//   như cũ. Mức cách ly THỰC TẾ được ghi vào kết quả (trường
+//   isolation — nhân ghi tiếp sự kiện job.isolation) và nối dòng
+//   "[cách ly: ...]" vào cuối đầu ra, kể cả khi việc failed. Không lắp
+//   bộ bọc thì worker chạy đúng như trước, kết quả không có trường này.
+// - SỔ CÔNG SỨC: như worker shell — thời lượng đơn điệu + lấy mẫu
+//   CPU/bộ nhớ của cây tiến trình qua /proc (infra/processSampler.ts)
+//   gắn vào kết quả qua metrics + signal ở MỌI nhánh kết thúc, để nhân
+//   ghi vào nhật ký; việc bị giết vì quá trần mang thời lượng thực tới
+//   lúc bị giết.
+import { spawn } from "node:child_process";
+import { performance } from "node:perf_hooks";
+import { formatTimeoutSeconds, type Job } from "../domain/job.js";
+import type {
+  RunMetrics,
+  WorkerResult,
+  WorkerRunner,
+} from "../domain/ports.js";
+import type { JobIsolator } from "./isolation.js";
+import { startProcessSampler } from "./processSampler.js";
+import type {
+  WorkerEnvironment,
+  WorkerLaunchContext,
+} from "./workerEnvironment.js";
+
+/** Cấu hình lệnh agent ngoài — chủ đặt trong config.json, mục "agentWorker". */
+export interface AgentWorkerConfig {
+  /** Tên lệnh agent (tìm theo PATH), ví dụ "my-agent-cli". */
+  command: string;
+  /** Tham số cố định truyền cho lệnh mỗi lần chạy, ví dụ ["run", "--quiet"]. */
+  args: string[];
+}
+
+export interface AgentWorkerOptions {
+  /** Cổng chuẩn bị môi trường chạy đã thắt chặt (thư mục riêng + env đã gột). */
+  environment: WorkerEnvironment;
+  /**
+   * Giới hạn bộ nhớ ảo cho tiến trình agent (MB), thi hành bằng
+   * `ulimit -v` qua vỏ bọc sh + exec. <= 0 = không áp giới hạn
+   * (xem PolicyConfig.workerMemoryLimitMb).
+   */
+  memoryLimitMb: number;
+  /**
+   * Tầng cách ly mức hệ điều hành (tuỳ chọn — xem infra/isolation.ts):
+   * khi được lắp, bộ bọc quyết định chương trình khởi chạy trực tiếp
+   * (unshare bọc NGOÀI argv của agent khi máy có khả năng, chương
+   * trình gốc khi không khả dụng/đã tắt) và mức cách ly thực tế được
+   * ghi vào kết quả. Không lắp = spawn trực tiếp như trước, kết quả
+   * không có trường isolation.
+   */
+  isolator?: JobIsolator;
+}
+
+const MAX_OUTPUT_BYTES = 64 * 1024;
+
+/** Tín hiệu/dấu hiệu cho thấy tiến trình chết vì bị từ chối cấp phát bộ nhớ — cùng bộ dấu hiệu như worker shell. */
+const MEMORY_DEATH_SIGNALS = new Set(["SIGABRT", "SIGSEGV", "SIGTRAP"]);
+const MEMORY_DEATH_TEXT =
+  /out of memory|memoryerror|cannot allocate|bad_alloc|allocation failure|resource temporarily unavailable/i;
+
+export class AgentWorker implements WorkerRunner {
+  constructor(
+    private readonly agentConfig: AgentWorkerConfig,
+    private readonly timeoutMs: number,
+    private readonly options: AgentWorkerOptions,
+  ) {}
+
+  async run(job: Job): Promise<WorkerResult> {
+    // Chuẩn bị môi trường (thư mục riêng + bản sao worktree nếu việc
+    // có nguồn) có thể lỗi TRƯỚC khi chạy — nguồn worktree không
+    // tồn tại/quá trần kích thước, đĩa không ghi được...: biến thành
+    // kết quả failed rõ lý do thay vì ném qua nhân làm hỏng cả chu
+    // kỳ; agent không được khởi động ở nhánh này. Cùng kỷ luật với
+    // worker shell.
+    let launch: WorkerLaunchContext;
+    try {
+      launch = await this.options.environment.prepare(job);
+    } catch (err) {
+      return {
+        ok: false,
+        exitCode: null,
+        output: `[không chuẩn bị được môi trường chạy: ${err instanceof Error ? err.message : String(err)}]`,
+      };
+    }
+    const limitMb = this.options.memoryLimitMb;
+    const limitKb = limitMb > 0 ? Math.floor(limitMb) * 1024 : 0;
+    // Có trần bộ nhớ: bọc lệnh agent qua sh để đặt ulimit -v cho chính
+    // tiến trình đó rồi exec thay thế — agent vẫn là tiến trình con trực
+    // tiếp của OS (cùng PID sau exec), tham số truyền qua "$@" nguyên
+    // vẹn. Không có trần: spawn trực tiếp như trước.
+    const command = limitKb > 0 ? "sh" : this.agentConfig.command;
+    const args =
+      limitKb > 0
+        ? [
+            "-c",
+            `ulimit -v ${limitKb}; exec "$@"`,
+            "ai-os-agent",
+            this.agentConfig.command,
+            ...this.agentConfig.args,
+          ]
+        : this.agentConfig.args;
+
+    // Tầng cách ly (nếu được lắp) bọc NGOÀI CÙNG quanh argv vừa dựng —
+    // theo đúng mảng tham số, không nối chuỗi qua shell: khi có cả vỏ
+    // ulimit, cấu trúc cuối là unshare → sh (ulimit) → exec → agent.
+    // Bộ bọc trả chương trình khởi chạy trực tiếp + dãy tham số đầy đủ;
+    // không lắp bộ bọc thì spawn đúng argv gốc như trước.
+    const isolated = this.options.isolator
+      ? await this.options.isolator.wrapArgv([command, ...args], {
+          workDir: launch.cwd,
+        })
+      : null;
+    const spawnFile = isolated?.file ?? command;
+    const spawnArgs = isolated?.args ?? args;
+
+    // TÍN HIỆU giết khi quá trần (thời gian/đầu ra) — khác nhau theo
+    // lệnh có THỰC SỰ chạy sau unshare hay không, đã kiểm chứng trên
+    // máy thật (xem KET-QUA-CHAY-THAT.md): chạy trực tiếp (không bọc,
+    // hoặc bộ bọc lùi về mức none/off nên tiến trình con trực tiếp vẫn
+    // là agent) thì SIGTERM là đủ và lịch sự (agent nhận và chết
+    // ngay); nhưng ở mức namespaces/network, tiến trình con trực tiếp
+    // là unshare, mà unshare CHẶN SIGTERM trong lúc chờ việc con (thử
+    // thật: gửi SIGTERM rồi chờ 3 giây, cả unshare lẫn việc con vẫn
+    // sống — trần thời gian trượt tới khi việc tự xong). Chỉ SIGKILL
+    // giết được unshare, và lúc đó cờ --kill-child (việc con đăng ký
+    // chết-theo-tiến-trình-cha) kéo đúng agent chết theo ngay. Tín
+    // hiệu này được truyền cho spawn qua tuỳ chọn killSignal (áp cho
+    // cả đường giết khi tín hiệu hết giờ kích hoạt) và dùng tay ở
+    // đường vượt trần đầu ra.
+    const killSignal: NodeJS.Signals =
+      isolated &&
+      (isolated.level === "jail" ||
+        isolated.level === "jail+pid" ||
+        isolated.level === "namespaces" ||
+        isolated.level === "network")
+        ? "SIGKILL"
+        : "SIGTERM";
+
+    // Trần thời gian HIỆU LỰC: trần riêng của việc (job.timeoutMs) nếu
+    // có, không thì trần mặc định của OS truyền vào constructor — cùng
+    // quy tắc như worker shell.
+    const timeoutMs = job.timeoutMs ?? this.timeoutMs;
+
+    return new Promise((resolve) => {
+      // Trần thời gian: tín hiệu tự huỷ sau timeoutMs — tiến trình con
+      // bị giết khi tín hiệu kích hoạt, bằng killSignal đã chọn ở trên
+      // (spawn áp killSignal cho cả đường giết lúc hết giờ), không cần
+      // hẹn giờ thủ công.
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      let timedOut = false;
+      timeoutSignal.addEventListener(
+        "abort",
+        () => {
+          timedOut = true;
+        },
+        { once: true },
+      );
+
+      // Sổ công sức: thời gian tường đo bằng đồng hồ ĐƠN ĐIỆU quanh
+      // vòng đời tiến trình agent, CPU/bộ nhớ lấy mẫu từ /proc cho cả
+      // cây tiến trình (xem infra/processSampler.ts) — cùng kỷ luật như
+      // worker shell; không lấy được mẫu thì hai trường đó là null.
+      const startedAt = performance.now();
+      const child = spawn(spawnFile, spawnArgs, {
+        signal: timeoutSignal,
+        killSignal,
+        stdio: ["pipe", "pipe", "pipe"],
+        cwd: launch.cwd,
+        env: launch.env,
+      });
+      const sampler =
+        child.pid !== undefined ? startProcessSampler(child.pid) : null;
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let truncated = false;
+      const onData = (chunk: Buffer): void => {
+        if (truncated) {
+          return;
+        }
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_OUTPUT_BYTES) {
+          const keep = chunk.length - (totalBytes - MAX_OUTPUT_BYTES);
+          chunks.push(chunk.subarray(0, Math.max(0, keep)));
+          truncated = true;
+          child.kill(killSignal);
+          return;
+        }
+        chunks.push(chunk);
+      };
+      child.stdout.on("data", onData);
+      child.stderr.on("data", onData);
+
+      let settled = false;
+      // Đích cuối của mọi nhánh kết quả: gắn SỔ CÔNG SỨC (thời lượng đo
+      // đơn điệu + mẫu CPU/bộ nhớ + tín hiệu kết liễu) vào mọi kết quả;
+      // khi có tầng cách ly, gắn thêm mức cách ly thực tế (nhân ghi sự
+      // kiện job.isolation) và nối dòng "[cách ly: ...]" vào cuối đầu
+      // ra — kể cả khi việc failed/hết giờ/bị cắt đầu ra, để hồ sơ việc
+      // luôn nói rõ agent đã chạy trong hàng rào nào, tốn bao lâu. Cùng
+      // cách worker shell làm.
+      const settle = (
+        result: WorkerResult,
+        signal: string | null,
+      ): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        const sample = sampler?.stop() ?? null;
+        const metrics: RunMetrics = {
+          durationMs: Math.round(performance.now() - startedAt),
+          cpuMs: sample?.cpuMs ?? null,
+          peakMemoryBytes: sample?.peakMemoryBytes ?? null,
+        };
+        const withMetrics: WorkerResult = { ...result, signal, metrics };
+        if (!isolated) {
+          resolve(withMetrics);
+          return;
+        }
+        resolve({
+          ...withMetrics,
+          output: `${result.output}\n[${isolated.note}]`.trim(),
+          isolation: { level: isolated.level, note: isolated.note },
+        });
+      };
+      const collectOutput = (): string =>
+        Buffer.concat(chunks).toString("utf8").trim();
+
+      child.on("error", (error) => {
+        // Lỗi khởi chạy (không tìm thấy lệnh...). Bị giết vì quá trần
+        // thì sự kiện "close" xử lý (nhánh timedOut ở đó), không phải ở đây.
+        const output = collectOutput();
+        if (timedOut) {
+          settle(
+            {
+              ok: false,
+              exitCode: null,
+              timedOut: true,
+              output: `${output}\n[worker bị giết: quá thời gian cho phép ${formatTimeoutSeconds(timeoutMs)} (quá thời gian tối đa ${timeoutMs}ms)]`.trim(),
+            },
+            // Quá trần thì chính killSignal đã kết liễu tiến trình —
+            // đó là tín hiệu trung thực của lần chạy này.
+            killSignal,
+          );
+          return;
+        }
+        settle(
+          {
+            ok: false,
+            exitCode: null,
+            output: `${output}\n[không chạy được lệnh agent "${this.agentConfig.command}": ${error.message}]`.trim(),
+          },
+          null,
+        );
+      });
+
+      child.on("close", (code, signal) => {
+        const output = collectOutput();
+        if (timedOut) {
+          settle(
+            {
+              ok: false,
+              exitCode: code,
+              timedOut: true,
+              output: `${output}\n[worker bị giết: quá thời gian cho phép ${formatTimeoutSeconds(timeoutMs)} (quá thời gian tối đa ${timeoutMs}ms)]`.trim(),
+            },
+            signal ?? killSignal,
+          );
+          return;
+        }
+        if (truncated) {
+          settle(
+            {
+              ok: false,
+              exitCode: code,
+              output: `${output}\n[đầu ra vượt trần ${MAX_OUTPUT_BYTES} bytes — đã cắt và giết tiến trình]`.trim(),
+            },
+            signal,
+          );
+          return;
+        }
+        // Chết kiểu bị từ chối cấp phát dưới trần bộ nhớ đã đặt: ghi rõ
+        // lý do vào đầu ra, cùng cách worker shell báo.
+        const memoryKilled =
+          limitKb > 0 &&
+          code !== 0 &&
+          ((signal !== null && MEMORY_DEATH_SIGNALS.has(signal)) ||
+            MEMORY_DEATH_TEXT.test(output));
+        settle(
+          {
+            ok: code === 0,
+            exitCode: code,
+            output: memoryKilled
+              ? `${output}\n[worker bị giết: vượt giới hạn bộ nhớ ${limitMb}MB (ulimit -v ${limitKb}KB)]`.trim()
+              : output,
+          },
+          signal,
+        );
+      });
+
+      // Truyền prompt cho agent qua stdin. Lệnh agent có thể thoát sớm —
+      // lỗi ghi ống (EPIPE) khi đó là bình thường, bỏ qua.
+      child.stdin.on("error", () => {});
+      child.stdin.end(job.commandLine, "utf8");
+    });
+  }
+}
