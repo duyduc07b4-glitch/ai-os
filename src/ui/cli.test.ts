@@ -460,3 +460,43 @@ describe("CLI — apply-worktree (gộp bảng kê worktree về nguồn)", () =
     expect(unknown.text()).toContain("không tồn tại");
   });
 });
+
+describe("CLI — cảnh báo dòng cụt nhật ký ở lệnh verify (cải tiến 20)", () => {
+  /** Nhật ký giả có dòng cuối bị cụt: các mục còn lại nguyên vẹn. */
+  class TruncatedJournal extends MemJournal {
+    readWarning(): string | null {
+      return "dòng 3 (dòng cuối) của nhật ký bị CỤT do ghi dở — đoạn cụt đã bị bỏ qua khi đọc. Đây KHÔNG phải gãy chuỗi băm: các mục còn lại vẫn nguyên vẹn.";
+    }
+  }
+
+  it("verify in CẢNH BÁO dòng cụt RIÊNG, rồi vẫn kết luận chuỗi NGUYÊN VẸN và mã 0", async () => {
+    const journal = new TruncatedJournal();
+    journal.entries.push(
+      { at: "t1", event: "a", jobId: null, message: "1" },
+      { at: "t2", event: "b", jobId: null, message: "2" },
+    );
+    const deps = makeDeps(journal);
+    const run = collect();
+    const code = await runCli(["verify"], deps, run.out);
+    expect(code).toBe(0);
+    expect(run.text()).toContain("CẢNH BÁO ĐỌC NHẬT KÝ");
+    expect(run.text()).toContain("CỤT do ghi dở");
+    expect(run.text()).toContain("NGUYÊN VẸN");
+  });
+
+  it("lỗi hạ tầng ném ra từ một lệnh (nhật ký hỏng giữa file) được in thành thông điệp rõ ràng + mã 1, không sập tiến trình", async () => {
+    class CorruptJournal extends MemJournal {
+      override async all(): Promise<JournalEntry[]> {
+        throw new Error(
+          "Dòng 2 của nhật ký journal.jsonl không phải JSON hợp lệ — nhật ký HỎNG Ở GIỮA file",
+        );
+      }
+    }
+    const deps = makeDeps(new CorruptJournal());
+    const run = collect();
+    const code = await runCli(["verify"], deps, run.out);
+    expect(code).toBe(1);
+    expect(run.text()).toContain("Lỗi:");
+    expect(run.text()).toContain("HỎNG Ở GIỮA file");
+  });
+});

@@ -200,6 +200,25 @@ export async function runCli(
     process.stdout.write(text);
   },
 ): Promise<number> {
+  try {
+    return await dispatchCli(argv, deps, out);
+  } catch (err) {
+    // Lỗi hạ tầng/tình trạng (thư mục dữ liệu đang bị khoá bởi tiến
+    // trình khác, file hàng đợi bị hỏng đã cách ly, nhật ký hỏng ở
+    // giữa...) đi ra bằng THÔNG ĐIỆP rõ ràng + mã 1 — không để tiến
+    // trình sập với vết ngăn xếp khó đọc. Các lỗi nghiệp vụ mà từng
+    // lệnh tự xử lý (thiếu tham số, việc không tồn tại...) vẫn giữ
+    // nguyên đường cũ của chúng.
+    out(`Lỗi: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+async function dispatchCli(
+  argv: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
   const [command, ...rest] = argv;
   switch (command) {
     case "add":
@@ -469,6 +488,13 @@ async function cmdVerify(
   out: (text: string) => void,
 ): Promise<number> {
   const entries = await deps.journal.all();
+  // Cảnh báo dòng cụt (nếu có) in RIÊNG trước kết luận chuỗi băm:
+  // dòng cụt do ghi dở KHÔNG phải gãy chuỗi — hai chuyện khác nhau
+  // phải nói hai câu khác nhau, không để người chạy lẫn lộn.
+  const warning = deps.journal.readWarning?.() ?? null;
+  if (warning) {
+    out(`CẢNH BÁO ĐỌC NHẬT KÝ: ${warning}\n`);
+  }
   if (entries.length === 0) {
     out("Nhật ký trống — chưa có mục nào để kiểm chứng.\n");
     return 0;
@@ -896,6 +922,10 @@ async function cmdStatus(
       const firstLine = job.output.split("\n")[0] ?? "";
       lines.push(`    đầu ra: ${firstLine.slice(0, 120)}`);
     }
+  }
+  const journalWarning = deps.journal.readWarning?.() ?? null;
+  if (journalWarning) {
+    lines.push(`Cảnh báo nhật ký: ${journalWarning}`);
   }
   lines.push("");
   lines.push(`--- Nhật ký gần nhất (${report.recentJournal.length} sự kiện) ---`);
