@@ -37,12 +37,16 @@ import { execFile } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { formatTimeoutSeconds, type Job } from "../domain/job.js";
 import type {
+  IsolationLevel,
   RunMetrics,
+  SandboxBackend,
+  SandboxForceKillStep,
   WorkerResult,
   WorkerRunner,
 } from "../domain/ports.js";
 import type { JobIsolator } from "./isolation.js";
 import { startProcessSampler } from "./processSampler.js";
+import { runForceKillSteps } from "./sandbox.js";
 import type {
   WorkerEnvironment,
   WorkerLaunchContext,
@@ -71,6 +75,17 @@ export interface ShellWorkerOptions {
    * không có trường isolation.
    */
   isolator?: JobIsolator;
+  /**
+   * BACKEND SANDBOX (tuỳ chọn — xem domain/ports.ts và
+   * infra/sandbox.ts): khi được lắp, backend THẮNG tuỳ chọn isolator
+   * ở trên và quyết định toàn bộ lần chạy trong hộp: lệnh khởi chạy,
+   * mức cách ly + ghi chú, tín hiệu giết, dãy kết liễu hộp khi quá
+   * trần, và việc có lấy mẫu cây tiến trình cho sổ công sức hay
+   * không. Worker truyền DÒNG LỆNH THÔ — trần bộ nhớ do backend thi
+   * hành bên trong lần chạy (ulimit ở backend namespace, cgroup ở
+   * backend Docker), worker không tự bọc ulimit ở đường này.
+   */
+  backend?: SandboxBackend;
 }
 
 export class ShellWorker implements WorkerRunner {
@@ -100,25 +115,93 @@ export class ShellWorker implements WorkerRunner {
     const timeoutMs = job.timeoutMs ?? this.timeoutMs;
     const limitMb = this.options.memoryLimitMb;
     const limitKb = limitMb > 0 ? Math.floor(limitMb) * 1024 : 0;
-    // ulimit là của chính shell chạy lệnh: đặt trước trong cùng tiến trình
-    // sh -c để nó áp cho shell và mọi tiến trình con của việc.
-    const commandLine =
-      limitKb > 0
-        ? `ulimit -v ${limitKb}; ${job.commandLine}`
-        : job.commandLine;
 
-    // Tầng cách ly (nếu được lắp) quyết định chương trình khởi chạy
-    // trực tiếp: "unshare" bọc namespace khi máy có khả năng, "sh"
-    // thường khi không khả dụng/đã tắt — dòng lệnh (đã kèm ulimit) nằm
-    // nguyên ở cuối dãy tham số trong mọi trường hợp, nên trần bộ nhớ
-    // áp bên TRONG namespace như cũ.
-    const isolated = this.options.isolator
-      ? await this.options.isolator.wrap(commandLine, {
-          workDir: launch.cwd,
-        })
-      : null;
-    const launchFile = isolated?.file ?? "sh";
-    const launchArgs = isolated?.args ?? ["-c", commandLine];
+    // DỰNG LẦN CHẠY: hai đường — backend sandbox (đường mới, thắng)
+    // hoặc bộ bọc cách ly cũ. Cả hai đều kết về cùng một bộ giá trị:
+    // chương trình khởi chạy + tham số, mức cách ly thực tế (để ghi
+    // vào kết quả), tín hiệu giết khi quá trần, dãy kết liễu hộp
+    // (chỉ backend Docker có), và việc có lấy mẫu cây tiến trình
+    // cho sổ công sức hay không.
+    let launchFile: string;
+    let launchArgs: string[];
+    let isolated: { level: IsolationLevel; note: string } | null = null;
+    let killSignal: "SIGKILL" | "SIGTERM" = "SIGTERM";
+    let forceKill: SandboxForceKillStep[] | null = null;
+    let sampleTree = true;
+    if (this.options.backend) {
+      // Backend sandbox: truyền DÒNG LỆNH THÔ — trần bộ nhớ do
+      // backend thi hành bên trong lần chạy nó dựng (ulimit ở
+      // backend namespace, cgroup ở backend Docker). Backend không
+      // dựng được lần chạy (dò máy lỗi...) thì thành failed rõ lý
+      // do như lỗi chuẩn bị môi trường, không tiến trình nào chạy.
+      let sandboxLaunch;
+      try {
+        sandboxLaunch = await this.options.backend.prepareCommandLine(
+          job.commandLine,
+          {
+            workDir: launch.cwd,
+            jobId: job.id,
+            attempt: job.attempts,
+            memoryLimitMb: limitMb,
+            env: launch.env,
+          },
+        );
+      } catch (err) {
+        return {
+          ok: false,
+          exitCode: null,
+          output: `[không chuẩn bị được hộp cát: ${err instanceof Error ? err.message : String(err)}]`,
+        };
+      }
+      launchFile = sandboxLaunch.file;
+      launchArgs = sandboxLaunch.args;
+      isolated = {
+        level: sandboxLaunch.level,
+        note: sandboxLaunch.note,
+      };
+      killSignal = sandboxLaunch.killSignal;
+      forceKill = sandboxLaunch.forceKill;
+      sampleTree = sandboxLaunch.sampleProcessTree;
+    } else {
+      // ulimit là của chính shell chạy lệnh: đặt trước trong cùng
+      // tiến trình sh -c để nó áp cho shell và mọi tiến trình con
+      // của việc.
+      const commandLine =
+        limitKb > 0
+          ? `ulimit -v ${limitKb}; ${job.commandLine}`
+          : job.commandLine;
+
+      // Tầng cách ly (nếu được lắp) quyết định chương trình khởi chạy
+      // trực tiếp: "unshare" bọc namespace khi máy có khả năng, "sh"
+      // thường khi không khả dụng/đã tắt — dòng lệnh (đã kèm ulimit)
+      // nằm nguyên ở cuối dãy tham số trong mọi trường hợp, nên trần
+      // bộ nhớ áp bên TRONG namespace như cũ.
+      const wrapped = this.options.isolator
+        ? await this.options.isolator.wrap(commandLine, {
+            workDir: launch.cwd,
+          })
+        : null;
+      launchFile = wrapped?.file ?? "sh";
+      launchArgs = wrapped?.args ?? ["-c", commandLine];
+      isolated = wrapped
+        ? { level: wrapped.level, note: wrapped.note }
+        : null;
+      // Tín hiệu giết khi quá trần (thời gian/đầu ra): lệnh thực sự
+      // chạy sau unshare (mức jail/namespaces/network) thì phải là
+      // SIGKILL — unshare CHẶN SIGTERM trong lúc chờ việc con (kiểm
+      // chứng thật: SIGTERM chờ 3 giây cả cây vẫn sống), SIGKILL
+      // giết unshare và cờ --kill-child kéo việc con chết theo
+      // ngay. Các trường hợp còn lại: SIGTERM như mặc định cũ.
+      // Cùng kỷ luật với worker agent (infra/agentWorker.ts).
+      killSignal =
+        wrapped &&
+        (wrapped.level === "jail" ||
+          wrapped.level === "jail+pid" ||
+          wrapped.level === "namespaces" ||
+          wrapped.level === "network")
+          ? "SIGKILL"
+          : "SIGTERM";
+    }
 
     return new Promise((resolve) => {
       // Đích cuối của mọi nhánh kết quả: khi có tầng cách ly, gắn mức
@@ -149,25 +232,15 @@ export class ShellWorker implements WorkerRunner {
         {
           timeout: timeoutMs,
           maxBuffer: MAX_OUTPUT_BYTES,
-          // Tín hiệu giết khi quá trần (thời gian/đầu ra): lệnh thực
-          // sự chạy sau unshare (mức jail/namespaces/network) thì phải là
-          // SIGKILL — unshare CHẶN SIGTERM trong lúc chờ việc con
-          // (kiểm chứng thật: SIGTERM chờ 3 giây cả cây vẫn sống),
-          // SIGKILL giết unshare và cờ --kill-child kéo việc con chết
-          // theo ngay. Các trường hợp còn lại: SIGTERM như mặc định
-          // cũ. Cùng kỷ luật với worker agent (infra/agentWorker.ts).
-          killSignal:
-            isolated &&
-            (isolated.level === "jail" ||
-              isolated.level === "jail+pid" ||
-              isolated.level === "namespaces" ||
-              isolated.level === "network")
-              ? "SIGKILL"
-              : "SIGTERM",
+          // Tín hiệu giết khi quá trần (thời gian/đầu ra) do lần
+          // chạy khai báo (xem phần dựng lần chạy ở trên): SIGKILL
+          // khi lệnh thật chạy sau unshare hoặc sau CLI docker,
+          // SIGTERM khi tiến trình con trực tiếp là chính việc.
+          killSignal,
           cwd: launch.cwd,
           env: launch.env,
         },
-        (error, stdout, stderr) => {
+        async (error, stdout, stderr) => {
           const sample = sampler?.stop() ?? null;
           const metrics: RunMetrics = {
             durationMs: Math.round(performance.now() - startedAt),
@@ -178,16 +251,35 @@ export class ShellWorker implements WorkerRunner {
             .filter((part) => part.trim().length > 0)
             .join("\n")
             .trim();
+          // Lần chạy bị CHÍNH worker giết vì quá trần (thời gian
+          // hoặc đầu ra — execFile đánh dấu killed cho cả hai): nếu
+          // lần chạy có dãy kết liễu hộp (backend Docker — giết CLI
+          // không dừng được container), chạy dãy đó TRƯỚC khi trả
+          // kết quả, để khi kết quả về tay thì hộp đã chết thật.
+          const killedByUs =
+            (error as { killed?: boolean } | null)?.killed === true;
+          const deliver = async (result: WorkerResult): Promise<void> => {
+            if (forceKill && killedByUs) {
+              await runForceKillSteps(forceKill);
+            }
+            finish(result);
+          };
           if (!error) {
-            finish({ ok: true, exitCode: 0, output, signal: null, metrics });
+            await deliver({
+              ok: true,
+              exitCode: 0,
+              output,
+              signal: null,
+              metrics,
+            });
             return;
           }
           const code =
             typeof error.code === "number" ? error.code : null;
           const signal = (error as { signal?: string | null }).signal ?? null;
-          const timedOut = (error as { killed?: boolean }).killed === true;
+          const timedOut = killedByUs;
           if (timedOut) {
-            finish({
+            await deliver({
               ok: false,
               exitCode: code,
               signal,
@@ -201,19 +293,30 @@ export class ShellWorker implements WorkerRunner {
             limitKb > 0 &&
             ((signal !== null && MEMORY_DEATH_SIGNALS.has(signal)) ||
               MEMORY_DEATH_TEXT.test(output));
-          finish({
+          // Câu ghi chú chết-vì-bộ-nhớ nói đúng cơ chế trần của lần
+          // chạy: ulimit ở đường thường, cgroup ở hộp Docker.
+          const memoryDeathNote =
+            isolated?.level === "docker"
+              ? `[worker bị giết: vượt giới hạn bộ nhớ ${limitMb}MB (trần cgroup của hộp Docker)]`
+              : `[worker bị giết: vượt giới hạn bộ nhớ ${limitMb}MB (ulimit -v ${limitKb}KB)]`;
+          await deliver({
             ok: false,
             exitCode: code,
             signal,
             metrics,
             output: memoryKilled
-              ? `${output}\n[worker bị giết: vượt giới hạn bộ nhớ ${limitMb}MB (ulimit -v ${limitKb}KB)]`.trim()
+              ? `${output}\n${memoryDeathNote}`.trim()
               : output,
           });
         },
       );
+      // Lấy mẫu cây tiến trình chỉ khi lần chạy khai nó đại diện
+      // trung thực cho việc (backend Docker khai false: tiến trình
+      // con là CLI khách, số của nó không phải của việc trong hộp).
       sampler =
-        child.pid !== undefined ? startProcessSampler(child.pid) : null;
+        sampleTree && child.pid !== undefined
+          ? startProcessSampler(child.pid)
+          : null;
     });
   }
 }

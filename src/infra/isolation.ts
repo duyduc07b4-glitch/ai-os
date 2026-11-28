@@ -189,6 +189,12 @@ export function isolationNote(level: IsolationLevel): string {
       return "cách ly: không khả dụng trên máy này (unshare/user namespace không dùng được), chỉ cổng môi trường";
     case "off":
       return "cách ly: đã tắt theo cấu hình (workerIsolation=false), chỉ cổng môi trường";
+    case "docker":
+      // Tầng namespace không bao giờ TỰ sinh mức này — nó thuộc
+      // backend Docker (infra/sandbox.ts), nơi câu ghi chú đầy đủ
+      // (ảnh, trần cgroup, /work) được soạn riêng theo từng lần
+      // chạy. Case này chỉ giữ hàm đầy đủ trên union mức cách ly.
+      return "cách ly: hộp Docker dùng-một-lần (mạng tắt, thư mục việc gắn tại /work)";
   }
 }
 
