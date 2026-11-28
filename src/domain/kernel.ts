@@ -750,6 +750,20 @@ export class Kernel {
           `Mức cách ly khi chạy việc "${planned.title}": ${result.isolation.note}.`,
         );
       }
+      // LỆNH AGENT đã chạy (worker agent báo qua kết quả, đã che
+      // giấu giá trị giống bí mật ở phía worker) được ghi bằng sự
+      // kiện RIÊNG "job.agent": chốt tin cậy của việc agent là sổ
+      // phải nói rõ lệnh bên thứ ba nào — do CHỦ cấu hình trong
+      // config.json — đã thực sự chạy trong hộp cho việc này, kèm
+      // tham số hiệu lực (prompt đã thay vào mẫu "{prompt}" nếu
+      // có). Worker không phải agent không trả trường này.
+      if (result.agentCommand) {
+        await this.log(
+          "job.agent",
+          planned.id,
+          `Lệnh agent đã chạy cho việc "${planned.title}": ${result.agentCommand} (đã che giấu giá trị giống bí mật; lệnh này do chủ cấu hình — chỉ chạy lệnh agent đáng tin).`,
+        );
+      }
       ran += 1;
       if (result.ok && this.deps.artifactInventory) {
         // Kiểm kê SẢN PHẨM ĐẦU RA: chỉ việc "done" mới được kiểm kê —

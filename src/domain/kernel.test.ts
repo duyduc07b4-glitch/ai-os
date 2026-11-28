@@ -1847,3 +1847,42 @@ describe("Kernel — KHOÁ thư mục dữ liệu qua cổng DataLock (cải ti�
     await expect(kernel.listJobs()).resolves.toEqual([]);
   });
 });
+
+describe("Kernel — sự kiện job.agent (cải tiến 22)", () => {
+  it("worker agent báo agentCommand → nhật ký có sự kiện job.agent với đúng mô tả lệnh", async () => {
+    class AgentDescribingWorker implements WorkerRunner {
+      async run(): Promise<WorkerResult> {
+        return {
+          ok: true,
+          exitCode: 0,
+          output: "agent đã trả lời",
+          agentCommand: "my-agent run --model gpt-x (đã thay prompt)",
+        };
+      }
+    }
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      agent: new AgentDescribingWorker(),
+    });
+    await kernel.enqueue({
+      title: "Hỏi agent",
+      kind: "agent",
+      commandLine: "Tóm tắt tài liệu này",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(1);
+    const agentEvents = journal.entries.filter((e) => e.event === "job.agent");
+    expect(agentEvents).toHaveLength(1);
+    expect(agentEvents[0]?.jobId).toBe("job-1");
+    expect(agentEvents[0]?.message).toContain(
+      "my-agent run --model gpt-x (đã thay prompt)",
+    );
+    expect(agentEvents[0]?.message).toContain("chủ cấu hình");
+  });
+
+  it("worker không báo agentCommand (việc shell/mock) → không có sự kiện job.agent", async () => {
+    const { kernel, journal } = makeKernel();
+    await kernel.enqueue({ title: "Xem giờ", kind: "mock", commandLine: "date" });
+    await kernel.runHeartbeat(1);
+    expect(journal.entries.map((e) => e.event)).not.toContain("job.agent");
+  });
+});
