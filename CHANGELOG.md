@@ -181,6 +181,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   real-unshare integration tests that skip themselves on machines
   without the capability.
 
+- **Core hardening: inter-process data-directory lock** — a
+  single advisory lock file (`LOCK` in the data directory,
+  created with O_EXCL, carrying holder PID + acquisition time)
+  now serializes every state-mutating kernel operation (enqueue,
+  cancel, requeue, worktree apply, each run cycle) and the
+  journal's read-last-hash + append step, via a new `DataLock`
+  domain port implemented by `FileDataLock`. A second ai-os
+  process on the same data directory gets a clear
+  `DataDirLockedError` naming the holder PID and since when —
+  never a silent overwrite. Stale locks are recovered safely:
+  a lock whose PID is dead (or whose content stayed unreadable
+  past a 5 s grace window) is removed only if its content is
+  unchanged since inspection. Within one process, nested calls
+  along the same async chain share the critical section
+  (AsyncLocalStorage), independent concurrent calls on the same
+  instance queue in memory, and the release path never deletes
+  another holder's lock (per-acquisition token). Verified
+  against a real second process holding the lock.
+- **Core hardening: durable atomic writes everywhere** — all
+  state files (job queue, STOP) now go through one atomic-write
+  helper: unique temp file in the same directory, fsync of the
+  file, rename, fsync of the directory. Journal appends fsync
+  before returning. A crash or power loss at any point can no
+  longer leave a half-written file at a state path.
+
 ### Fixed
 
 - The jail setup script's `chroot` trampoline used a hard-coded
@@ -189,6 +214,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bound (making that failure code ambiguous). The trampoline now
   uses exit code 99, outside the sequential range — surfaced by
   the new proc-mount step's uniqueness test.
+- **Silent data-loss paths on corrupt files are closed** —
+  previously the queue store returned an empty queue on ANY load
+  error (a corrupt `queue.json` was silently overwritten by the
+  next save), the journal returned an empty log if ANY line
+  failed to parse (one truncated tail hid the whole journal),
+  and a syntactically broken `config.json` silently fell back
+  to defaults. Now: a corrupt queue file is quarantined
+  byte-for-byte to `queue.json.corrupt-<timestamp>` and loading
+  fails loudly with recovery instructions; the journal tolerates
+  exactly one kind of damage — a truncated LAST line from a
+  crash mid-append — reported separately via `readWarning()`
+  (the `verify`/`status` commands print it as a truncated-tail
+  warning, explicitly NOT a hash-chain break; the next append
+  trims the fragment first), while a corrupt line anywhere else
+  throws `JournalCorruptionError` naming the line; and a broken
+  `config.json` aborts startup with the file name and the
+  parser's position message instead of running on defaults.
 
 ## [0.2.0] — 2026-11-28
 

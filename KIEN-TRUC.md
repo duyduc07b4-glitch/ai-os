@@ -205,8 +205,10 @@ ném lỗi ngay. Nhờ lưu bền + luật chuyển trạng thái chặt, mở h
 lúc nào cũng trả lời được: việc này đang ở đâu, vì sao.
 
 - Mã nguồn: `src/domain/job.ts` (định nghĩa việc + bảng chuyển trạng
-  thái), `src/infra/fileJobStore.ts` (lưu file JSON theo kiểu ghi file
-  tạm rồi đổi tên — ghi dở cũng không hỏng file chính).
+  thái), `src/infra/fileJobStore.ts` (lưu file JSON qua bộ ghi
+  nguyên tử `src/infra/atomicWrite.ts`: file tạm riêng từng lần ghi
+  + fsync + đổi tên + fsync thư mục — ghi dở hay mất điện cũng không
+  hỏng file chính; xem thêm "độ bền dữ liệu" ở cơ quan 4).
 
 Ngoài trạng thái, mỗi việc còn mang: **độ ưu tiên** (việc ưu tiên cao
 chạy trước; cùng mức thì việc nạp trước chạy trước), **số lần thử lại**
@@ -276,6 +278,48 @@ và số đo là một phần của nội dung được băm nên sửa số tro
 gãy chuỗi như sửa chữ. Mục không có `metrics` vẫn băm theo đúng dạng
 cũ, nên nhật ký ghi trước tính năng này kiểm chứng lại vẫn nguyên
 vẹn. Kiểu dữ liệu: `JobRunRecord` trong `src/domain/ports.ts`.
+
+**Độ bền dữ liệu + khoá liên tiến trình (củng cố lõi):** cả hai thứ
+trí nhớ trên đều nằm trong thư mục dữ liệu, và thư mục đó nay có ba
+lớp bảo vệ ở tầng hạ tầng:
+
+- **Khoá độc quyền thư mục dữ liệu** — file `LOCK` tạo độc quyền
+  (O_EXCL), ghi PID + mốc giữ khoá + token riêng từng lần giữ. Mọi
+  thao tác sửa trạng thái của nhân (nạp/huỷ/chạy lại việc, gộp
+  worktree, từng chu kỳ chạy) và bước đọc-băm-cuối + ghi-thêm của
+  nhật ký đều chạy trong khoá, qua cổng `DataLock`
+  (`src/domain/ports.ts`, cài đặt `src/infra/fileDataLock.ts`).
+  Tiến trình ai-os thứ hai trên cùng thư mục gặp khoá đang sống thì
+  nhận lỗi rõ ràng nêu PID người giữ và mốc giữ — dừng lại thay vì
+  ghi đè lẫn nhau. *Khoá cũ hồi* (người giữ đã chết) được thu hồi
+  an toàn theo hai tiêu chí ghi rõ: PID không còn tồn tại trên máy,
+  hoặc nội dung khoá không đọc được mà file đã già hơn ân hạn 5
+  giây (người giữ thật ghi nội dung ngay sau khi tạo file); khi xoá
+  khoá cũ hồi phải đối chiếu nội dung không đổi để không xoá nhầm
+  khoá mới, và lúc nhả khoá chỉ xoá đúng token của mình. Trong cùng
+  một tiến trình, lời gọi lồng trong cùng chuỗi async (nhân giữ
+  khoá gọi nhật ký) dùng chung một vùng tới hạn qua
+  AsyncLocalStorage; lời gọi độc lập đồng thời trên cùng thể hiện
+  thì xếp hàng trong bộ nhớ. Giới hạn nói thẳng: xét PID chỉ có
+  nghĩa trên cùng một máy — thư mục dữ liệu không được đặt qua thư
+  mục mạng; và đây là khoá tư vấn giữa các tiến trình ai-os, không
+  chặn chương trình lạ cố tình ghi vào thư mục.
+- **Chịu file hỏng, không mất dữ liệu âm thầm** — file hàng đợi
+  hỏng (JSON không đọc được, sai cấu trúc) bị *cách ly* nguyên vẹn
+  từng byte sang `queue.json.corrupt-<dấu thời gian>` và thao tác
+  nạp ném `CorruptQueueError` nêu đường dẫn bản cách ly + cách
+  khôi phục; OS dừng an toàn thay vì coi như hàng đợi trống rồi
+  ghi đè mất trắng ở lần lưu sau. Nhật ký bị *cụt dòng cuối* do
+  sập giữa lúc ghi thêm thì bộ đọc bỏ qua đoạn cụt và báo riêng
+  qua `readWarning()` — lệnh `verify`/`status` in thành cảnh báo
+  "dòng cụt do ghi dở", phân biệt rõ với "gãy chuỗi băm" (chuỗi
+  của các mục còn lại vẫn nguyên vẹn); lần ghi thêm kế tiếp cắt
+  đoạn cụt trước khi ghi. Dòng hỏng ở *giữa* nhật ký là lỗi nghiêm
+  trọng: ném `JournalCorruptionError` nêu số dòng. Còn
+  `config.json` hỏng cú pháp thì khởi động dừng hẳn, nêu tên file
+  + vị trí lỗi của bộ parse — không chạy mặc định âm thầm. Trước
+  đợt củng cố này cả ba chỗ đều nuốt lỗi thành giá trị rỗng/mặc
+  định; đó là các đường mất dữ liệu lặng lẽ đã bị đóng.
 
 ### 5. Cổng chính sách an toàn (policy gate)
 
@@ -452,8 +496,14 @@ lệnh gộp; mỗi lần thử lại là một bản sao sạch; trần
 bản sao 200MB và hàng rào cấm nguồn hệ thống/thư mục dữ liệu OS/
 thư mục nhà; OS không tự gộp về nguồn — gộp bằng lệnh
 `apply-worktree` của chủ, có kiểm chứng xung đột all-or-nothing
-trước khi ghi). Số test hiện tại:
-**313**, `npm run check` xanh.
+trước khi ghi); và **lõi dữ liệu đã được củng cố**: khoá file liên
+tiến trình cho thư mục dữ liệu (tiến trình thứ hai bị từ chối rõ
+ràng thay vì ghi đè lẫn nhau, khoá cũ hồi tự thu hồi), ghi file
+trạng thái nguyên tử kèm fsync, và chịu file hỏng không mất dữ
+liệu âm thầm (hàng đợi hỏng → cách ly + lỗi rõ ràng; nhật ký cụt
+dòng cuối → cảnh báo riêng khác hẳn gãy chuỗi băm; config hỏng cú
+pháp → dừng khởi động) — chi tiết ở cơ quan 4. Số test hiện tại:
+**341**, `npm run check` xanh.
 
 **Còn thiếu (nói thẳng, chưa làm):**
 

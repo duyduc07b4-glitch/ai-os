@@ -242,6 +242,23 @@ source-side hashes recorded in the manifest (any conflict aborts
 the whole merge, nothing is written), writes the content that was
 snapshotted when the manifest was computed, marks the job as
 applied, and logs `job.worktree.applied`.
+Latest (core hardening, no new surface features): the data
+directory is now protected by an **inter-process lock** (a `LOCK`
+file in the data directory; every state-mutating operation and
+each journal append runs inside it, and a second ai-os process
+on the same directory is refused with a clear message naming
+the holder PID — stale locks from dead processes are recovered
+automatically), all state writes are **atomic and fsynced**
+(temp file + fsync + rename + directory fsync), and corrupt
+files fail loudly instead of silently: a corrupt queue file is
+quarantined byte-for-byte with recovery instructions, a journal
+whose last line was truncated by a crash mid-append reads fine
+with a distinct truncated-tail warning (not a hash-chain
+break — `verify` prints the two separately) while corruption
+anywhere else in the journal is a hard error, and a
+syntactically broken `config.json` aborts startup naming the
+file and the error position instead of silently running on
+defaults.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 and the remaining pieces of full-container worker isolation (cgroups
