@@ -14,6 +14,7 @@ import type {
   Sleeper,
   StopSignal,
   WorkerRunner,
+  WorktreeApplier,
 } from "../domain/ports.js";
 import { defaultPolicyConfig } from "../domain/policy.js";
 import { runCli, type CliDeps } from "./cli.js";
@@ -284,6 +285,9 @@ describe("CLI — việc worktree (--worktree + artifacts)", () => {
           kind: "added" as const,
           sizeBytes: 3,
           sha256: "a".repeat(64),
+          sourceSha256: null,
+          linkTarget: null,
+          sourceLinkTarget: null,
           oversized: false,
         },
         {
@@ -291,6 +295,9 @@ describe("CLI — việc worktree (--worktree + artifacts)", () => {
           kind: "deleted" as const,
           sizeBytes: 12,
           sha256: null,
+          sourceSha256: "b".repeat(64),
+          linkTarget: null,
+          sourceLinkTarget: null,
           oversized: false,
         },
       ],
@@ -306,5 +313,150 @@ describe("CLI — việc worktree (--worktree + artifacts)", () => {
     expect(text).toContain(`sha256 (ở bản sao): ${"a".repeat(64)}`);
     expect(text).toContain("[xoá] data.txt");
     expect(text).toContain("không tự gộp về thư mục nguồn");
+  });
+});
+
+describe("CLI — apply-worktree (gộp bảng kê worktree về nguồn)", () => {
+  /** Bộ gộp GIẢ: mọi dòng đều "sẵn sàng", gộp trả số đếm cố định — test chỉ soi đường CLI + nhân. */
+  const fakeApplier: WorktreeApplier = {
+    async plan(job: Job) {
+      return job.worktreeChanges.map((change) => ({
+        change,
+        status: "ready" as const,
+        reason: null,
+      }));
+    },
+    async apply() {
+      return { written: 1, symlinks: 0, deleted: 1 };
+    },
+  };
+
+  function makeApplyDeps(): { deps: CliDeps; store: MemStore } {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const stop: StopSignal = { isStopped: async () => false };
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers: {},
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: defaultPolicyConfig,
+      worktreeApplier: fakeApplier,
+    });
+    const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+    return {
+      store,
+      deps: {
+        kernel,
+        journal,
+        hasher,
+        config: defaultPolicyConfig,
+        isStopped: async () => false,
+        engageStop: async () => {},
+        releaseStop: async () => {},
+        dashboardToken: null,
+      },
+    };
+  }
+
+  /** Gieo một việc worktree đã chạy xong, có bảng kê 2 dòng (1 thêm, 1 xoá). */
+  async function seedAppliedCandidate(
+    deps: CliDeps,
+    store: MemStore,
+  ): Promise<string> {
+    const job = await deps.kernel.enqueue({
+      title: "Việc WT chờ gộp",
+      kind: "mock",
+      commandLine: "mock-lam",
+      worktreeSource: "/home/ban/du-an",
+    });
+    const jobs = await store.load();
+    const first = jobs[0];
+    if (!first) {
+      throw new Error("Test phải có đúng việc vừa nạp trong kho.");
+    }
+    const seeded: Job = {
+      ...first,
+      status: "done" as const,
+      startedAt: "2026-11-28T01:00:00.000Z",
+      finishedAt: "2026-11-28T01:00:01.000Z",
+      worktreeChanges: [
+        {
+          path: "moi.txt",
+          kind: "added" as const,
+          sizeBytes: 3,
+          sha256: "a".repeat(64),
+          sourceSha256: null,
+          linkTarget: null,
+          sourceLinkTarget: null,
+          oversized: false,
+        },
+        {
+          path: "data.txt",
+          kind: "deleted" as const,
+          sizeBytes: 12,
+          sha256: null,
+          sourceSha256: "b".repeat(64),
+          linkTarget: null,
+          sourceLinkTarget: null,
+          oversized: false,
+        },
+      ],
+    };
+    await store.save([seeded]);
+    return job.id;
+  }
+
+  it("dry-run: in kế hoạch sẵn sàng, mã 0, không đánh dấu đã gộp; gộp thật: mã 0 + số tệp; gộp lần hai: mã 1", async () => {
+    const { deps, store } = makeApplyDeps();
+    const jobId = await seedAppliedCandidate(deps, store);
+
+    const drySink = collect();
+    const dryCode = await runCli(
+      ["apply-worktree", jobId, "--dry-run"],
+      deps,
+      drySink.out,
+    );
+    expect(dryCode).toBe(0);
+    expect(drySink.text()).toContain("Kế hoạch gộp worktree");
+    expect(drySink.text()).toContain("[thêm] moi.txt — sẵn sàng");
+    expect(drySink.text()).toContain("Chạy thử (dry-run)");
+    expect(
+      (await store.load())[0]?.worktreeAppliedAt,
+    ).toBeNull();
+
+    const sink = collect();
+    const code = await runCli(["apply-worktree", jobId], deps, sink.out);
+    expect(code).toBe(0);
+    expect(sink.text()).toContain(
+      "Đã gộp về nguồn: 1 tệp ghi, 0 liên kết mềm, 1 mục xoá",
+    );
+    expect((await store.load())[0]?.worktreeAppliedAt).not.toBeNull();
+
+    const againSink = collect();
+    const againCode = await runCli(
+      ["apply-worktree", jobId],
+      deps,
+      againSink.out,
+    );
+    expect(againCode).toBe(1);
+    expect(againSink.text()).toContain("ĐÃ được gộp");
+  });
+
+  it("thiếu jobId / id lạ: mã 1 kèm lý do rõ", async () => {
+    const { deps } = makeApplyDeps();
+    const noId = collect();
+    expect(await runCli(["apply-worktree"], deps, noId.out)).toBe(1);
+    expect(noId.text()).toContain("Thiếu tham số");
+    const unknown = collect();
+    expect(await runCli(["apply-worktree", "job-la"], deps, unknown.out)).toBe(
+      1,
+    );
+    expect(unknown.text()).toContain("không tồn tại");
   });
 });

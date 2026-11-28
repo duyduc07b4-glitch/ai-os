@@ -105,8 +105,9 @@ Lệnh:
                                   sửa/xoá + SHA-256), lưu vào hồ sơ việc
                                   (xem bằng lệnh artifacts) rồi DỌN bản
                                   sao; mỗi lần thử lại là một bản sao SẠCH
-                                  từ nguồn. OS KHÔNG tự gộp về nguồn —
-                                  chủ xem bảng kê rồi tự quyết. Nguồn quá
+                                  từ nguồn. OS KHÔNG TỰ gộp về nguồn —
+                                  gộp chỉ xảy ra khi chủ gọi lệnh
+                                  apply-worktree (xem dưới). Nguồn quá
                                   200MB, không tồn tại, hoặc là thư mục hệ
                                   thống/thư mục dữ liệu của OS/thư mục nhà
                                   thì việc bị từ chối rõ ràng
@@ -128,6 +129,26 @@ Lệnh:
                                   + SHA-256 của tệp thêm/sửa) — kể cả khi
                                   việc failed, vì bảng kê là căn cứ để chủ
                                   quyết gộp hay bỏ
+  apply-worktree <jobId> [--dry-run]
+                                  GỘP bảng kê worktree của lần chạy gần
+                                  nhất về thư mục nguồn — lệnh của chủ,
+                                  OS không bao giờ tự gộp. Trước khi ghi,
+                                  OS KIỂM CHỨNG nguồn còn nguyên trạng so
+                                  với lúc việc chạy (mỗi tệp sửa/xoá phải
+                                  khớp băm phía nguồn đã ghi trong bảng
+                                  kê; tệp thêm phải chưa xuất hiện ở
+                                  nguồn; nội dung sẽ ghi lấy từ bản chụp
+                                  lúc tính kê và phải khớp băm phía bản
+                                  sao). Một dòng lệch là XUNG ĐỘT: dừng,
+                                  liệt kê, KHÔNG gộp gì cả
+                                  (all-or-nothing). Tệp vượt ngưỡng băm
+                                  (100MB) không có bản chụp nội dung nên
+                                  không gộp được — lệnh báo rõ. Gộp xong
+                                  được đánh dấu vào hồ sơ việc (gộp lần
+                                  hai bị từ chối) và ghi nhật ký
+                                  job.worktree.applied. --dry-run chỉ in
+                                  kế hoạch gộp + kết quả kiểm chứng,
+                                  không đụng vào nguồn
   run [--cycles <n>]              Chạy heartbeat n chu kỳ (mặc định 1)
   serve [--interval <giây>] [--max-cycles <n>]
                                   Chạy nền: heartbeat lặp liên tục, mỗi chu
@@ -187,6 +208,8 @@ export async function runCli(
       return cmdList(deps, out);
     case "artifacts":
       return cmdArtifacts(rest, deps, out);
+    case "apply-worktree":
+      return cmdApplyWorktree(rest, deps, out);
     case "run":
       return cmdRun(rest, deps, out);
     case "serve":
@@ -594,11 +617,87 @@ async function cmdArtifacts(
           );
         }
       }
+      if (job.worktreeAppliedAt !== null) {
+        out(
+          `Bảng kê này ĐÃ được gộp về thư mục nguồn lúc ${job.worktreeAppliedAt} (lệnh apply-worktree).\n`,
+        );
+      } else {
+        out(
+          "OS không tự gộp về thư mục nguồn — gộp bằng lệnh apply-worktree <jobId> (thêm --dry-run để xem kế hoạch trước), hoặc bỏ qua nếu không ưng.\n",
+        );
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * Lệnh `apply-worktree <jobId> [--dry-run]` — in KẾ HOẠCH GỘP từng
+ * dòng bảng kê (sẵn sàng / xung đột / không gộp được kèm lý do) rồi,
+ * khi không phải dry-run và mọi dòng đều sẵn sàng, kết quả gộp thật.
+ * Các từ chối ở mức hồ sơ việc (không phải việc worktree, chưa có
+ * bảng kê, đã gộp rồi...) do nhân ném lỗi — in nguyên văn, mã 1.
+ * Có dòng bị chặn: in rõ và mã 1, nguồn không bị đụng vào.
+ */
+async function cmdApplyWorktree(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const jobId = args[0];
+  if (!jobId || jobId.startsWith("--")) {
+    out(
+      "Thiếu tham số: cần <jobId>. Cách dùng: ai-os apply-worktree <jobId> [--dry-run].\n",
+    );
+    return 1;
+  }
+  const dryRun = args.includes("--dry-run");
+  let outcome;
+  try {
+    outcome = await deps.kernel.applyWorktree(jobId, { dryRun });
+  } catch (err) {
+    out(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+  const { job, entries } = outcome;
+  out(
+    `Kế hoạch gộp worktree của việc ${job.id} — "${job.title}" về nguồn ${job.worktreeSource ?? ""}:\n`,
+  );
+  for (const entry of entries) {
+    const label =
+      entry.change.kind === "added"
+        ? "thêm"
+        : entry.change.kind === "modified"
+          ? "sửa"
+          : "xoá";
+    if (entry.status === "ready") {
+      out(`- [${label}] ${entry.change.path} — sẵn sàng\n`);
+    } else if (entry.status === "conflict") {
+      out(`- [${label}] ${entry.change.path} — XUNG ĐỘT: ${entry.reason ?? ""}\n`);
+    } else {
       out(
-        "OS không tự gộp về thư mục nguồn — xem bảng kê rồi tự quyết gộp hay bỏ.\n",
+        `- [${label}] ${entry.change.path} — KHÔNG GỘP ĐƯỢC: ${entry.reason ?? ""}\n`,
       );
     }
   }
+  const blockers = entries.filter((entry) => entry.status !== "ready");
+  if (outcome.dryRun) {
+    out(
+      blockers.length > 0
+        ? `Chạy thử (dry-run): ${blockers.length}/${entries.length} dòng bị chặn — gộp thật sẽ bị từ chối, nguồn chưa bị đụng vào.\n`
+        : "Chạy thử (dry-run): mọi dòng đều sẵn sàng — gộp thật sẽ ghi đúng kế hoạch trên. Nguồn chưa bị đụng vào.\n",
+    );
+    return blockers.length > 0 ? 1 : 0;
+  }
+  if (!outcome.applied) {
+    out(
+      `KHÔNG gộp gì cả (all-or-nothing): ${blockers.length}/${entries.length} dòng bị chặn — nguồn giữ nguyên. Xử lý các dòng trên rồi gọi lại.\n`,
+    );
+    return 1;
+  }
+  out(
+    `Đã gộp về nguồn: ${outcome.written} tệp ghi, ${outcome.symlinks} liên kết mềm, ${outcome.deleted} mục xoá. Bảng kê đã được đánh dấu đã gộp — không gộp lại lần hai.\n`,
+  );
   return 0;
 }
 
