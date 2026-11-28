@@ -11,7 +11,10 @@ import {
   type AgentWorkerConfig,
 } from "./infra/agentWorker.js";
 import { FileArtifactInventory } from "./infra/fileArtifactInventory.js";
-import { FileWorktreeInventory } from "./infra/fileWorktree.js";
+import {
+  FileWorktreeApplier,
+  FileWorktreeInventory,
+} from "./infra/fileWorktree.js";
 import { FileJobStore } from "./infra/fileJobStore.js";
 import { FileJournal } from "./infra/fileJournal.js";
 import { FileStopSignal } from "./infra/fileStopSignal.js";
@@ -141,6 +144,11 @@ const kernel = new Kernel({
   // worktree kết thúc là nhân tính bảng kê thay đổi của bản sao so
   // với nguồn, lưu vào hồ sơ việc, rồi dọn bản sao.
   worktreeInventory: new FileWorktreeInventory(join(dataDir, "sandbox")),
+  // Bộ GỘP worktree trên CÙNG gốc hộp cát: đọc khu bản chụp mà bộ
+  // sổ sách đã chụp lúc lần chạy kết thúc, kiểm chứng nguồn còn
+  // nguyên trạng rồi mới ghi về nguồn khi CHỦ gọi lệnh
+  // apply-worktree — nhân không bao giờ tự gộp trong chu kỳ chạy.
+  worktreeApplier: new FileWorktreeApplier(join(dataDir, "sandbox")),
   workers: {
     // Worker shell chạy qua cổng môi trường trên, giới hạn bộ nhớ từ
     // cấu hình, và tầng cách ly namespace dùng chung ở trên.
