@@ -35,8 +35,30 @@ export class FileJobStore implements JobStore {
         worktreeSource:
           typeof job.worktreeSource === "string" ? job.worktreeSource : null,
         worktreeChanges: Array.isArray(job.worktreeChanges)
-          ? job.worktreeChanges
+          ? job.worktreeChanges.map((change) => ({
+              ...change,
+              // Bảng kê của bản cũ (trước cải tiến 19) thiếu các
+              // trường căn cứ phía nguồn/đích liên kết — chuẩn hoá
+              // về null để lệnh gộp nhận diện đúng là "không kiểm
+              // chứng được" và từ chối gộp mặc định.
+              sourceSha256:
+                typeof change.sourceSha256 === "string"
+                  ? change.sourceSha256
+                  : null,
+              linkTarget:
+                typeof change.linkTarget === "string"
+                  ? change.linkTarget
+                  : null,
+              sourceLinkTarget:
+                typeof change.sourceLinkTarget === "string"
+                  ? change.sourceLinkTarget
+                  : null,
+            }))
           : [],
+        worktreeAppliedAt:
+          typeof job.worktreeAppliedAt === "string"
+            ? job.worktreeAppliedAt
+            : null,
         artifacts: Array.isArray(job.artifacts) ? job.artifacts : [],
         timeoutMs: typeof job.timeoutMs === "number" ? job.timeoutMs : null,
       }));
