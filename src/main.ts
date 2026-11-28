@@ -1,0 +1,195 @@
+#!/usr/bin/env node
+// Điểm lắp ráp (composition root): nơi duy nhất nối ui -> domain -> infra.
+// Đọc cấu hình cổng chính sách từ <data>/config.json nếu có (không có thì
+// dùng cấu hình mặc định trong domain), dựng nhân, rồi giao cho CLI.
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { Kernel } from "./domain/kernel.js";
+import { defaultPolicyConfig, type PolicyConfig } from "./domain/policy.js";
+import {
+  AgentWorker,
+  type AgentWorkerConfig,
+} from "./infra/agentWorker.js";
+import { FileArtifactInventory } from "./infra/fileArtifactInventory.js";
+import { FileWorktreeInventory } from "./infra/fileWorktree.js";
+import { FileJobStore } from "./infra/fileJobStore.js";
+import { FileJournal } from "./infra/fileJournal.js";
+import { FileStopSignal } from "./infra/fileStopSignal.js";
+import { UnshareIsolator } from "./infra/isolation.js";
+import { MockWorker } from "./infra/mockWorker.js";
+import { sleep } from "./infra/scheduler.js";
+import { Sha256Hasher } from "./infra/sha256Hasher.js";
+import { ShellWorker } from "./infra/shellWorker.js";
+import { systemClock, uuidGen } from "./infra/system.js";
+import { SandboxWorkerEnvironment } from "./infra/workerEnvironment.js";
+import { runCli } from "./ui/cli.js";
+
+function extractDataDir(argv: string[]): { dataDir: string; rest: string[] } {
+  const idx = argv.indexOf("--data");
+  if (idx < 0) {
+    return { dataDir: ".ai-os-data", rest: argv };
+  }
+  const dataDir = argv[idx + 1] ?? ".ai-os-data";
+  const rest = [...argv.slice(0, idx), ...argv.slice(idx + 2)];
+  return { dataDir, rest };
+}
+
+/** Hình dạng file config.json: các trường cổng chính sách + mục agentWorker + token dashboard. */
+interface OsConfigFile extends Partial<PolicyConfig> {
+  agentWorker?: { command?: unknown; args?: unknown };
+  dashboardToken?: unknown;
+}
+
+interface LoadedConfig {
+  policy: PolicyConfig;
+  /** Cấu hình lệnh agent ngoài; null = chưa cấu hình (việc agent sẽ failed rõ lý do). */
+  agentWorker: AgentWorkerConfig | null;
+  /**
+   * Token xác thực của bảng điều khiển web lấy từ trường "dashboardToken"
+   * trong config.json; null = file không có. Biến môi trường
+   * AI_OS_DASHBOARD_TOKEN (nếu đặt) THẮNG trường này — phân giải ở dưới.
+   */
+  dashboardToken: string | null;
+}
+
+async function loadConfig(dataDir: string): Promise<LoadedConfig> {
+  try {
+    const raw = await readFile(join(dataDir, "config.json"), "utf8");
+    const parsed = JSON.parse(raw) as OsConfigFile;
+    const { agentWorker, dashboardToken: rawDashboardToken, ...policyOverrides } =
+      parsed;
+    const dashboardToken =
+      typeof rawDashboardToken === "string" && rawDashboardToken.length > 0
+        ? rawDashboardToken
+        : null;
+    const agentConfig: AgentWorkerConfig | null =
+      agentWorker && typeof agentWorker.command === "string"
+        ? {
+            command: agentWorker.command,
+            args: Array.isArray(agentWorker.args)
+              ? agentWorker.args.filter(
+                  (arg): arg is string => typeof arg === "string",
+                )
+              : [],
+          }
+        : null;
+    return {
+      policy: { ...defaultPolicyConfig, ...policyOverrides },
+      agentWorker: agentConfig,
+      dashboardToken,
+    };
+  } catch {
+    return { policy: defaultPolicyConfig, agentWorker: null, dashboardToken: null };
+  }
+}
+
+const { dataDir, rest } = extractDataDir(process.argv.slice(2));
+const loaded = await loadConfig(dataDir);
+const config = loaded.policy;
+
+// Múi giờ của tiến trình cho LỊCH GIỜ TƯỜNG hằng ngày (--daily): Intl tự
+// tôn trọng biến môi trường TZ nếu có, không thì dùng múi giờ hệ thống —
+// nhân nhận đúng múi giờ này để dịch "HH:MM" sang mốc ISO (quy tắc ghi
+// ở domain/wallclock.ts).
+const osTimeZone =
+  Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC";
+
+const hasher = new Sha256Hasher();
+const store = new FileJobStore(join(dataDir, "queue.json"));
+const journal = new FileJournal(join(dataDir, "journal.jsonl"), hasher);
+const stopSignal = new FileStopSignal(join(dataDir, "STOP"));
+
+// Cổng môi trường chạy đã thắt chặt, DÙNG CHUNG cho mọi worker thật:
+// thư mục riêng của việc dưới <data>/sandbox + biến môi trường đã gột
+// (xem infra/workerEnvironment.ts). Cấu hình worktree đi kèm: thư mục
+// dữ liệu của OS được phân giải TUYỆT ĐỐI để cổng dựng hàng rào chống
+// chồng lấp với thư mục nguồn worktree (nguồn chứa/nằm trong thư mục
+// dữ liệu đều bị cấm — xem infra/fileWorktree.ts).
+const workerEnvironment = new SandboxWorkerEnvironment(
+  join(dataDir, "sandbox"),
+  process.env,
+  { dataDir: resolve(dataDir) },
+);
+
+// TẦNG CÁCH LY mức hệ điều hành bằng namespace (unshare), DÙNG CHUNG
+// cho cả worker shell lẫn worker agent, với công tắc workerIsolation
+// trong cấu hình: bật (mặc định) thì tự dò khả năng của máy MỘT lần
+// (kết quả dò được nhớ trong bộ bọc dùng chung này), không dùng được
+// thì lùi về cổng môi trường — mức thực tế luôn ghi vào kết quả +
+// nhật ký (sự kiện job.isolation) cho cả hai loại việc. Công tắc
+// RIÊNG workerFilesystemIsolation (mặc định bật) điều khiển mức gốc
+// file riêng ("jail") dựng bằng bind mount + chroot trong mount
+// namespace — tắt riêng nó thì việc dừng ở mức namespaces. Công tắc
+// RIÊNG workerPidIsolation (mặc định bật) điều khiển PID namespace
+// trong mức jail (mức "jail+pid") — tắt riêng nó thì việc ở mức jail
+// thường, dùng chung namespace tiến trình với máy chủ.
+const workerIsolator = new UnshareIsolator({
+  enabled: config.workerIsolation,
+  filesystemEnabled: config.workerFilesystemIsolation,
+  pidEnabled: config.workerPidIsolation,
+});
+
+const kernel = new Kernel({
+  store,
+  journal,
+  stopSignal,
+  // Bộ kiểm kê sản phẩm đầu ra trên CÙNG gốc hộp cát mà cổng môi trường
+  // cho worker chạy: việc "done" xong là nhân kiểm kê thư mục riêng của
+  // nó và lưu danh sách file (kèm mã băm) vào hồ sơ việc.
+  artifactInventory: new FileArtifactInventory(join(dataDir, "sandbox")),
+  // Bộ sổ sách worktree trên CÙNG gốc hộp cát: lần chạy của việc
+  // worktree kết thúc là nhân tính bảng kê thay đổi của bản sao so
+  // với nguồn, lưu vào hồ sơ việc, rồi dọn bản sao.
+  worktreeInventory: new FileWorktreeInventory(join(dataDir, "sandbox")),
+  workers: {
+    // Worker shell chạy qua cổng môi trường trên, giới hạn bộ nhớ từ
+    // cấu hình, và tầng cách ly namespace dùng chung ở trên.
+    shell: new ShellWorker(config.workerTimeoutMs, {
+      environment: workerEnvironment,
+      memoryLimitMb: config.workerMemoryLimitMb,
+      isolator: workerIsolator,
+    }),
+    mock: new MockWorker(),
+    // Worker agent chỉ được lắp khi config.json có mục "agentWorker" —
+    // chưa cấu hình thì việc loại agent failed kèm lý do rõ ràng từ nhân.
+    // Agent cũng chạy qua CÙNG cổng môi trường + cùng giới hạn bộ nhớ
+    // (thi hành bằng vỏ bọc ulimit + exec — xem infra/agentWorker.ts)
+    // và CÙNG tầng cách ly namespace (bọc theo mảng tham số).
+    ...(loaded.agentWorker
+      ? {
+          agent: new AgentWorker(loaded.agentWorker, config.workerTimeoutMs, {
+            environment: workerEnvironment,
+            memoryLimitMb: config.workerMemoryLimitMb,
+            isolator: workerIsolator,
+          }),
+        }
+      : {}),
+  },
+  clock: systemClock,
+  idGen: uuidGen,
+  sleeper: { sleep },
+  config,
+  timeZone: osTimeZone,
+});
+
+// Token bảng điều khiển: biến môi trường thắng file cấu hình; cả hai
+// đều không có thì null — lệnh dashboard sẽ từ chối khởi động (không
+// chạy mở). Token chỉ sống trong bộ nhớ tiến trình dashboard, không
+// bao giờ được ghi xuống thư mục dữ liệu hay nhật ký.
+const envDashboardToken = process.env.AI_OS_DASHBOARD_TOKEN;
+const dashboardToken =
+  envDashboardToken && envDashboardToken.length > 0
+    ? envDashboardToken
+    : loaded.dashboardToken;
+
+const exitCode = await runCli(rest, {
+  kernel,
+  journal,
+  hasher,
+  config,
+  isStopped: () => stopSignal.isStopped(),
+  engageStop: () => stopSignal.engage(systemClock.nowIso()),
+  releaseStop: () => stopSignal.release(),
+  dashboardToken,
+});
+process.exitCode = exitCode;
