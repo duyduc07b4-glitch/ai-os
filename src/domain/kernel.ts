@@ -16,6 +16,7 @@ import {
 import type {
   ArtifactInventory,
   Clock,
+  DataLock,
   IdGen,
   JobRunRecord,
   Journal,
@@ -68,6 +69,20 @@ export interface KernelDeps {
    * nhịp heartbeat. Không lắp thì lệnh gộp từ chối rõ ràng.
    */
   worktreeApplier?: WorktreeApplier;
+  /**
+   * KHOÁ thư mục dữ liệu (tuỳ chọn): khi được lắp, mọi thao tác SỬA
+   * trạng thái của nhân (nạp việc, huỷ việc, chạy lại việc, gộp
+   * worktree, và từng chu kỳ chạy) đều chạy TRONG khoá — một tiến
+   * trình ai-os thứ hai trên cùng thư mục dữ liệu sẽ nhận lỗi rõ
+   * ràng "đang bị khoá" thay vì ghi đè lẫn nhau làm mất việc. Khoá
+   * được giữ theo TỪNG thao tác/chu kỳ rồi nhả ngay (chế độ serve
+   * nhả khoá giữa các chu kỳ, nên lệnh khác vẫn chen vào được giữa
+   * hai chu kỳ); các lần ghi nhật ký bên trong dùng CÙNG thể hiện
+   * khoá qua tính lồng nhau của nó. Không lắp thì nhân chạy không
+   * khoá như trước (test trong bộ nhớ, hoặc chạy một mình một tiến
+   * trình và chủ tự chịu trách nhiệm không mở tiến trình thứ hai).
+   */
+  dataLock?: DataLock;
   clock: Clock;
   idGen: IdGen;
   sleeper: Sleeper;
@@ -210,6 +225,14 @@ export class Kernel {
     return this.deps.timeZone ?? "UTC";
   }
 
+  /**
+   * Chạy một thao tác sửa trạng thái TRONG khoá thư mục dữ liệu khi
+   * khoá được lắp (xem KernelDeps.dataLock); không lắp thì chạy thẳng.
+   */
+  private withDataLock<T>(fn: () => Promise<T>): Promise<T> {
+    return this.deps.dataLock ? this.deps.dataLock.withLock(fn) : fn();
+  }
+
   private log(
     event: string,
     jobId: string | null,
@@ -256,6 +279,10 @@ export class Kernel {
 
   /** Thêm một việc mới vào hàng đợi (trạng thái "queued") và ghi nhật ký. */
   async enqueue(input: EnqueueInput): Promise<Job> {
+    return this.withDataLock(() => this.enqueueLocked(input));
+  }
+
+  private async enqueueLocked(input: EnqueueInput): Promise<Job> {
     const jobs = await this.deps.store.load();
     const job = createJob({
       id: this.deps.idGen.next(),
@@ -347,6 +374,10 @@ export class Kernel {
    * "queued"), nhưng hồ sơ vẫn nằm trong hàng đợi để tra cứu.
    */
   async cancelJob(id: string): Promise<Job> {
+    return this.withDataLock(() => this.cancelJobLocked(id));
+  }
+
+  private async cancelJobLocked(id: string): Promise<Job> {
     const jobs = await this.deps.store.load();
     const job = jobs.find((candidate) => candidate.id === id);
     if (!job) {
@@ -381,6 +412,10 @@ export class Kernel {
    * yên "failed"). Việc không ở trạng thái "failed" thì ném lỗi rõ.
    */
   async requeueJob(id: string): Promise<Job> {
+    return this.withDataLock(() => this.requeueJobLocked(id));
+  }
+
+  private async requeueJobLocked(id: string): Promise<Job> {
     const jobs = await this.deps.store.load();
     const job = jobs.find((candidate) => candidate.id === id);
     if (!job) {
@@ -423,6 +458,13 @@ export class Kernel {
    * đạt thì ném lỗi rõ lý do như cancelJob/requeueJob.
    */
   async applyWorktree(
+    id: string,
+    options: { dryRun: boolean },
+  ): Promise<WorktreeApplyOutcome> {
+    return this.withDataLock(() => this.applyWorktreeLocked(id, options));
+  }
+
+  private async applyWorktreeLocked(
     id: string,
     options: { dryRun: boolean },
   ): Promise<WorktreeApplyOutcome> {
@@ -571,6 +613,10 @@ export class Kernel {
    *    job.reschedule.skipped).
    */
   async runCycle(cycle: number): Promise<CycleSummary> {
+    return this.withDataLock(() => this.runCycleLocked(cycle));
+  }
+
+  private async runCycleLocked(cycle: number): Promise<CycleSummary> {
     const { config } = this.deps;
     if (await this.deps.stopSignal.isStopped()) {
       await this.log(

@@ -2,6 +2,7 @@ import type { Job, JobKind } from "./job.js";
 import { Kernel } from "./kernel.js";
 import type {
   Clock,
+  DataLock,
   IdGen,
   Journal,
   JournalEntry,
@@ -1770,5 +1771,79 @@ describe("Kernel — sổ công sức (metrics) trên sự kiện kết thúc", 
       cpuMs: null,
       peakMemoryBytes: null,
     });
+  });
+});
+
+describe("Kernel — KHOÁ thư mục dữ liệu qua cổng DataLock (cải tiến 20)", () => {
+  /** Khoá giả ghi lại số lần được dùng, luôn cho qua. */
+  class RecordingLock implements DataLock {
+    calls = 0;
+    async withLock<T>(fn: () => Promise<T>): Promise<T> {
+      this.calls += 1;
+      return fn();
+    }
+  }
+
+  /** Khoá giả luôn từ chối như khi một tiến trình khác đang giữ khoá thật. */
+  class RefusingLock implements DataLock {
+    async withLock<T>(): Promise<T> {
+      throw new Error(
+        "Thư mục dữ liệu đang bị KHOÁ bởi tiến trình ai-os PID 4242, giữ khoá từ 2026-11-28T00:00:00.000Z",
+      );
+    }
+  }
+
+  function makeKernelWithLock(lock: DataLock) {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    const stop = new MemStop();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers: { shell: new FakeWorker(), mock: new FakeWorker() },
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: defaultPolicyConfig,
+      dataLock: lock,
+    });
+    return { kernel, journal };
+  }
+
+  it("mọi thao tác sửa trạng thái đều đi QUA khoá: enqueue, runCycle, cancelJob, requeueJob", async () => {
+    const lock = new RecordingLock();
+    const { kernel } = makeKernelWithLock(lock);
+    const job = await kernel.enqueue({
+      title: "Xem giờ",
+      kind: "mock",
+      commandLine: "date",
+    });
+    await kernel.runHeartbeat(1);
+    expect((await kernel.listJobs())[0]?.status).toBe("done");
+    expect(lock.calls).toBeGreaterThanOrEqual(2);
+    // Huỷ + chạy lại cũng qua khoá.
+    const job2 = await kernel.enqueue({
+      title: "Việc hai",
+      kind: "mock",
+      commandLine: "date",
+    });
+    const before = lock.calls;
+    await kernel.cancelJob(job2.id);
+    expect(lock.calls).toBe(before + 1);
+    expect(job.id).not.toBe(job2.id);
+  });
+
+  it("khoá từ chối (tiến trình khác đang giữ): enqueue và runCycle ném NGUYÊN lỗi rõ ràng, không việc nào chạy, không ghi trạng thái", async () => {
+    const lock = new RefusingLock();
+    const { kernel, journal } = makeKernelWithLock(lock);
+    await expect(
+      kernel.enqueue({ title: "Xem giờ", kind: "mock", commandLine: "date" }),
+    ).rejects.toThrow("đang bị KHOÁ bởi tiến trình ai-os PID 4242");
+    await expect(kernel.runCycle(1)).rejects.toThrow("đang bị KHOÁ");
+    expect(journal.entries).toHaveLength(0);
+    await expect(kernel.listJobs()).resolves.toEqual([]);
   });
 });

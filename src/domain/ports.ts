@@ -69,6 +69,32 @@ export interface Journal {
   recent(limit: number): Promise<JournalEntry[]>;
   /** Toàn bộ nhật ký theo thứ tự ghi — phục vụ kiểm chứng chuỗi băm. */
   all(): Promise<JournalEntry[]>;
+  /**
+   * Cảnh báo của lần đọc gần nhất (tuỳ chọn — cài đặt nào không có
+   * khái niệm này thì khỏi cài): khác null khi lần đọc vừa rồi gặp
+   * DÒNG CUỐI BỊ CỤT do ghi dở (tiến trình bị tắt giữa lúc ghi thêm)
+   * và đã bỏ qua đoạn cụt đó. Đây là cảnh báo RIÊNG, phân biệt rõ với
+   * "gãy chuỗi băm": các mục còn lại vẫn nguyên vẹn và kiểm chứng
+   * được bình thường. Dòng hỏng ở GIỮA nhật ký không đi qua đường
+   * này — đó là lỗi nghiêm trọng, bộ đọc ném lỗi thay vì cảnh báo.
+   */
+  readWarning?(): string | null;
+}
+
+/**
+ * KHOÁ ĐỘC QUYỀN của thư mục dữ liệu: tại một thời điểm chỉ MỘT tiến
+ * trình ai-os được ở trong vùng tới hạn (đọc–sửa–ghi hàng đợi, vòng
+ * chạy nhân, ghi thêm nhật ký). Tiến trình thứ hai trên CÙNG thư mục
+ * dữ liệu gặp khoá đang sống thì nhận LỖI RÕ RÀNG (ai đang giữ khoá,
+ * từ khi nào) thay vì ghi đè lẫn nhau làm mất việc/hỏng dữ liệu.
+ * Khoá là khoá tư vấn (advisory) ở tầng hạ tầng: tiến trình giữ khoá
+ * chết đi thì khoá được nhận diện là cũ hồi và thu hồi an toàn.
+ * Nhân dùng cổng này quanh các thao tác sửa trạng thái; không lắp
+ * (test với kho giả trong bộ nhớ) thì các thao tác chạy không khoá
+ * như trước.
+ */
+export interface DataLock {
+  withLock<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 /** Bộ băm một chiều (SHA-256) — domain chỉ khai nhu cầu, infra cài bằng node:crypto. */
