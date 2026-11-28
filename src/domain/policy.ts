@@ -3,6 +3,7 @@
 // kèm lý do ghi vào nhật ký; nó không bao giờ tự nới luật.
 import { evaluateDependencies, indexById } from "./dependencies.js";
 import type { Job } from "./job.js";
+import type { SandboxBackendKind } from "./ports.js";
 
 export interface PolicyConfig {
   /** Các chuỗi con bị cấm xuất hiện trong dòng lệnh (so khớp không phân biệt hoa thường). */
@@ -65,6 +66,37 @@ export interface PolicyConfig {
    * /proc mới không gắn được trên máy này).
    */
   workerPidIsolation: boolean;
+  /**
+   * BACKEND SANDBOX cho worker (xem cổng SandboxBackend ở
+   * domain/ports.ts và infra/sandbox.ts): "namespaces" (mặc định) =
+   * tầng cách ly unshare hiện có với các công tắc workerIsolation/
+   * workerFilesystemIsolation/workerPidIsolation ở trên — giữ
+   * nguyên hành vi cũ. "docker" = mỗi lần chạy là một HỘP DOCKER
+   * dùng-một-lần (mạng tắt, thư mục việc gắn tại /work, trần bộ
+   * nhớ/CPU bằng cgroup). Chọn "docker" mà máy không có Docker thì
+   * backend TỰ HẠ xuống "namespaces" và ghi chú của từng lần chạy
+   * nói nổi bật chuyện hạ cấp (mức ghi vào nhật ký là mức thật).
+   * Khi backend là "docker", ba công tắc cách ly namespace ở trên
+   * chỉ còn tác dụng ở đường hạ cấp.
+   */
+  workerSandbox: SandboxBackendKind;
+  /**
+   * Ảnh Docker cho backend "docker" (chủ chỉ định trong config.json):
+   * ảnh phải chứa `sh` cho việc shell, và chứa chính lệnh agent đã
+   * cấu hình cho việc agent. Mặc định "alpine:latest" — ảnh nhỏ phổ
+   * biến có shell. OS KHÔNG tự kéo ảnh: ảnh phải có sẵn trên máy
+   * (chủ tự `docker pull` trước), thiếu ảnh thì lần chạy failed rõ
+   * lý do từ chính thông điệp của docker.
+   */
+  workerDockerImage: string;
+  /**
+   * Trần CPU cho hộp Docker (số CPU, thi hành bằng cờ --cpus — trần
+   * cgroup thật). Chỉ áp cho backend "docker". <= 0 = không đặt trần
+   * CPU. Trần bộ nhớ của hộp lấy từ workerMemoryLimitMb (ở đó là
+   * trần bộ nhớ ẢO qua ulimit cho backend namespace; ở backend
+   * Docker cùng con số đó thành trần bộ nhớ THẬT qua --memory).
+   */
+  workerDockerCpus: number;
   /** Nghỉ giữa hai chu kỳ heartbeat (mili-giây); 0 = chạy liền. */
   cycleDelayMs: number;
 }
@@ -90,6 +122,9 @@ export const defaultPolicyConfig: PolicyConfig = {
   workerIsolation: true,
   workerFilesystemIsolation: true,
   workerPidIsolation: true,
+  workerSandbox: "namespaces",
+  workerDockerImage: "alpine:latest",
+  workerDockerCpus: 1,
   cycleDelayMs: 0,
 };
 

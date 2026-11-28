@@ -132,6 +132,13 @@ export interface StopSignal {
  *   chỉ với cổng môi trường (thư mục riêng + gột biến + trần bộ nhớ).
  * - "off": chủ đã TẮT tầng cách ly trong cấu hình (workerIsolation) —
  *   việc chạy chỉ với cổng môi trường, theo lựa chọn của chủ.
+ * - "docker": việc chạy trong một HỘP DOCKER dùng-một-lần (backend
+ *   sandbox Docker — xem cổng SandboxBackend bên dưới): mạng tắt ở
+ *   mức container (--network none), thư mục việc gắn tại /work là
+ *   vùng ghi duy nhất được chia sẻ với máy chủ, trần bộ nhớ/CPU là
+ *   trần CGROUP thật của Docker (không phải ulimit như các mức
+ *   namespace). Hộp dùng chung nhân với máy chủ — là container,
+ *   không phải máy ảo.
  */
 export type IsolationLevel =
   | "jail+pid"
@@ -139,7 +146,135 @@ export type IsolationLevel =
   | "namespaces"
   | "network"
   | "none"
-  | "off";
+  | "off"
+  | "docker";
+
+/**
+ * Tên các BACKEND SANDBOX đã có cài đặt — cấu hình chọn một tên
+ * (PolicyConfig.workerSandbox). Backend microVM từ xa (kiểu
+ * E2B/Daytona) là một tên MỚI trong tương lai: cổng SandboxBackend
+ * bên dưới đã khai đúng hình dạng cho nó (một lần chạy có lệnh khởi
+ * chạy nội bộ làm tay cầm, một dãy lệnh kết liễu hộp, một mức + ghi
+ * chú cách ly) nhưng mẻ này KHÔNG cài đặt backend nào như vậy.
+ */
+export type SandboxBackendKind = "namespaces" | "docker";
+
+/**
+ * Bối cảnh một lần chạy mà worker truyền cho backend sandbox: mọi
+ * thứ backend cần để dựng hộp quanh đúng lần chạy đó. Thư mục việc
+ * là đường dẫn TUYỆT ĐỐI trên máy chủ (thư mục riêng của việc, hoặc
+ * bản sao worktree của nó — cổng môi trường quyết định); backend
+ * Docker gắn nó tại /work trong hộp, backend namespace dùng nó làm
+ * vùng ghi của mức jail.
+ */
+export interface SandboxLaunchContext {
+  /** Thư mục làm việc của việc trên máy chủ (đã được cổng môi trường tạo). */
+  workDir: string;
+  /** Id của việc — backend Docker dùng để đặt tên hộp duy nhất theo việc + lần thử. */
+  jobId: string;
+  /** Số lần đã thử lại của việc ở lần chạy này (0 = lần đầu) — hậu tố tên hộp Docker. */
+  attempt: number;
+  /**
+   * Trần bộ nhớ hiệu lực của lần chạy (MB) — BACKEND có trách nhiệm
+   * thi hành nó bên trong lần chạy mình dựng: backend namespace nhúng
+   * `ulimit -v` vào lệnh khởi chạy, backend Docker đặt cờ cgroup
+   * --memory. Vì vậy worker truyền DÒNG LỆNH/ARGV THÔ (chưa bọc
+   * ulimit) cho cổng này. <= 0 = không đặt trần.
+   */
+  memoryLimitMb: number;
+  /**
+   * Bộ biến môi trường ĐÃ GỘT của việc (cổng môi trường dựng). Backend
+   * namespace không cần trường này (worker truyền env thẳng cho tiến
+   * trình con khi spawn); backend Docker phải biến nó thành các cờ
+   * -e vì tiến trình `docker` con không tự truyền env của nó vào hộp.
+   */
+  env: Record<string, string>;
+}
+
+/** Một bước của dãy KẾT LIỄU HỘP: một lệnh chạy trên máy chủ, lỗi của nó bị bỏ qua theo thiết kế. */
+export interface SandboxForceKillStep {
+  file: string;
+  args: string[];
+}
+
+/**
+ * Một LẦN CHẠY ĐÃ DỰNG XONG trong hộp: worker chỉ việc spawn
+ * (file, args) và áp kỷ luật kết liễu mà lần chạy khai báo. Đây là
+ * điểm tổng quát hoá cho backend từ xa sau này: với backend Docker,
+ * (file, args) là CLI `docker run ...` trên máy chủ và forceKill là
+ * dãy `docker kill`/`docker rm -f` theo TÊN HỘP — giết tiến trình
+ * CLI không thôi KHÔNG dừng được hộp; với backend microVM từ xa,
+ * (file, args) sẽ là tay cầm nội bộ tương đương và forceKill là lời
+ * gọi huỷ sandbox của nhà cung cấp.
+ */
+export interface SandboxLaunch {
+  /** Chương trình khởi chạy trực tiếp trên máy chủ ("unshare"/"sh"/chương trình gốc, hoặc "docker"). */
+  file: string;
+  /** Tham số đầy đủ cho chương trình đó. */
+  args: string[];
+  /** Mức cách ly THỰC TẾ của lần chạy này — backend hạ cấp thì mức này là mức đã hạ, không phải mức được xin. */
+  level: IsolationLevel;
+  /** Câu ghi chú đầy đủ — worker nối vào cuối đầu ra của việc, nhân ghi vào nhật ký (sự kiện job.isolation). */
+  note: string;
+  /**
+   * Tín hiệu giết TIẾN TRÌNH CON TRỰC TIẾP khi quá trần (thời gian/đầu
+   * ra): "SIGKILL" khi lệnh thật chạy sau một lớp bọc chặn SIGTERM
+   * (unshare) hay sau CLI docker; "SIGTERM" khi tiến trình con trực
+   * tiếp là chính việc. Backend quyết, worker chỉ thi hành.
+   */
+  killSignal: "SIGKILL" | "SIGTERM";
+  /**
+   * Dãy lệnh kết liễu HỘP phải chạy (tuần tự, bỏ qua lỗi) khi lần
+   * chạy bị giết vì quá trần — null khi giết tiến trình con trực
+   * tiếp là đủ (mọi backend chạy trong tiến trình con: namespace).
+   * Backend Docker: giết hộp theo tên (docker kill + docker rm -f),
+   * vì SIGKILL vào CLI docker không dừng container.
+   */
+  forceKill: SandboxForceKillStep[] | null;
+  /**
+   * Cây tiến trình con trực tiếp có ĐẠI DIỆN trung thực cho việc
+   * hay không — quyết định worker có lấy mẫu CPU/bộ nhớ qua /proc
+   * cho sổ công sức hay không. Backend namespace: true (tiến trình
+   * con là việc, có thể sau unshare). Backend Docker: false — tiến
+   * trình con chỉ là CLI khách mỏng, số đo của nó KHÔNG phải của
+   * việc trong hộp; worker để cpuMs/peakMemoryBytes là null thay vì
+   * ghi số sai (thời lượng tường vẫn đo bình thường quanh lần chạy).
+   */
+  sampleProcessTree: boolean;
+}
+
+/**
+ * Cổng BACKEND SANDBOX: hợp đồng "chạy một lệnh trong một hộp" mà
+ * cả worker shell (dòng lệnh) lẫn worker agent (mảng tham số) dùng
+ * chung. Domain chỉ khai nhu cầu; infra cài đặt:
+ * - backend "namespaces": bọc tầng cách ly unshare hiện có
+ *   (infra/isolation.ts) — các mức jail+pid/jail/namespaces/network/
+ *   none/off như cũ, không đổi hành vi.
+ * - backend "docker": mỗi lần chạy là một container dùng-một-lần.
+ * Backend được chọn theo cấu hình KHÔNG có nghĩa là mức đó luôn đạt:
+ * backend Docker được chọn mà máy không có Docker thì nó HẠ XUỐNG
+ * backend namespace và ghi chú của lần chạy nói NỔI BẬT chuyện hạ
+ * cấp — mức ghi vào sổ luôn là mức thật, theo đúng tiền lệ hạ cấp
+ * của tầng namespace.
+ */
+export interface SandboxBackend {
+  /** Tên backend — khớp SandboxBackendKind của các cài đặt hiện có. */
+  readonly kind: SandboxBackendKind;
+  /** Dựng lần chạy cho một DÒNG LỆNH shell (worker shell): đích cuối trong hộp là `sh -c <lệnh>`. */
+  prepareCommandLine(
+    commandLine: string,
+    context: SandboxLaunchContext,
+  ): Promise<SandboxLaunch>;
+  /**
+   * Dựng lần chạy cho một MẢNG THAM SỐ (worker agent): argv giữ
+   * nguyên từng phần tử, không nối chuỗi qua shell — như kỷ luật
+   * wrapArgv của tầng namespace.
+   */
+  prepareArgv(
+    argv: readonly string[],
+    context: SandboxLaunchContext,
+  ): Promise<SandboxLaunch>;
+}
 
 /**
  * Số đo một lần chạy do WORKER tự đo được — nguyên liệu cho sổ công sức
