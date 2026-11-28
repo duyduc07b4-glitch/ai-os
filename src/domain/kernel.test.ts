@@ -1,0 +1,1774 @@
+import type { Job, JobKind } from "./job.js";
+import { Kernel } from "./kernel.js";
+import type {
+  Clock,
+  IdGen,
+  Journal,
+  JournalEntry,
+  JobStore,
+  Sleeper,
+  StopSignal,
+  WorkerResult,
+  WorkerRunner,
+} from "./ports.js";
+import { defaultPolicyConfig, type PolicyConfig } from "./policy.js";
+
+/**
+ * Worker giả định nghĩa ngay trong test (domain không được import infra —
+ * cổng kiểm tra của khung bắt đúng lỗi này). Quy ước giống bản ở infra:
+ * dòng lệnh chứa "mock-fail" thì thất bại, còn lại thành công.
+ */
+class FakeWorker implements WorkerRunner {
+  async run(job: Job): Promise<WorkerResult> {
+    if (job.commandLine.includes("mock-fail")) {
+      return { ok: false, exitCode: 1, output: "fake: thất bại theo kịch bản." };
+    }
+    return { ok: true, exitCode: 0, output: `fake: đã chạy "${job.commandLine}".` };
+  }
+}
+
+// --- Bản giả hạ tầng, cài ngay trong test: nhân chạy không cần file thật. ---
+
+/** Worker "chập chờn": failTimes lần chạy đầu thất bại, từ lần sau thành công. */
+class FlakyWorker implements WorkerRunner {
+  private runs = 0;
+  constructor(private readonly failTimes: number) {}
+  async run(job: Job): Promise<WorkerResult> {
+    this.runs += 1;
+    if (this.runs <= this.failTimes) {
+      return { ok: false, exitCode: 1, output: "flaky: lỗi tạm thời." };
+    }
+    return {
+      ok: true,
+      exitCode: 0,
+      output: `flaky: đã chạy "${job.commandLine}".`,
+    };
+  }
+}
+
+/** Worker agent giả: ghi lại mọi prompt đã nhận để kiểm chứng việc truyền prompt. */
+class PromptRecordingWorker implements WorkerRunner {
+  readonly receivedPrompts: string[] = [];
+  async run(job: Job): Promise<WorkerResult> {
+    this.receivedPrompts.push(job.commandLine);
+    return {
+      ok: true,
+      exitCode: 0,
+      output: `agent-fake: đã xử lý prompt "${job.commandLine}".`,
+    };
+  }
+}
+
+/**
+ * Worker giả bật công tắc STOP ngay GIỮA lúc đang chạy việc — dùng để chứng
+ * minh serve cho chu kỳ hiện tại chạy xong gọn gàng rồi mới dừng vòng lặp.
+ */
+class StopFlippingWorker implements WorkerRunner {
+  constructor(private readonly stop: MemStop) {}
+  async run(job: Job): Promise<WorkerResult> {
+    this.stop.stopped = true;
+    return {
+      ok: true,
+      exitCode: 0,
+      output: `stop-flip: đã chạy "${job.commandLine}".`,
+    };
+  }
+}
+
+/**
+ * Bộ ngủ giả có kịch bản: ghi lại mọi lần được gọi (kèm số mili-giây) và
+ * chạy kịch bản theo số thứ tự lần ngủ — test điều khiển thời gian hoàn
+ * toàn, không chờ thời gian thật.
+ */
+function scriptedSleeper(onSleep: (call: number) => Promise<void> | void) {
+  const calls: number[] = [];
+  const sleeper: Sleeper = {
+    sleep: async (ms: number) => {
+      calls.push(ms);
+      await onSleep(calls.length);
+    },
+  };
+  return { sleeper, calls };
+}
+
+class MemStore implements JobStore {
+  private jobs: Job[] = [];
+  async load(): Promise<Job[]> {
+    return structuredClone(this.jobs);
+  }
+  async save(jobs: Job[]): Promise<void> {
+    this.jobs = structuredClone(jobs);
+  }
+}
+
+class MemJournal implements Journal {
+  entries: JournalEntry[] = [];
+  async append(entry: JournalEntry): Promise<void> {
+    this.entries.push(entry);
+  }
+  async recent(limit: number): Promise<JournalEntry[]> {
+    return this.entries.slice(-limit);
+  }
+  async all(): Promise<JournalEntry[]> {
+    return [...this.entries];
+  }
+}
+
+class MemStop implements StopSignal {
+  stopped = false;
+  async isStopped(): Promise<boolean> {
+    return this.stopped;
+  }
+}
+
+const fixedClock: Clock = { nowIso: () => "2026-11-28T00:00:00.000Z" };
+const noSleep: Sleeper = { sleep: async () => {} };
+
+/**
+ * Đồng hồ giả điều khiển được: test tự quyết "bây giờ" là mấy giờ và cho
+ * thời gian trôi theo ý mình — không ai phải chờ thời gian thật.
+ */
+class MutableClock implements Clock {
+  private nowMs: number;
+  constructor(startIso: string) {
+    this.nowMs = Date.parse(startIso);
+  }
+  nowIso(): string {
+    return new Date(this.nowMs).toISOString();
+  }
+  advanceMs(ms: number): void {
+    this.nowMs += ms;
+  }
+}
+
+function makeKernel(
+  config: PolicyConfig = defaultPolicyConfig,
+  workers: Partial<Record<JobKind, WorkerRunner>> = {
+    shell: new FakeWorker(),
+    mock: new FakeWorker(),
+  },
+  sleeper: Sleeper = noSleep,
+  clock: Clock = fixedClock,
+  timeZone?: string,
+) {
+  const store = new MemStore();
+  const journal = new MemJournal();
+  const stop = new MemStop();
+  let counter = 0;
+  const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+  const kernel = new Kernel({
+    store,
+    journal,
+    stopSignal: stop,
+    workers,
+    clock,
+    idGen,
+    sleeper,
+    config,
+    timeZone,
+  });
+  return { kernel, journal, stop };
+}
+
+describe("Kernel — heartbeat với worker giả", () => {
+  it("chạy việc an toàn từ queued sang done và ghi nhật ký đầy đủ", async () => {
+    const { kernel, journal } = makeKernel();
+    await kernel.enqueue({ title: "Xem giờ", kind: "mock", commandLine: "date" });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    expect(jobs[0]?.exitCode).toBe(0);
+
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.enqueued");
+    expect(events).toContain("job.started");
+    expect(events).toContain("job.done");
+  });
+
+  it("chặn việc chứa hành động bị cấm: trạng thái blocked, không chạy worker", async () => {
+    const { kernel, journal } = makeKernel();
+    await kernel.enqueue({
+      title: "Việc nguy hiểm",
+      kind: "shell",
+      commandLine: "rm -rf /tmp/x",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.blocked).toBe(1);
+    expect(summaries[0]?.ran).toBe(0);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("blocked");
+    expect(jobs[0]?.blockedReason).toContain("rm -rf");
+    expect(journal.entries.map((e) => e.event)).toContain("job.blocked");
+  });
+
+  it("việc worker báo lỗi chuyển sang failed, không làm sập chu kỳ", async () => {
+    const { kernel } = makeKernel();
+    await kernel.enqueue({ title: "Sẽ lỗi", kind: "mock", commandLine: "mock-fail" });
+    await kernel.enqueue({ title: "Sẽ xong", kind: "mock", commandLine: "date" });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(2);
+    expect(summaries[0]?.failed).toBe(1);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["failed", "done"]);
+  });
+
+  it("trần mỗi chu kỳ: việc thừa chờ sang chu kỳ sau", async () => {
+    const config = { ...defaultPolicyConfig, maxJobsPerCycle: 1 };
+    const { kernel } = makeKernel(config);
+    await kernel.enqueue({ title: "Một", kind: "mock", commandLine: "date" });
+    await kernel.enqueue({ title: "Hai", kind: "mock", commandLine: "date" });
+    const summaries = await kernel.runHeartbeat(2);
+    expect(summaries.map((s) => s.ran)).toEqual([1, 1]);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done"]);
+  });
+});
+
+describe("Kernel — công tắc dừng khẩn cấp STOP", () => {
+  it("STOP bật: heartbeat dừng ngay, việc vẫn nguyên trạng queued", async () => {
+    const { kernel, journal, stop } = makeKernel();
+    await kernel.enqueue({ title: "Chờ", kind: "mock", commandLine: "date" });
+    stop.stopped = true;
+    const summaries = await kernel.runHeartbeat(3);
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]?.halted).toBe(true);
+    expect((await kernel.listJobs())[0]?.status).toBe("queued");
+    expect(journal.entries.map((e) => e.event)).toContain("kernel.halted");
+  });
+
+  it("status() phản ánh đúng STOP và số đếm theo trạng thái", async () => {
+    const { kernel, stop } = makeKernel();
+    await kernel.enqueue({ title: "A", kind: "mock", commandLine: "date" });
+    await kernel.runHeartbeat(1);
+    stop.stopped = true;
+    const status = await kernel.status();
+    expect(status.stopped).toBe(true);
+    expect(status.total).toBe(1);
+    expect(status.counts.done).toBe(1);
+  });
+});
+
+describe("Kernel — độ ưu tiên việc", () => {
+  it("chạy việc ưu tiên cao trước; cùng ưu tiên thì việc nạp trước chạy trước", async () => {
+    const { kernel, journal } = makeKernel();
+    await kernel.enqueue({ title: "Thấp", kind: "mock", commandLine: "date", priority: 0 });
+    await kernel.enqueue({ title: "Cao", kind: "mock", commandLine: "date", priority: 9 });
+    await kernel.enqueue({ title: "Cũng cao", kind: "mock", commandLine: "date", priority: 9 });
+    await kernel.runHeartbeat(1);
+    const started = journal.entries
+      .filter((e) => e.event === "job.started")
+      .map((e) => e.message);
+    expect(started).toEqual([
+      "Worker bắt đầu: Cao",
+      "Worker bắt đầu: Cũng cao",
+      "Worker bắt đầu: Thấp",
+    ]);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done", "done"]);
+  });
+});
+
+describe("Kernel — thử lại việc failed", () => {
+  it("còn lượt thử thì quay lại queued kèm số lần đã thử; hết lượt thì giữ failed", async () => {
+    const { kernel, journal } = makeKernel();
+    await kernel.enqueue({
+      title: "Luôn lỗi",
+      kind: "mock",
+      commandLine: "mock-fail",
+      maxRetries: 2,
+    });
+
+    await kernel.runHeartbeat(1);
+    let job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("queued");
+    expect(job?.attempts).toBe(1);
+
+    await kernel.runHeartbeat(1);
+    job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("queued");
+    expect(job?.attempts).toBe(2);
+
+    await kernel.runHeartbeat(1);
+    job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("failed");
+    expect(job?.attempts).toBe(2);
+
+    const events = journal.entries.map((e) => e.event);
+    expect(events.filter((e) => e === "job.failed")).toHaveLength(3);
+    expect(events.filter((e) => e === "job.retry")).toHaveLength(2);
+  });
+
+  it("việc thử lại thành công ở lượt sau thì sang done", async () => {
+    const flaky = new FlakyWorker(1);
+    const { kernel } = makeKernel(defaultPolicyConfig, {
+      shell: flaky,
+      mock: flaky,
+    });
+    await kernel.enqueue({
+      title: "Chập chờn",
+      kind: "mock",
+      commandLine: "date",
+      maxRetries: 1,
+    });
+    await kernel.runHeartbeat(2);
+    const job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("done");
+    expect(job?.attempts).toBe(1);
+  });
+
+  it("việc agent cũng tôn trọng cơ chế thử lại: lỗi một lần rồi thành công thì done", async () => {
+    const flaky = new FlakyWorker(1);
+    const { kernel } = makeKernel(defaultPolicyConfig, { agent: flaky });
+    await kernel.enqueue({
+      title: "Hỏi agent",
+      kind: "agent",
+      commandLine: "Tóm tắt tình hình nhà máy",
+      maxRetries: 1,
+    });
+    await kernel.runHeartbeat(2);
+    const job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("done");
+    expect(job?.attempts).toBe(1);
+  });
+
+  it("mặc định maxRetries 0: failed là trạng thái cuối, không tự xếp lại", async () => {
+    const { kernel, journal } = makeKernel();
+    await kernel.enqueue({ title: "Lỗi hẳn", kind: "mock", commandLine: "mock-fail" });
+    await kernel.runHeartbeat(2);
+    const job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("failed");
+    expect(job?.attempts).toBe(0);
+    const events = journal.entries.map((e) => e.event);
+    expect(events.filter((e) => e === "job.started")).toHaveLength(1);
+    expect(events).not.toContain("job.retry");
+  });
+});
+
+describe("Kernel — việc loại agent (worker agent)", () => {
+  it("giao đúng prompt nguyên văn cho worker agent và việc sang done kèm đầu ra", async () => {
+    const recorder = new PromptRecordingWorker();
+    const { kernel } = makeKernel(defaultPolicyConfig, { agent: recorder });
+    await kernel.enqueue({
+      title: "Hỏi agent",
+      kind: "agent",
+      commandLine: "Tóm tắt doanh thu tháng 11 cho chủ",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(1);
+    expect(recorder.receivedPrompts).toEqual([
+      "Tóm tắt doanh thu tháng 11 cho chủ",
+    ]);
+    const job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("done");
+    expect(job?.output).toContain("Tóm tắt doanh thu tháng 11 cho chủ");
+  });
+});
+
+describe("Kernel — phụ thuộc việc (dependsOn)", () => {
+  it("chuỗi A→B→C chạy đúng thứ tự qua các chu kỳ; chờ phụ thuộc không phải lỗi", async () => {
+    const { kernel, journal } = makeKernel();
+    const a = await kernel.enqueue({ title: "Bước A", kind: "mock", commandLine: "date" });
+    const b = await kernel.enqueue({
+      title: "Bước B",
+      kind: "mock",
+      commandLine: "date",
+      dependsOn: [a.id],
+    });
+    const c = await kernel.enqueue({
+      title: "Bước C",
+      kind: "mock",
+      commandLine: "date",
+      dependsOn: [b.id],
+    });
+    expect(b.dependsOn).toEqual([a.id]);
+    expect(c.dependsOn).toEqual([b.id]);
+
+    // Chu kỳ 1: chỉ A đủ phụ thuộc — B và C ở yên queued, không bị chặn.
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(1);
+    expect(s1[0]?.blocked).toBe(0);
+    let statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "queued", "queued"]);
+
+    await kernel.runHeartbeat(1);
+    statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done", "queued"]);
+
+    await kernel.runHeartbeat(1);
+    statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done", "done"]);
+
+    const started = journal.entries
+      .filter((e) => e.event === "job.started")
+      .map((e) => e.message);
+    expect(started).toEqual([
+      "Worker bắt đầu: Bước A",
+      "Worker bắt đầu: Bước B",
+      "Worker bắt đầu: Bước C",
+    ]);
+    // Không một sự kiện chặn nào xảy ra trong suốt chuỗi chạy đúng.
+    expect(journal.entries.map((e) => e.event)).not.toContain("job.blocked");
+  });
+
+  it("phụ thuộc failed → việc con bị blocked kèm lý do, và chặn xếp tầng sang việc cháu", async () => {
+    const { kernel, journal } = makeKernel();
+    const a = await kernel.enqueue({ title: "Bước A", kind: "mock", commandLine: "mock-fail" });
+    const b = await kernel.enqueue({
+      title: "Bước B",
+      kind: "mock",
+      commandLine: "date",
+      dependsOn: [a.id],
+    });
+    const c = await kernel.enqueue({
+      title: "Bước C",
+      kind: "mock",
+      commandLine: "date",
+      dependsOn: [b.id],
+    });
+
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.failed).toBe(1);
+    expect(s1[0]?.blocked).toBe(0);
+    let statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["failed", "queued", "queued"]);
+
+    // Chu kỳ 2: bước quét chặn B vì A failed, rồi xếp tầng chặn luôn C vì B blocked.
+    const s2 = await kernel.runHeartbeat(1);
+    expect(s2[0]?.ran).toBe(0);
+    expect(s2[0]?.blocked).toBe(2);
+    const jobs = await kernel.listJobs();
+    expect(jobs.map((j) => j.status)).toEqual(["failed", "blocked", "blocked"]);
+    expect(jobs[1]?.blockedReason).toContain("Bước A");
+    expect(jobs[1]?.blockedReason).toContain("failed");
+    expect(jobs[2]?.blockedReason).toContain("Bước B");
+    expect(jobs[2]?.blockedReason).toContain("blocked");
+
+    const blockedEvents = journal.entries.filter((e) => e.event === "job.blocked");
+    expect(blockedEvents.map((e) => e.jobId)).toEqual([b.id, c.id]);
+    expect(blockedEvents[0]?.message).toContain("Bước A");
+
+    // Trạng thái cuối ổn định: chạy thêm chu kỳ không đổi gì, không treo.
+    await kernel.runHeartbeat(1);
+    statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["failed", "blocked", "blocked"]);
+  });
+
+  it("phụ thuộc bị cổng chính sách chặn → việc con cũng bị blocked kèm lý do phụ thuộc", async () => {
+    const { kernel } = makeKernel();
+    const a = await kernel.enqueue({
+      title: "Việc dọn dẹp",
+      kind: "shell",
+      commandLine: "rm -rf /tmp/x",
+    });
+    await kernel.enqueue({
+      title: "Việc con sạch",
+      kind: "mock",
+      commandLine: "date",
+      dependsOn: [a.id],
+    });
+    await kernel.runHeartbeat(2);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("blocked");
+    expect(jobs[0]?.blockedReason).toContain("rm -rf");
+    expect(jobs[1]?.status).toBe("blocked");
+    // Lý do của việc con là lý do PHỤ THUỘC (nêu việc cha), không phải mẫu cấm.
+    expect(jobs[1]?.blockedReason).toContain("Việc dọn dẹp");
+    expect(jobs[1]?.blockedReason).toContain("blocked");
+    expect(jobs[1]?.blockedReason).not.toContain("bị cấm");
+  });
+
+  it("nhiều phụ thuộc: phải ĐỦ mọi phụ thuộc mới chạy; id liệt kê trùng được khử", async () => {
+    const { kernel } = makeKernel();
+    const a = await kernel.enqueue({ title: "Nguồn 1", kind: "mock", commandLine: "date" });
+    const b = await kernel.enqueue({ title: "Nguồn 2", kind: "mock", commandLine: "date" });
+    const c = await kernel.enqueue({
+      title: "Tổng hợp",
+      kind: "mock",
+      commandLine: "date",
+      dependsOn: [a.id, a.id, b.id],
+    });
+    expect(c.dependsOn).toEqual([a.id, b.id]);
+
+    // Chu kỳ 1 chạy cả hai việc nguồn (trần 4 việc) nhưng việc tổng hợp vẫn chờ.
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(2);
+    let statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done", "queued"]);
+
+    await kernel.runHeartbeat(1);
+    statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done", "done"]);
+  });
+
+  it("nạp việc với id phụ thuộc không tồn tại bị từ chối ngay", async () => {
+    const { kernel } = makeKernel();
+    await expect(
+      kernel.enqueue({
+        title: "Mồ côi",
+        kind: "mock",
+        commandLine: "date",
+        dependsOn: ["job-999"],
+      }),
+    ).rejects.toThrow("job-999");
+    expect(await kernel.listJobs()).toHaveLength(0);
+  });
+
+  it("cổng chính sách vẫn quét chính việc con: lệnh cấm của việc con bị chặn theo mẫu cấm", async () => {
+    const { kernel } = makeKernel();
+    const a = await kernel.enqueue({ title: "Việc cha sạch", kind: "mock", commandLine: "date" });
+    await kernel.enqueue({
+      title: "Việc con nguy hiểm",
+      kind: "shell",
+      commandLine: "rm -rf /tmp/x",
+      dependsOn: [a.id],
+    });
+    await kernel.runHeartbeat(2);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    expect(jobs[1]?.status).toBe("blocked");
+    expect(jobs[1]?.blockedReason).toContain("bị cấm");
+    expect(jobs[1]?.blockedReason).toContain("rm -rf");
+  });
+
+  it("phụ thuộc còn lượt thử lại thì việc con chờ tiếp; hết lượt (failed hẳn) mới bị chặn", async () => {
+    const { kernel } = makeKernel();
+    const a = await kernel.enqueue({
+      title: "Chập chờn",
+      kind: "mock",
+      commandLine: "mock-fail",
+      maxRetries: 1,
+    });
+    await kernel.enqueue({
+      title: "Việc con",
+      kind: "mock",
+      commandLine: "date",
+      dependsOn: [a.id],
+    });
+
+    // Chu kỳ 1: A lỗi lần đầu → còn lượt, quay lại queued; con vẫn chờ.
+    await kernel.runHeartbeat(1);
+    let statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["queued", "queued"]);
+
+    // Chu kỳ 2: A lỗi lần cuối → failed hẳn; con vẫn chưa bị chặn trong chu kỳ này.
+    await kernel.runHeartbeat(1);
+    statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["failed", "queued"]);
+
+    // Chu kỳ 3: bước quét thấy A đã failed → chặn con kèm lý do.
+    await kernel.runHeartbeat(1);
+    const jobs = await kernel.listJobs();
+    expect(jobs[1]?.status).toBe("blocked");
+    expect(jobs[1]?.blockedReason).toContain("Chập chờn");
+    expect(jobs[1]?.blockedReason).toContain("failed");
+  });
+});
+
+describe("Kernel — chế độ chạy nền serve", () => {
+  it("nhận cả việc được nạp vào GIỮA lúc đang chạy, ở chu kỳ kế tiếp", async () => {
+    const holder: { kernel: Kernel | null } = { kernel: null };
+    const { sleeper } = scriptedSleeper(async (call) => {
+      // Lần nghỉ đầu tiên (sau chu kỳ 1): một việc mới được nạp vào hàng đợi
+      // từ "bên ngoài" trong lúc serve vẫn đang chạy.
+      if (call === 1 && holder.kernel) {
+        await holder.kernel.enqueue({
+          title: "Nạp giữa chừng",
+          kind: "mock",
+          commandLine: "uptime",
+        });
+      }
+    });
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      sleeper,
+    );
+    holder.kernel = kernel;
+    await kernel.enqueue({ title: "Có từ đầu", kind: "mock", commandLine: "date" });
+
+    const summary = await kernel.serve({ intervalMs: 10, maxCycles: 3 });
+    expect(summary.endReason).toBe("maxcycles");
+    expect(summary.cyclesRun).toBe(3);
+    expect(summary.ran).toBe(2);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done"]);
+
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("serve.started");
+    expect(events).toContain("serve.ended.maxcycles");
+    // Việc nạp giữa chừng xuất hiện SAU khi chu kỳ 1 đã kết thúc.
+    const idxCycle1End = events.indexOf("cycle.end");
+    const idxEnqueuedLate = events.lastIndexOf("job.enqueued");
+    expect(idxEnqueuedLate).toBeGreaterThan(idxCycle1End);
+  });
+
+  it("STOP bật ngay giữa chu kỳ: chu kỳ hiện tại chạy xong gọn gàng rồi vòng lặp dừng, không ngủ thêm", async () => {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    const stop = new MemStop();
+    let counter = 0;
+    const { sleeper, calls } = scriptedSleeper(() => {});
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers: { mock: new StopFlippingWorker(stop) },
+      clock: fixedClock,
+      idGen: { next: () => `job-${(counter += 1)}` },
+      sleeper,
+      config: { ...defaultPolicyConfig, maxJobsPerCycle: 1 },
+    });
+    await kernel.enqueue({ title: "Việc một", kind: "mock", commandLine: "date" });
+    await kernel.enqueue({ title: "Việc hai", kind: "mock", commandLine: "date" });
+
+    const summary = await kernel.serve({ intervalMs: 10, maxCycles: 10 });
+    expect(summary.endReason).toBe("stop");
+    expect(summary.cyclesRun).toBe(1);
+    expect(summary.ran).toBe(1);
+    // Dừng ngay sau chu kỳ — không ngủ chờ chu kỳ mới nào nữa.
+    expect(calls).toEqual([]);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "queued"]);
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("serve.ended.stop");
+    expect(events).not.toContain("serve.ended.maxcycles");
+  });
+
+  it("STOP bật trong lúc nghỉ giữa hai chu kỳ: chu kỳ kế tiếp bị chặn ngay ở nhịp đầu", async () => {
+    const holder: { stop: MemStop | null } = { stop: null };
+    const { sleeper } = scriptedSleeper(() => {
+      if (holder.stop) {
+        holder.stop.stopped = true;
+      }
+    });
+    const { kernel, journal, stop } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      sleeper,
+    );
+    holder.stop = stop;
+    await kernel.enqueue({ title: "Việc", kind: "mock", commandLine: "date" });
+
+    const summary = await kernel.serve({ intervalMs: 10, maxCycles: 10 });
+    expect(summary.endReason).toBe("stop");
+    // Chu kỳ 1 chạy xong việc; chu kỳ 2 bị kernel.halted chặn ngay.
+    expect(summary.cyclesRun).toBe(2);
+    expect(summary.ran).toBe(1);
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("kernel.halted");
+    expect(events).toContain("serve.ended.stop");
+  });
+
+  it("STOP bật sẵn từ đầu: serve kết thúc ngay ở chu kỳ đầu, việc giữ nguyên queued", async () => {
+    const { kernel, journal, stop } = makeKernel();
+    await kernel.enqueue({ title: "Chờ", kind: "mock", commandLine: "date" });
+    stop.stopped = true;
+
+    const summary = await kernel.serve({ intervalMs: 10, maxCycles: 5 });
+    expect(summary.endReason).toBe("stop");
+    expect(summary.cyclesRun).toBe(1);
+    expect(summary.ran).toBe(0);
+    expect((await kernel.listJobs())[0]?.status).toBe("queued");
+    expect(journal.entries.map((e) => e.event)).toContain("serve.ended.stop");
+  });
+
+  it("đủ max-cycles thì dừng đúng số chu kỳ, chỉ ngủ GIỮA các chu kỳ", async () => {
+    const { sleeper, calls } = scriptedSleeper(() => {});
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      sleeper,
+    );
+
+    const summary = await kernel.serve({ intervalMs: 250, maxCycles: 3 });
+    expect(summary.endReason).toBe("maxcycles");
+    expect(summary.cyclesRun).toBe(3);
+    // 3 chu kỳ → đúng 2 lần ngủ, mỗi lần đúng interval; không ngủ sau chu kỳ cuối.
+    expect(calls).toEqual([250, 250]);
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("serve.ended.maxcycles");
+    expect(events).not.toContain("serve.ended.stop");
+  });
+
+  it("tổng hợp số liệu qua các chu kỳ; việc bị cấm chỉ bị chặn một lần", async () => {
+    const { kernel } = makeKernel();
+    await kernel.enqueue({
+      title: "Cấm",
+      kind: "shell",
+      commandLine: "rm -rf /tmp/x",
+    });
+    await kernel.enqueue({ title: "Tốt", kind: "mock", commandLine: "date" });
+
+    const summary = await kernel.serve({ intervalMs: 0, maxCycles: 2 });
+    expect(summary.cyclesRun).toBe(2);
+    expect(summary.ran).toBe(1);
+    expect(summary.blocked).toBe(1);
+    expect(summary.failed).toBe(0);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["blocked", "done"]);
+  });
+});
+
+describe("Kernel — việc định kỳ (recurring)", () => {
+  it("chưa tới hẹn thì ở yên queued không chạy, không lỗi; tới hẹn thì chạy và hẹn kế tiếp đúng khoảng", async () => {
+    const clock = new MutableClock("2026-11-28T00:00:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+    );
+    const job = await kernel.enqueue({
+      title: "Quét định kỳ",
+      kind: "mock",
+      commandLine: "date",
+      everyMs: 60_000,
+    });
+    expect(job.everyMs).toBe(60_000);
+    // Mới nạp là tới hẹn ngay: lần chạy đầu ở chu kỳ đầu tiên.
+    expect(job.nextRunAt).toBe("2026-11-28T00:00:00.000Z");
+
+    // Chu kỳ 1: chạy xong → tự xếp lịch lại, hẹn kế tiếp = hoàn thành + 60s.
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(1);
+    let current = (await kernel.listJobs())[0];
+    expect(current?.status).toBe("queued");
+    expect(current?.nextRunAt).toBe("2026-11-28T00:01:00.000Z");
+    const rescheduled = journal.entries.filter(
+      (e) => e.event === "job.rescheduled",
+    );
+    expect(rescheduled).toHaveLength(1);
+    expect(rescheduled[0]?.jobId).toBe(job.id);
+    expect(rescheduled[0]?.message).toContain("2026-11-28T00:01:00.000Z");
+
+    // Trôi +30s: chưa tới hẹn — chu kỳ vẫn chạy nhưng việc không được
+    // nhận, tính là hoãn chứ không phải lỗi, trạng thái nguyên queued.
+    clock.advanceMs(30_000);
+    const s2 = await kernel.runHeartbeat(1);
+    expect(s2[0]?.ran).toBe(0);
+    expect(s2[0]?.failed).toBe(0);
+    expect(s2[0]?.blocked).toBe(0);
+    expect(s2[0]?.deferred).toBe(1);
+    current = (await kernel.listJobs())[0];
+    expect(current?.status).toBe("queued");
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(1);
+
+    // Trôi thêm +30s = đúng hẹn: chạy lần 2, hẹn kế tiếp lại đúng +60s
+    // tính từ lúc hoàn thành lần này (00:01:00 → 00:02:00).
+    clock.advanceMs(30_000);
+    const s3 = await kernel.runHeartbeat(1);
+    expect(s3[0]?.ran).toBe(1);
+    current = (await kernel.listJobs())[0];
+    expect(current?.status).toBe("queued");
+    expect(current?.nextRunAt).toBe("2026-11-28T00:02:00.000Z");
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(2);
+    expect(
+      journal.entries.filter((e) => e.event === "job.rescheduled"),
+    ).toHaveLength(2);
+  });
+
+  it("failed còn lượt thử thì thử lại như việc thường; hết lượt thì dừng hẳn ở failed, không xếp lịch lại", async () => {
+    const clock = new MutableClock("2026-11-28T00:00:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+    );
+    await kernel.enqueue({
+      title: "Định kỳ hay lỗi",
+      kind: "mock",
+      commandLine: "mock-fail",
+      everyMs: 60_000,
+      maxRetries: 1,
+    });
+
+    // Lần 1 failed nhưng còn lượt thử → quay lại queued theo cơ chế cũ.
+    await kernel.runHeartbeat(1);
+    let job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("queued");
+    expect(job?.attempts).toBe(1);
+
+    // Lần 2 failed: hết lượt → failed hẳn. Dù là việc định kỳ cũng KHÔNG
+    // được xếp lịch lại, và nhật ký ghi rõ điều đó.
+    await kernel.runHeartbeat(1);
+    job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("failed");
+    expect(job?.attempts).toBe(1);
+    const events = journal.entries.map((e) => e.event);
+    expect(events).not.toContain("job.rescheduled");
+    expect(events).toContain("job.reschedule.skipped");
+
+    // Thời gian trôi qua cả mốc hẹn kế tiếp cũng không sống lại.
+    clock.advanceMs(120_000);
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.ran).toBe(0);
+    expect((await kernel.listJobs())[0]?.status).toBe("failed");
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(2);
+  });
+
+  it("việc định kỳ không có lượt thử lại: failed một lần là dừng hẳn", async () => {
+    const clock = new MutableClock("2026-11-28T00:00:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+    );
+    await kernel.enqueue({
+      title: "Định kỳ lỗi ngay",
+      kind: "mock",
+      commandLine: "mock-fail",
+      everyMs: 5_000,
+    });
+    await kernel.runHeartbeat(1);
+    expect((await kernel.listJobs())[0]?.status).toBe("failed");
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.reschedule.skipped");
+    expect(events).not.toContain("job.rescheduled");
+
+    clock.advanceMs(60_000);
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.ran).toBe(0);
+    expect((await kernel.listJobs())[0]?.status).toBe("failed");
+  });
+
+  it("STOP thắng tuyệt đối cả với việc định kỳ đã quá hẹn", async () => {
+    const clock = new MutableClock("2026-11-28T00:00:00.000Z");
+    const { kernel, journal, stop } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+    );
+    await kernel.enqueue({
+      title: "Định kỳ 1 giây",
+      kind: "mock",
+      commandLine: "date",
+      everyMs: 1_000,
+    });
+    await kernel.runHeartbeat(1);
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(1);
+
+    // Đã quá hẹn lần kế tiếp nhưng STOP đang bật: không chạy thêm lần nào.
+    clock.advanceMs(5_000);
+    stop.stopped = true;
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.halted).toBe(true);
+    expect(s[0]?.ran).toBe(0);
+    expect((await kernel.listJobs())[0]?.status).toBe("queued");
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(1);
+  });
+
+  it("khoảng lặp không hợp lệ bị từ chối; việc thường không mang lịch lặp và không tự xếp lại", async () => {
+    const { kernel } = makeKernel();
+    await expect(
+      kernel.enqueue({
+        title: "Sai khoảng",
+        kind: "mock",
+        commandLine: "date",
+        everyMs: 0,
+      }),
+    ).rejects.toThrow("Khoảng lặp");
+    await expect(
+      kernel.enqueue({
+        title: "Sai khoảng âm",
+        kind: "mock",
+        commandLine: "date",
+        everyMs: -5,
+      }),
+    ).rejects.toThrow("Khoảng lặp");
+
+    const normal = await kernel.enqueue({
+      title: "Việc thường",
+      kind: "mock",
+      commandLine: "date",
+    });
+    expect(normal.everyMs).toBeNull();
+    expect(normal.nextRunAt).toBeNull();
+    await kernel.runHeartbeat(1);
+    // Chỉ việc thường ở trong hàng đợi (hai lần nạp sai đều bị từ chối),
+    // và nó kết thúc hẳn ở done như trước.
+    const jobs = await kernel.listJobs();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.status).toBe("done");
+  });
+});
+
+describe("Kernel — lịch theo giờ tường (wall-clock: --at / --daily)", () => {
+  it("--at: chưa tới mốc thì ở yên queued (hoãn, không lỗi); tới mốc chạy đúng một lần rồi done hẳn", async () => {
+    const clock = new MutableClock("2026-11-28T08:00:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    const job = await kernel.enqueue({
+      title: "Báo cáo 9 giờ",
+      kind: "mock",
+      commandLine: "date",
+      runAt: "2026-11-28T09:00:00.000Z",
+    });
+    expect(job.runAt).toBe("2026-11-28T09:00:00.000Z");
+    expect(job.dailyAt).toBeNull();
+    expect(job.everyMs).toBeNull();
+    expect(job.nextRunAt).toBe("2026-11-28T09:00:00.000Z");
+
+    // Chưa tới mốc: chu kỳ chạy nhưng việc không được nhận.
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(0);
+    expect(s1[0]?.failed).toBe(0);
+    expect(s1[0]?.deferred).toBe(1);
+    expect((await kernel.listJobs())[0]?.status).toBe("queued");
+
+    // Trôi tới 08:59: vẫn chưa chạy.
+    clock.advanceMs(59 * 60_000);
+    const s2 = await kernel.runHeartbeat(1);
+    expect(s2[0]?.ran).toBe(0);
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(0);
+
+    // Đúng mốc 09:00: chạy một lần, done hẳn — không xếp lịch lại kiểu
+    // nào (không job.rescheduled, không job.rescheduled.wallclock).
+    clock.advanceMs(60_000);
+    const s3 = await kernel.runHeartbeat(1);
+    expect(s3[0]?.ran).toBe(1);
+    const done = (await kernel.listJobs())[0];
+    expect(done?.status).toBe("done");
+    const events = journal.entries.map((e) => e.event);
+    expect(events).not.toContain("job.rescheduled");
+    expect(events).not.toContain("job.rescheduled.wallclock");
+
+    // Chu kỳ sau cũng không chạy lại.
+    clock.advanceMs(3_600_000);
+    const s4 = await kernel.runHeartbeat(1);
+    expect(s4[0]?.ran).toBe(0);
+    expect((await kernel.listJobs())[0]?.status).toBe("done");
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(1);
+  });
+
+  it("--at ở quá khứ lúc nạp: coi như đã tới hẹn, chạy ngay ở chu kỳ đầu tiên", async () => {
+    const clock = new MutableClock("2026-11-28T08:00:00.000Z");
+    const { kernel } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    await kernel.enqueue({
+      title: "Mốc đã qua",
+      kind: "mock",
+      commandLine: "date",
+      runAt: "2026-11-28T07:00:00.000Z",
+    });
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.ran).toBe(1);
+    expect((await kernel.listJobs())[0]?.status).toBe("done");
+  });
+
+  it("--daily: hẹn hôm nay nếu chưa qua giờ; chạy xong xếp lịch sang ngày mai cùng giờ (sự kiện wallclock)", async () => {
+    const clock = new MutableClock("2026-11-28T08:30:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    const job = await kernel.enqueue({
+      title: "Việc 9 giờ sáng",
+      kind: "mock",
+      commandLine: "date",
+      dailyAt: "09:00",
+    });
+    expect(job.dailyAt).toBe("09:00");
+    expect(job.runAt).toBeNull();
+    expect(job.nextRunAt).toBe("2026-11-28T09:00:00.000Z");
+
+    // 08:30 chưa tới giờ: hoãn.
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(0);
+    expect(s1[0]?.deferred).toBe(1);
+
+    // 09:00: chạy; xong thì quay lại queued với hẹn = mai 09:00, và
+    // nhật ký có sự kiện RIÊNG job.rescheduled.wallclock.
+    clock.advanceMs(30 * 60_000);
+    const s2 = await kernel.runHeartbeat(1);
+    expect(s2[0]?.ran).toBe(1);
+    let current = (await kernel.listJobs())[0];
+    expect(current?.status).toBe("queued");
+    expect(current?.nextRunAt).toBe("2026-11-29T09:00:00.000Z");
+    const wallclockEvents = journal.entries.filter(
+      (e) => e.event === "job.rescheduled.wallclock",
+    );
+    expect(wallclockEvents).toHaveLength(1);
+    expect(wallclockEvents[0]?.jobId).toBe(job.id);
+    expect(wallclockEvents[0]?.message).toContain("2026-11-29T09:00:00.000Z");
+    expect(
+      journal.entries.filter((e) => e.event === "job.rescheduled"),
+    ).toHaveLength(0);
+
+    // Sang ngày mai đúng giờ: chạy lần 2, hẹn lại nhảy thêm một ngày.
+    clock.advanceMs(24 * 3_600_000);
+    const s3 = await kernel.runHeartbeat(1);
+    expect(s3[0]?.ran).toBe(1);
+    current = (await kernel.listJobs())[0];
+    expect(current?.nextRunAt).toBe("2026-11-30T09:00:00.000Z");
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(2);
+  });
+
+  it("--daily nạp sau giờ hẹn: lần đầu là ngày mai; xếp lịch lại qua biên năm", async () => {
+    const clock = new MutableClock("2026-12-31T10:00:00.000Z");
+    const { kernel } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    const job = await kernel.enqueue({
+      title: "Việc cuối năm",
+      kind: "mock",
+      commandLine: "date",
+      dailyAt: "09:00",
+    });
+    // 10:00 ngày 31/12 đã qua 09:00 → lần đầu là 09:00 ngày 1/1/2027.
+    expect(job.nextRunAt).toBe("2027-01-01T09:00:00.000Z");
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(0);
+
+    clock.advanceMs(23 * 3_600_000);
+    const s2 = await kernel.runHeartbeat(1);
+    expect(s2[0]?.ran).toBe(1);
+    expect((await kernel.listJobs())[0]?.nextRunAt).toBe(
+      "2027-01-02T09:00:00.000Z",
+    );
+  });
+
+  it("--daily tính theo múi giờ của tiến trình (Asia/Tokyo), không theo UTC", async () => {
+    // 00:30Z = 09:30 giờ Tokyo ngày 28/11: hẹn 10:00 Tokyo = 01:00Z.
+    const clock = new MutableClock("2026-11-28T00:30:00.000Z");
+    const { kernel } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "Asia/Tokyo",
+    );
+    const job = await kernel.enqueue({
+      title: "Việc 10 giờ Tokyo",
+      kind: "mock",
+      commandLine: "date",
+      dailyAt: "10:00",
+    });
+    expect(job.nextRunAt).toBe("2026-11-28T01:00:00.000Z");
+    clock.advanceMs(30 * 60_000);
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.ran).toBe(1);
+    // Xong lúc 10:00 Tokyo → hẹn kế là 10:00 Tokyo mai = 01:00Z mai.
+    expect((await kernel.listJobs())[0]?.nextRunAt).toBe(
+      "2026-11-29T01:00:00.000Z",
+    );
+  });
+
+  it("--daily failed: còn lượt thì thử lại như thường; hết lượt thì dừng hẳn, ghi job.reschedule.skipped", async () => {
+    const clock = new MutableClock("2026-11-28T09:00:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    await kernel.enqueue({
+      title: "Hằng ngày hay lỗi",
+      kind: "mock",
+      commandLine: "mock-fail",
+      dailyAt: "09:00",
+      maxRetries: 1,
+    });
+    // Đúng giờ hẹn ngay khi nạp: lần 1 failed, còn lượt → quay lại queued.
+    await kernel.runHeartbeat(1);
+    let job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("queued");
+    expect(job?.attempts).toBe(1);
+
+    // Lần 2 failed: hết lượt → failed hẳn, KHÔNG xếp lịch wallclock.
+    await kernel.runHeartbeat(1);
+    job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("failed");
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.reschedule.skipped");
+    expect(events).not.toContain("job.rescheduled.wallclock");
+
+    // Sang ngày mai cũng không sống lại.
+    clock.advanceMs(24 * 3_600_000);
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.ran).toBe(0);
+    expect((await kernel.listJobs())[0]?.status).toBe("failed");
+  });
+
+  it("xung đột lịch và lịch sai dạng bị từ chối ngay lúc tạo với lý do rõ", async () => {
+    const { kernel } = makeKernel();
+    await expect(
+      kernel.enqueue({
+        title: "Trùng every + at",
+        kind: "mock",
+        commandLine: "date",
+        everyMs: 60_000,
+        runAt: "2026-11-29T09:00:00.000Z",
+      }),
+    ).rejects.toThrow("Xung đột lịch");
+    await expect(
+      kernel.enqueue({
+        title: "Trùng every + daily",
+        kind: "mock",
+        commandLine: "date",
+        everyMs: 60_000,
+        dailyAt: "09:00",
+      }),
+    ).rejects.toThrow("Xung đột lịch");
+    await expect(
+      kernel.enqueue({
+        title: "Trùng at + daily",
+        kind: "mock",
+        commandLine: "date",
+        runAt: "2026-11-29T09:00:00.000Z",
+        dailyAt: "09:00",
+      }),
+    ).rejects.toThrow("Xung đột lịch");
+    await expect(
+      kernel.enqueue({
+        title: "Giờ sai dạng",
+        kind: "mock",
+        commandLine: "date",
+        dailyAt: "9:00",
+      }),
+    ).rejects.toThrow("Giờ tường hằng ngày không hợp lệ");
+    await expect(
+      kernel.enqueue({
+        title: "Mốc không đọc được",
+        kind: "mock",
+        commandLine: "date",
+        runAt: "không-phải-thời-điểm",
+      }),
+    ).rejects.toThrow("Mốc giờ tường không hợp lệ");
+    // Không lần nạp sai nào lọt vào hàng đợi.
+    expect(await kernel.listJobs()).toHaveLength(0);
+  });
+
+  it("--weekly: lần đầu là thứ hẹn gần nhất; chạy xong xếp lịch sang tuần sau (cùng sự kiện wallclock)", async () => {
+    // 28/11/2026 là Thứ bảy 08:00 UTC; hẹn Thứ hai (1) 09:00.
+    const clock = new MutableClock("2026-11-28T08:00:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    const job = await kernel.enqueue({
+      title: "Việc thứ hai",
+      kind: "mock",
+      commandLine: "date",
+      weeklyDay: 1,
+      weeklyAt: "09:00",
+    });
+    expect(job.weeklyDay).toBe(1);
+    expect(job.weeklyAt).toBe("09:00");
+    expect(job.dailyAt).toBeNull();
+    expect(job.nextRunAt).toBe("2026-11-30T09:00:00.000Z");
+
+    // Chưa tới thứ hai: hoãn, không lỗi.
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(0);
+    expect(s1[0]?.deferred).toBe(1);
+
+    // Tới thứ hai 09:00 (sau 2 ngày 1 giờ): chạy, xếp lịch sang thứ
+    // hai tuần sau, nhật ký mang sự kiện job.rescheduled.wallclock.
+    clock.advanceMs(49 * 3_600_000);
+    const s2 = await kernel.runHeartbeat(1);
+    expect(s2[0]?.ran).toBe(1);
+    const current = (await kernel.listJobs())[0];
+    expect(current?.status).toBe("queued");
+    expect(current?.nextRunAt).toBe("2026-12-07T09:00:00.000Z");
+    const wallclockEvents = journal.entries.filter(
+      (e) => e.event === "job.rescheduled.wallclock",
+    );
+    expect(wallclockEvents).toHaveLength(1);
+    expect(wallclockEvents[0]?.message).toContain("hằng tuần mon 09:00");
+    expect(wallclockEvents[0]?.message).toContain("2026-12-07T09:00:00.000Z");
+  });
+
+  it("--monthly ngày 31: chạy 31/1 xong thì bỏ qua tháng 2, lần kế là 31/3", async () => {
+    const clock = new MutableClock("2027-01-30T08:00:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    const job = await kernel.enqueue({
+      title: "Việc ngày 31",
+      kind: "mock",
+      commandLine: "date",
+      monthlyDay: 31,
+      monthlyAt: "09:00",
+    });
+    expect(job.monthlyDay).toBe(31);
+    expect(job.monthlyAt).toBe("09:00");
+    expect(job.nextRunAt).toBe("2027-01-31T09:00:00.000Z");
+
+    clock.advanceMs(25 * 3_600_000);
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.ran).toBe(1);
+    const current = (await kernel.listJobs())[0];
+    expect(current?.status).toBe("queued");
+    // Tháng 2/2027 không có ngày 31: bỏ qua hẳn, KHÔNG kẹp về 28/2.
+    expect(current?.nextRunAt).toBe("2027-03-31T09:00:00.000Z");
+    const wallclockEvents = journal.entries.filter(
+      (e) => e.event === "job.rescheduled.wallclock",
+    );
+    expect(wallclockEvents).toHaveLength(1);
+    expect(wallclockEvents[0]?.message).toContain("hằng tháng ngày 31 09:00");
+  });
+
+  it("--weekly failed hết lượt: dừng hẳn ở failed, ghi job.reschedule.skipped như --daily", async () => {
+    // Nạp đúng phút hẹn (Thứ bảy 09:00) để việc chạy ngay.
+    const clock = new MutableClock("2026-11-28T09:00:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    await kernel.enqueue({
+      title: "Hằng tuần hay lỗi",
+      kind: "mock",
+      commandLine: "mock-fail",
+      weeklyDay: 6,
+      weeklyAt: "09:00",
+      maxRetries: 0,
+    });
+    await kernel.runHeartbeat(1);
+    const job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("failed");
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.reschedule.skipped");
+    expect(events).not.toContain("job.rescheduled.wallclock");
+  });
+
+  it("lịch tuần/tháng xung đột hoặc sai dạng bị từ chối ngay lúc tạo", async () => {
+    const { kernel } = makeKernel();
+    await expect(
+      kernel.enqueue({
+        title: "Trùng weekly + monthly",
+        kind: "mock",
+        commandLine: "date",
+        weeklyDay: 1,
+        weeklyAt: "09:00",
+        monthlyDay: 15,
+        monthlyAt: "09:00",
+      }),
+    ).rejects.toThrow("Xung đột lịch");
+    await expect(
+      kernel.enqueue({
+        title: "Trùng weekly + daily",
+        kind: "mock",
+        commandLine: "date",
+        weeklyDay: 1,
+        weeklyAt: "09:00",
+        dailyAt: "09:00",
+      }),
+    ).rejects.toThrow("Xung đột lịch");
+    await expect(
+      kernel.enqueue({
+        title: "Trùng monthly + every",
+        kind: "mock",
+        commandLine: "date",
+        monthlyDay: 15,
+        monthlyAt: "09:00",
+        everyMs: 60_000,
+      }),
+    ).rejects.toThrow("Xung đột lịch");
+    await expect(
+      kernel.enqueue({
+        title: "Thứ ngoài 0–6",
+        kind: "mock",
+        commandLine: "date",
+        weeklyDay: 7,
+        weeklyAt: "09:00",
+      }),
+    ).rejects.toThrow("Thứ trong tuần không hợp lệ");
+    await expect(
+      kernel.enqueue({
+        title: "Ngày 0",
+        kind: "mock",
+        commandLine: "date",
+        monthlyDay: 0,
+        monthlyAt: "09:00",
+      }),
+    ).rejects.toThrow("Ngày trong tháng không hợp lệ");
+    await expect(
+      kernel.enqueue({
+        title: "Ngày 32",
+        kind: "mock",
+        commandLine: "date",
+        monthlyDay: 32,
+        monthlyAt: "09:00",
+      }),
+    ).rejects.toThrow("Ngày trong tháng không hợp lệ");
+    await expect(
+      kernel.enqueue({
+        title: "Giờ tuần sai dạng",
+        kind: "mock",
+        commandLine: "date",
+        weeklyDay: 1,
+        weeklyAt: "9:00",
+      }),
+    ).rejects.toThrow("Giờ tường hằng tuần không hợp lệ");
+    await expect(
+      kernel.enqueue({
+        title: "Thiếu giờ của lịch tuần",
+        kind: "mock",
+        commandLine: "date",
+        weeklyDay: 1,
+      }),
+    ).rejects.toThrow("cần đủ cả thứ");
+    expect(await kernel.listJobs()).toHaveLength(0);
+  });
+
+  it("STOP thắng tuyệt đối cả với việc giờ tường đã quá mốc hẹn", async () => {
+    const clock = new MutableClock("2026-11-28T08:00:00.000Z");
+    const { kernel, journal, stop } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    await kernel.enqueue({
+      title: "Hẹn 8:30",
+      kind: "mock",
+      commandLine: "date",
+      runAt: "2026-11-28T08:30:00.000Z",
+    });
+    clock.advanceMs(3_600_000);
+    stop.stopped = true;
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.halted).toBe(true);
+    expect(s[0]?.ran).toBe(0);
+    expect((await kernel.listJobs())[0]?.status).toBe("queued");
+    expect(
+      journal.entries.filter((e) => e.event === "job.started"),
+    ).toHaveLength(0);
+  });
+
+  it("kết hợp được với --after: việc hẹn giờ tường vẫn chờ phụ thuộc done mới chạy, dù đã tới mốc", async () => {
+    const clock = new MutableClock("2026-11-28T08:00:00.000Z");
+    const { kernel } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    const parent = await kernel.enqueue({
+      title: "Việc cha",
+      kind: "mock",
+      commandLine: "date",
+    });
+    const child = await kernel.enqueue({
+      title: "Việc con hẹn 08:30",
+      kind: "mock",
+      commandLine: "date",
+      runAt: "2026-11-28T08:30:00.000Z",
+      dependsOn: [parent.id],
+    });
+    expect(child.dependsOn).toEqual([parent.id]);
+
+    // Chu kỳ 1: cha chạy done; con chưa tới mốc nên vẫn chờ.
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(1);
+    expect(
+      (await kernel.listJobs()).find((j) => j.id === child.id)?.status,
+    ).toBe("queued");
+
+    // Tới mốc: con chạy, cả hai done.
+    clock.advanceMs(30 * 60_000);
+    const s2 = await kernel.runHeartbeat(1);
+    expect(s2[0]?.ran).toBe(1);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done"]);
+  });
+});
+
+/**
+ * Worker giả bị "giết vì quá trần": luôn trả thất bại kèm dấu timedOut —
+ * đóng vai đúng kết quả mà worker shell/agent thật trả khi việc chạy quá
+ * trần thời gian hiệu lực của nó.
+ */
+class TimeoutWorker implements WorkerRunner {
+  async run(job: Job): Promise<WorkerResult> {
+    return {
+      ok: false,
+      exitCode: null,
+      timedOut: true,
+      output: `fake: đã chạy "${job.commandLine}" quá trần và bị giết.`,
+    };
+  }
+}
+
+describe("Kernel — trần thời gian riêng của việc", () => {
+  it("việc bị giết vì quá trần: kết thúc failed nhưng sự kiện nhật ký là job.timeout, không phải job.failed", async () => {
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new TimeoutWorker(),
+      mock: new TimeoutWorker(),
+    });
+    const job = await kernel.enqueue({
+      title: "Việc chạy lâu",
+      kind: "mock",
+      commandLine: "sleep 5",
+      timeoutMs: 1000,
+    });
+    // Trần riêng được lưu vào hồ sơ việc:
+    expect(job.timeoutMs).toBe(1000);
+
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.failed).toBe(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("failed");
+
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.timeout");
+    expect(events).not.toContain("job.failed");
+    const timeoutEntry = journal.entries.find((e) => e.event === "job.timeout");
+    expect(timeoutEntry?.jobId).toBe(job.id);
+    expect(timeoutEntry?.message).toContain("Quá thời gian cho phép 1 giây");
+  });
+
+  it("việc quá trần vẫn được thử lại như failed thường: hết lượt mới dừng hẳn ở failed", async () => {
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new TimeoutWorker(),
+      mock: new TimeoutWorker(),
+    });
+    await kernel.enqueue({
+      title: "Việc lâu có thử lại",
+      kind: "mock",
+      commandLine: "sleep 5",
+      timeoutMs: 1000,
+      maxRetries: 1,
+    });
+    // Chu kỳ 1: quá trần → failed → còn lượt nên xếp lại queued.
+    await kernel.runHeartbeat(1);
+    let jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("queued");
+    expect(jobs[0]?.attempts).toBe(1);
+    // Chu kỳ 2: quá trần lần nữa → hết lượt → dừng hẳn ở failed.
+    await kernel.runHeartbeat(1);
+    jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("failed");
+    expect(jobs[0]?.attempts).toBe(1);
+
+    const events = journal.entries.map((e) => e.event);
+    expect(events.filter((e) => e === "job.timeout")).toHaveLength(2);
+    expect(events.filter((e) => e === "job.retry")).toHaveLength(1);
+    expect(events).not.toContain("job.failed");
+  });
+
+  it("trần thời gian không hợp lệ (0 hoặc âm) bị từ chối ngay khi nạp việc; không đặt thì hồ sơ ghi null", async () => {
+    const { kernel } = makeKernel();
+    await expect(
+      kernel.enqueue({
+        title: "Trần bằng 0",
+        kind: "mock",
+        commandLine: "date",
+        timeoutMs: 0,
+      }),
+    ).rejects.toThrow("Trần thời gian");
+    await expect(
+      kernel.enqueue({
+        title: "Trần âm",
+        kind: "mock",
+        commandLine: "date",
+        timeoutMs: -100,
+      }),
+    ).rejects.toThrow("Trần thời gian");
+
+    const normal = await kernel.enqueue({
+      title: "Việc không đặt trần riêng",
+      kind: "mock",
+      commandLine: "date",
+    });
+    expect(normal.timeoutMs).toBeNull();
+    const jobs = await kernel.listJobs();
+    expect(jobs).toHaveLength(1);
+  });
+});
+
+/**
+ * Worker giả luôn báo mức cách ly qua kết quả — đóng vai worker shell
+ * có tầng namespace: mức và câu ghi chú do kịch bản của test quyết.
+ */
+class IsolationReportingWorker implements WorkerRunner {
+  constructor(
+    private readonly level: "namespaces" | "none",
+    private readonly note: string,
+  ) {}
+  async run(job: Job): Promise<WorkerResult> {
+    return {
+      ok: true,
+      exitCode: 0,
+      output: `iso-fake: đã chạy "${job.commandLine}".`,
+      isolation: { level: this.level, note: this.note },
+    };
+  }
+}
+
+describe("Kernel — sự kiện cách ly job.isolation", () => {
+  it("worker báo mạng đã tắt nhờ cách ly: nhật ký có job.isolation kèm mức và ghi chú, việc vẫn done", async () => {
+    const worker = new IsolationReportingWorker(
+      "namespaces",
+      "cách ly: mạng tắt + mount riêng (user namespace qua unshare)",
+    );
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: worker,
+      mock: worker,
+    });
+    const job = await kernel.enqueue({
+      title: "Việc trong namespace",
+      kind: "mock",
+      commandLine: "date",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(1);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+
+    const isoEntries = journal.entries.filter(
+      (e) => e.event === "job.isolation",
+    );
+    expect(isoEntries).toHaveLength(1);
+    expect(isoEntries[0]?.jobId).toBe(job.id);
+    expect(isoEntries[0]?.message).toContain("mạng tắt + mount riêng");
+  });
+
+  it("worker báo cách ly KHÔNG khả dụng: vẫn ghi job.isolation nói rõ chỉ có cổng môi trường", async () => {
+    const worker = new IsolationReportingWorker(
+      "none",
+      "cách ly: không khả dụng trên máy này (unshare/user namespace không dùng được), chỉ cổng môi trường",
+    );
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: worker,
+      mock: worker,
+    });
+    await kernel.enqueue({
+      title: "Việc không cách ly được",
+      kind: "mock",
+      commandLine: "date",
+    });
+    await kernel.runHeartbeat(1);
+    const isoEntries = journal.entries.filter(
+      (e) => e.event === "job.isolation",
+    );
+    expect(isoEntries).toHaveLength(1);
+    expect(isoEntries[0]?.message).toContain("không khả dụng trên máy này");
+    expect(isoEntries[0]?.message).toContain("chỉ cổng môi trường");
+  });
+
+  it("worker không có tầng cách ly (không trả trường isolation): nhật ký KHÔNG có job.isolation", async () => {
+    const { kernel, journal } = makeKernel();
+    await kernel.enqueue({ title: "Việc thường", kind: "mock", commandLine: "date" });
+    await kernel.runHeartbeat(1);
+    expect(journal.entries.map((e) => e.event)).not.toContain("job.isolation");
+  });
+
+  it("việc loại AGENT: worker agent báo mức cách ly thì nhật ký cũng có job.isolation cho đúng việc đó", async () => {
+    const worker = new IsolationReportingWorker(
+      "namespaces",
+      "cách ly: mạng tắt + mount riêng (user namespace qua unshare)",
+    );
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      agent: worker,
+      mock: worker,
+    });
+    const job = await kernel.enqueue({
+      title: "Việc agent trong namespace",
+      kind: "agent",
+      commandLine: "prompt bất kỳ",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(1);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+
+    const isoEntries = journal.entries.filter(
+      (e) => e.event === "job.isolation",
+    );
+    expect(isoEntries).toHaveLength(1);
+    expect(isoEntries[0]?.jobId).toBe(job.id);
+    expect(isoEntries[0]?.message).toContain("mạng tắt + mount riêng");
+  });
+});
+
+/**
+ * Worker giả CÓ đo sổ công sức: trả kèm metrics + signal như worker
+ * shell/agent thật sau cải tiến sổ công sức — nhân phải chép nguyên
+ * số đo của worker vào sự kiện kết thúc trong nhật ký.
+ */
+class MetricsWorker implements WorkerRunner {
+  async run(job: Job): Promise<WorkerResult> {
+    if (job.commandLine.includes("mock-fail")) {
+      return {
+        ok: false,
+        exitCode: 3,
+        signal: null,
+        output: "metrics-fake: thất bại có số đo.",
+        metrics: { durationMs: 250, cpuMs: 40, peakMemoryBytes: 2_000_000 },
+      };
+    }
+    if (job.commandLine.includes("mock-timeout")) {
+      return {
+        ok: false,
+        exitCode: null,
+        signal: "SIGTERM",
+        timedOut: true,
+        output: "metrics-fake: quá trần có số đo.",
+        metrics: { durationMs: 1000, cpuMs: 900, peakMemoryBytes: 3_000_000 },
+      };
+    }
+    return {
+      ok: true,
+      exitCode: 0,
+      signal: null,
+      output: "metrics-fake: xong có số đo.",
+      metrics: { durationMs: 120, cpuMs: 30, peakMemoryBytes: 1_000_000 },
+    };
+  }
+}
+
+describe("Kernel — sổ công sức (metrics) trên sự kiện kết thúc", () => {
+  it("việc done: sự kiện job.done mang đúng số đo worker đã trả", async () => {
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new MetricsWorker(),
+      mock: new MetricsWorker(),
+    });
+    const job = await kernel.enqueue({
+      title: "Việc có số đo",
+      kind: "mock",
+      commandLine: "echo đo",
+    });
+    await kernel.runHeartbeat(1);
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.jobId).toBe(job.id);
+    expect(done?.metrics).toEqual({
+      durationMs: 120,
+      exitCode: 0,
+      signal: null,
+      cpuMs: 30,
+      peakMemoryBytes: 1_000_000,
+    });
+    // Các sự kiện khác (không kết thúc lần chạy) không mang sổ:
+    const started = journal.entries.find((e) => e.event === "job.started");
+    expect(started?.metrics).toBeUndefined();
+  });
+
+  it("việc failed: sự kiện job.failed mang số đo kèm mã thoát của lần chạy", async () => {
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new MetricsWorker(),
+      mock: new MetricsWorker(),
+    });
+    await kernel.enqueue({
+      title: "Việc lỗi có số đo",
+      kind: "mock",
+      commandLine: "mock-fail",
+    });
+    await kernel.runHeartbeat(1);
+    const failed = journal.entries.find((e) => e.event === "job.failed");
+    expect(failed?.metrics).toEqual({
+      durationMs: 250,
+      exitCode: 3,
+      signal: null,
+      cpuMs: 40,
+      peakMemoryBytes: 2_000_000,
+    });
+  });
+
+  it("việc timeout: sự kiện job.timeout mang thời lượng thực tới lúc bị giết + tín hiệu", async () => {
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new MetricsWorker(),
+      mock: new MetricsWorker(),
+    });
+    await kernel.enqueue({
+      title: "Việc quá trần có số đo",
+      kind: "mock",
+      commandLine: "mock-timeout",
+      timeoutMs: 1000,
+    });
+    await kernel.runHeartbeat(1);
+    const timeout = journal.entries.find((e) => e.event === "job.timeout");
+    expect(timeout?.metrics).toEqual({
+      durationMs: 1000,
+      exitCode: null,
+      signal: "SIGTERM",
+      cpuMs: 900,
+      peakMemoryBytes: 3_000_000,
+    });
+  });
+
+  it("worker KHÔNG đo (worker giả thường): thời lượng lùi về đồng hồ OS, CPU/bộ nhớ để null", async () => {
+    const clock = new MutableClock("2026-11-28T00:00:00.000Z");
+    // Worker cho thời gian trôi 700ms trong lúc chạy — đồng hồ OS là
+    // nguồn duy nhất nhân có khi worker không trả metrics.
+    class ClockAdvancingWorker implements WorkerRunner {
+      async run(): Promise<WorkerResult> {
+        clock.advanceMs(700);
+        return { ok: true, exitCode: 0, output: "đã chạy." };
+      }
+    }
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      { shell: new ClockAdvancingWorker(), mock: new ClockAdvancingWorker() },
+      noSleep,
+      clock,
+    );
+    await kernel.enqueue({
+      title: "Việc không số đo",
+      kind: "mock",
+      commandLine: "echo x",
+    });
+    await kernel.runHeartbeat(1);
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.metrics).toEqual({
+      durationMs: 700,
+      exitCode: 0,
+      signal: null,
+      cpuMs: null,
+      peakMemoryBytes: null,
+    });
+  });
+});

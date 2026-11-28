@@ -1,0 +1,197 @@
+// Cổng chính sách an toàn (policy gate) — "hàng rào" của OS tự hành.
+// Mọi việc trước khi chạy đều phải qua đây. Cổng chỉ trả lời được/không,
+// kèm lý do ghi vào nhật ký; nó không bao giờ tự nới luật.
+import { evaluateDependencies, indexById } from "./dependencies.js";
+import type { Job } from "./job.js";
+
+export interface PolicyConfig {
+  /** Các chuỗi con bị cấm xuất hiện trong dòng lệnh (so khớp không phân biệt hoa thường). */
+  forbiddenPatterns: string[];
+  /** Trần số việc được nhận trong một chu kỳ heartbeat. */
+  maxJobsPerCycle: number;
+  /** Trần tổng chi phí (cost) của các việc nhận trong một chu kỳ. */
+  budgetPerCycle: number;
+  /** Thời gian tối đa cho một worker chạy (mili-giây) — infra thi hành. */
+  workerTimeoutMs: number;
+  /**
+   * Giới hạn bộ nhớ ảo cho một worker shell (MB) — infra thi hành bằng
+   * `ulimit -v` (xem infra/shellWorker.ts). Vượt mức thì hệ điều hành từ
+   * chối cấp phát/giết worker và việc ghi "failed" kèm lý do. Giá trị
+   * <= 0 nghĩa là KHÔNG áp giới hạn (đường thoát cho các việc cần nhiều
+   * không gian địa chỉ ảo, ví dụ việc chạy chính node — V8 đặt trước
+   * hơn 1GB địa chỉ ảo nên không khởi động nổi dưới trần 512MB).
+   */
+  workerMemoryLimitMb: number;
+  /**
+   * Công tắc TẦNG CÁCH LY mức hệ điều hành cho worker shell (infra thi
+   * hành bằng namespace — xem infra/isolation.ts): true (mặc định) =
+   * khi máy dùng được `unshare` không cần root, lệnh của việc chạy
+   * trong network namespace rỗng (mạng tắt) + mount namespace riêng;
+   * máy không dùng được thì tự lùi về cổng môi trường như cũ. false =
+   * tắt hẳn tầng này, việc chỉ chạy qua cổng môi trường (thư mục riêng
+   * + gột biến + trần bộ nhớ). Mức cách ly thực tế của từng lần chạy
+   * được ghi vào kết quả việc và nhật ký (sự kiện job.isolation).
+   */
+  workerIsolation: boolean;
+  /**
+   * Công tắc RIÊNG cho mức CÁCH LY HỆ THỐNG FILE (mức "jail" — xem
+   * infra/isolation.ts), độc lập với công tắc mạng ở trên: true (mặc
+   * định) = khi máy dựng được gốc file riêng bằng bind mount + chroot
+   * trong mount namespace, việc chạy trong gốc đó (chỉ ghi được vào
+   * thư mục riêng của việc gắn tại /work; hệ thống gắn chỉ-đọc; đường
+   * dẫn ngoài vùng không tồn tại). false = không dựng gốc file riêng,
+   * việc dừng ở mức namespace như trước (mạng tắt + mount riêng, hệ
+   * thống file vẫn của máy chủ). Công tắc này chỉ có nghĩa khi
+   * workerIsolation đang bật — tắt cả tầng cách ly thì mức file cũng
+   * tắt theo. Mức thực tế của từng lần chạy vẫn ghi vào kết quả việc
+   * và nhật ký (sự kiện job.isolation), kèm lý do khi mức file không
+   * đạt (đã tắt theo cấu hình / không khả thi trên máy này).
+   */
+  workerFilesystemIsolation: boolean;
+  /**
+   * Công tắc RIÊNG cho PID NAMESPACE trong mức jail (mức "jail+pid" —
+   * xem infra/isolation.ts), độc lập với hai công tắc trên: true (mặc
+   * định) = khi mức jail dựng được và máy tạo được PID namespace
+   * trong jail, việc chạy trong namespace tiến trình RIÊNG (là tiến
+   * trình gốc PID 1 của namespace đó): không thấy tiến trình máy chủ,
+   * không gửi tín hiệu được tới chúng; nếu nền tảng còn cho gắn /proc
+   * MỚI của namespace đó vào gốc jail thì ps//proc trong jail cũng
+   * chỉ thấy tiến trình của việc. false = việc ở mức jail thường,
+   * dùng chung namespace tiến trình với máy chủ. Công tắc này chỉ có
+   * nghĩa khi cả workerIsolation lẫn workerFilesystemIsolation đang
+   * bật và mức jail đạt được. Mức thực tế của từng lần chạy vẫn ghi
+   * vào kết quả việc và nhật ký (sự kiện job.isolation), kèm lý do
+   * khi phần PID không đạt (đã tắt theo cấu hình / không khả thi /
+   * /proc mới không gắn được trên máy này).
+   */
+  workerPidIsolation: boolean;
+  /** Nghỉ giữa hai chu kỳ heartbeat (mili-giây); 0 = chạy liền. */
+  cycleDelayMs: number;
+}
+
+export const defaultPolicyConfig: PolicyConfig = {
+  forbiddenPatterns: [
+    "rm -rf",
+    "rm -fr",
+    "sudo",
+    "shutdown",
+    "reboot",
+    "mkfs",
+    "dd if=",
+    "curl ",
+    "wget ",
+    "> /dev/sd",
+    ":(){",
+  ],
+  maxJobsPerCycle: 4,
+  budgetPerCycle: 10,
+  workerTimeoutMs: 5000,
+  workerMemoryLimitMb: 512,
+  workerIsolation: true,
+  workerFilesystemIsolation: true,
+  workerPidIsolation: true,
+  cycleDelayMs: 0,
+};
+
+export type PolicyDecision =
+  | { allowed: true }
+  | { allowed: false; reason: string };
+
+/** Soi một việc: dòng lệnh có chứa hành động bị cấm hay không. */
+export function evaluateJob(job: Job, config: PolicyConfig): PolicyDecision {
+  const haystack = job.commandLine.toLowerCase();
+  for (const pattern of config.forbiddenPatterns) {
+    if (haystack.includes(pattern.toLowerCase())) {
+      return {
+        allowed: false,
+        reason: `Dòng lệnh chứa hành động bị cấm: "${pattern}"`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+export interface CyclePlan {
+  /** Các việc được nhận chạy trong chu kỳ này (theo thứ tự ưu tiên). */
+  selected: Job[];
+  /**
+   * Các việc còn phải chờ: chạm trần số lượng/ngân sách, chưa đủ phụ
+   * thuộc, hoặc việc định kỳ chưa tới hẹn chạy kế tiếp.
+   */
+  deferred: Job[];
+  spentBudget: number;
+}
+
+/**
+ * Việc đã "tới hẹn" chưa: việc không mang lịch (nextRunAt = null) luôn
+ * tới hẹn; việc có lịch — định kỳ theo khoảng, một lần theo giờ tường
+ * (--at) hay hằng ngày theo giờ tường (--daily) — chỉ tới hẹn khi thời
+ * điểm chạy kế tiếp đã đến. Cả ba kiểu lịch đều dùng chung trường
+ * nextRunAt này nên cơ chế tới-hẹn chỉ có một. Chưa truyền mốc "bây
+ * giờ" thì coi như mọi việc đều tới hẹn (hành vi cũ).
+ */
+export function isDue(job: Job, nowIso?: string): boolean {
+  return (
+    nowIso === undefined || job.nextRunAt === null || job.nextRunAt <= nowIso
+  );
+}
+
+/**
+ * Thứ tự nhận việc: ưu tiên (priority) cao trước; cùng ưu tiên thì việc
+ * được tạo sớm hơn (createdAt nhỏ hơn) trước. Việc trùng cả hai tiêu chí
+ * giữ nguyên thứ tự trong hàng đợi nhờ phép sắp xếp ổn định của JS.
+ */
+export function compareQueueOrder(a: Job, b: Job): number {
+  if (a.priority !== b.priority) {
+    return b.priority - a.priority;
+  }
+  if (a.createdAt !== b.createdAt) {
+    return a.createdAt < b.createdAt ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Lập kế hoạch một chu kỳ: lấy việc đang "queued" theo thứ tự ưu tiên
+ * (xem compareQueueOrder), dừng khi chạm trần số việc hoặc ngân sách.
+ * Việc còn chờ phụ thuộc (chưa "ready" — xem dependencies.ts) không được
+ * chọn trong chu kỳ này và được tính là hoãn: nó ở yên "queued", không
+ * phải lỗi. Việc có phụ thuộc đã hỏng ("broken") bình thường đã bị nhân
+ * quét sang "blocked" trước khi lập kế hoạch; nếu còn sót ở đây thì cũng
+ * chỉ bị hoãn chứ không bao giờ được chọn chạy. Việc ĐỊNH KỲ chưa tới
+ * hẹn (nextRunAt ở tương lai so với `nowIso`) cũng vậy: hoãn, ở yên
+ * "queued", không phải lỗi — nhân luôn truyền mốc hiện tại vào.
+ */
+export function planCycle(
+  jobs: Job[],
+  config: PolicyConfig,
+  nowIso?: string,
+): CyclePlan {
+  const selected: Job[] = [];
+  let spent = 0;
+  const byId = indexById(jobs);
+  const allQueued = jobs.filter((job) => job.status === "queued");
+  const queued = allQueued
+    .filter(
+      (job) => evaluateDependencies(job, byId).kind === "ready" && isDue(job, nowIso),
+    )
+    .sort(compareQueueOrder);
+  // Việc chưa "ready" (còn chờ phụ thuộc) hoặc chưa tới hẹn là hoãn ngay
+  // từ đầu; việc ready + tới hẹn nhưng chạm trần sẽ được vòng lặp dưới
+  // thêm vào cùng danh sách này.
+  const deferred: Job[] = allQueued.filter(
+    (job) =>
+      evaluateDependencies(job, byId).kind !== "ready" || !isDue(job, nowIso),
+  );
+  for (const job of queued) {
+    const fitsCount = selected.length < config.maxJobsPerCycle;
+    const fitsBudget = spent + job.cost <= config.budgetPerCycle;
+    if (fitsCount && fitsBudget) {
+      selected.push(job);
+      spent += job.cost;
+    } else {
+      deferred.push(job);
+    }
+  }
+  return { selected, deferred, spentBudget: spent };
+}

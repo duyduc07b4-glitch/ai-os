@@ -1,0 +1,556 @@
+// "Việc" (job) — đơn vị công việc mà AI OS điều phối, tương đương một
+// tiến trình trong hệ điều hành thường. Mọi thay đổi trạng thái đều đi qua
+// hàm transition() để không trạng thái nào bị nhảy tắt trái luật.
+
+import {
+  formatDailyTime,
+  nextDailyOccurrence,
+  nextMonthlyOccurrence,
+  nextWeeklyOccurrence,
+  parseDailyTime,
+} from "./wallclock.js";
+
+export type JobStatus = "queued" | "running" | "done" | "failed" | "blocked";
+
+export type JobKind = "shell" | "mock" | "agent";
+
+/**
+ * Một SẢN PHẨM ĐẦU RA của việc: file việc để lại trong thư mục riêng của
+ * nó (hộp cát <jobId>/) khi chạy xong. Nhân kiểm kê các file này ngay khi
+ * việc chuyển sang "done" và lưu danh sách vào hồ sơ việc, để việc phụ
+ * thuộc hoặc chủ lấy đường dẫn mà dùng tiếp — xem cổng ArtifactInventory.
+ */
+export interface JobArtifact {
+  /** Tên file (chỉ tên, không kèm thư mục). */
+  name: string;
+  /** Đường dẫn đầy đủ tới file — dùng nguyên đường này để mở/đọc. */
+  path: string;
+  /** Kích thước theo byte. */
+  sizeBytes: number;
+  /**
+   * Mã băm SHA-256 của nội dung file; null khi file QUÁ LỚN (vượt ngưỡng
+   * băm) — khi đó `oversized` là true và file chỉ được kiểm kê, không băm.
+   */
+  sha256: string | null;
+  /** Thời điểm sửa gần nhất (ISO). */
+  modifiedAt: string;
+  /** true = file vượt ngưỡng băm nên chỉ liệt kê kèm ghi chú "quá lớn". */
+  oversized: boolean;
+}
+
+/** Loại thay đổi của một tệp trong BẢNG KÊ WORKTREE (xem Job.worktreeChanges). */
+export type WorktreeChangeKind = "added" | "modified" | "deleted";
+
+/**
+ * Một dòng trong BẢNG KÊ THAY ĐỔI của bản sao worktree so với thư mục
+ * nguồn sau một lần chạy — "kết quả để gộp" của việc worktree: người
+ * vận hành xem bảng kê này (lệnh `artifacts <jobId>`) rồi tự quyết
+ * gộp hay bỏ; OS KHÔNG BAO GIỜ tự ghi đè về thư mục nguồn.
+ */
+export interface WorktreeChange {
+  /** Đường dẫn TƯƠNG ĐỐI trong cây thư mục (dấu tách "/"), ví dụ "src/app.ts". */
+  path: string;
+  kind: WorktreeChangeKind;
+  /**
+   * Kích thước (byte): với "added"/"modified" là kích thước ở BẢN SAO,
+   * với "deleted" là kích thước tệp đã mất ở NGUỒN; null khi mục là
+   * liên kết mềm (không có kích thước nội dung để ghi).
+   */
+  sizeBytes: number | null;
+  /**
+   * SHA-256 nội dung ở BẢN SAO — chỉ có với "added"/"modified" là file
+   * thường không vượt ngưỡng băm; "deleted", liên kết mềm và file quá
+   * lớn (xem `oversized`) thì null. File quá ngưỡng băm được so bằng
+   * KÍCH THƯỚC mà thôi (ghi rõ ở README).
+   */
+  sha256: string | null;
+  /** true = file vượt ngưỡng băm nên chỉ so bằng kích thước, không băm. */
+  oversized: boolean;
+}
+
+export interface Job {
+  id: string;
+  title: string;
+  kind: JobKind;
+  /**
+   * Lệnh dạng một dòng chữ; cổng chính sách soi chuỗi này trước khi chạy.
+   * Với việc loại "agent", trường này chứa PROMPT: cổng vẫn soi như thường,
+   * rồi worker agent truyền nguyên văn prompt cho lệnh agent ngoài qua stdin.
+   */
+  commandLine: string;
+  /** Chi phí trừ vào ngân sách của chu kỳ (đơn vị trừu tượng, mặc định 1). */
+  cost: number;
+  /** Độ ưu tiên: số càng lớn càng được nhận trước; mặc định 0. */
+  priority: number;
+  /** Số lần tối đa được thử lại sau khi thất bại; mặc định 0 = không thử lại. */
+  maxRetries: number;
+  /** Số lần đã thử lại tính tới hiện tại (0 = chưa từng thử lại). */
+  attempts: number;
+  /**
+   * Trần thời gian RIÊNG của việc (mili-giây); null = dùng trần mặc định
+   * của OS (PolicyConfig.workerTimeoutMs). Khi việc chạy, worker bị giết
+   * đúng ở trần hiệu lực này (trần riêng nếu có, không thì trần mặc định);
+   * việc bị giết vì quá trần kết thúc "failed" với lý do rõ ràng và sự
+   * kiện nhật ký riêng (job.timeout — xem kernel), vẫn hưởng cơ chế thử
+   * lại như một thất bại thường.
+   */
+  timeoutMs: number | null;
+  /**
+   * Khoảng lặp của việc ĐỊNH KỲ (mili-giây); null = việc một lần.
+   * Việc định kỳ chạy xong ("done") sẽ được nhân tự xếp lại vào hàng đợi
+   * với `nextRunAt` = lúc hoàn thành + khoảng này (xem kernel). Việc định
+   * kỳ "failed" hết lượt thử lại thì dừng hẳn ở "failed" — không xếp lịch.
+   */
+  everyMs: number | null;
+  /**
+   * Mốc giờ tường MỘT LẦN (ISO) của việc hẹn theo giờ cụ thể — đặt qua
+   * CLI bằng --at; null = việc không hẹn kiểu này. Việc chỉ chạy khi đã
+   * tới mốc này (qua `nextRunAt`, luôn bằng chính mốc này trong suốt đời
+   * việc); chạy xong là "done" hẳn, KHÔNG tự xếp lịch lại. Mốc nằm
+   * trong QUÁ KHỨ lúc nạp thì việc coi như đã tới hẹn: chạy ngay ở chu
+   * kỳ đầu tiên (quy tắc đã chọn, ghi ở KIEN-TRUC.md).
+   */
+  runAt: string | null;
+  /**
+   * Giờ tường HẰNG NGÀY ("HH:MM", theo múi giờ của tiến trình — xem
+   * domain/wallclock.ts) của việc hẹn lặp theo ngày — đặt qua CLI bằng
+   * --daily; null = việc không hẹn kiểu này. Chạy xong ("done"), nhân
+   * xếp lịch lại sang NGÀY MAI cùng giờ tường (sự kiện
+   * job.rescheduled.wallclock); failed hết lượt thử lại thì dừng hẳn,
+   * không xếp lịch (sự kiện job.reschedule.skipped) như việc --every.
+   */
+  dailyAt: string | null;
+  /**
+   * Thứ trong tuần (0–6, 0 = Chủ nhật) của việc hẹn lặp theo TUẦN — đặt
+   * qua CLI bằng --weekly; luôn đi cặp với `weeklyAt` (cả hai cùng null
+   * hoặc cùng có). Chạy xong ("done"), nhân xếp lịch lại sang tuần sau
+   * cùng thứ + giờ tường (cùng sự kiện job.rescheduled.wallclock như
+   * --daily); failed hết lượt thử lại thì dừng hẳn như --daily.
+   */
+  weeklyDay: number | null;
+  /**
+   * Giờ tường ("HH:MM", theo múi giờ của tiến trình) của việc hẹn lặp
+   * theo TUẦN — nửa còn lại của cặp với `weeklyDay`.
+   */
+  weeklyAt: string | null;
+  /**
+   * Ngày trong tháng (1–31) của việc hẹn lặp theo THÁNG — đặt qua CLI
+   * bằng --monthly; luôn đi cặp với `monthlyAt`. Tháng nào KHÔNG có
+   * ngày này (ngày 31 ở tháng 2) thì BỎ QUA tháng đó hẳn — không chạy
+   * bù, không kẹp về ngày cuối tháng (xem domain/wallclock.ts).
+   */
+  monthlyDay: number | null;
+  /**
+   * Giờ tường ("HH:MM", theo múi giờ của tiến trình) của việc hẹn lặp
+   * theo THÁNG — nửa còn lại của cặp với `monthlyDay`.
+   */
+  monthlyAt: string | null;
+  /**
+   * Thời điểm chạy kế tiếp (ISO); nhân không nhận việc trước thời điểm
+   * này — việc ở yên "queued", không tính là lỗi. Với việc một lần
+   * không hẹn giờ, trường này luôn null; với việc định kỳ --every mới
+   * nạp, nó bằng thời điểm nạp (tới hẹn ngay, chạy ở chu kỳ đầu tiên);
+   * với việc --at nó bằng chính mốc đích; với việc --daily nó là lần
+   * xuất hiện kế tiếp của giờ hẹn (hôm nay nếu chưa qua, mai nếu đã qua);
+   * với việc --weekly/--monthly nó là lần xuất hiện kế tiếp của thứ/ngày
+   * hẹn kèm giờ hẹn (tuần/tháng này nếu chưa tới, kỳ sau nếu đã qua —
+   * tháng thiếu ngày hẹn thì nhảy sang tháng có ngày đó).
+   */
+  nextRunAt: string | null;
+  /**
+   * Phụ thuộc việc: id của các việc phải ở trạng thái "done" thì việc này
+   * mới được chạy. Rỗng = không phụ thuộc ai, chạy như việc thường. Nếu một
+   * việc phụ thuộc kết thúc "failed"/"blocked" thì việc này bị "blocked"
+   * kèm lý do (xem domain/dependencies.ts và bước quét của nhân).
+   */
+  dependsOn: string[];
+  /**
+   * Thư mục NGUỒN của việc WORKTREE (đường dẫn tuyệt đối) — đặt qua
+   * CLI bằng --worktree; null = việc thường. Việc có nguồn thì mỗi
+   * lần chạy, worker chạy trong một BẢN SAO RIÊNG của thư mục này
+   * (kiểu git worktree của Orca: mỗi việc một bản sao, chạy song
+   * song không dẫm nhau — xem cổng môi trường ở infra và cổng
+   * WorktreeInventory ở ports.ts). Thư mục nguồn KHÔNG BAO GIỜ bị
+   * việc ghi vào: thay đổi chỉ nằm ở bản sao, và bản sao bị dọn sau
+   * khi nhân tính xong bảng kê thay đổi (trường worktreeChanges).
+   */
+  worktreeSource: string | null;
+  /**
+   * BẢNG KÊ THAY ĐỔI của bản sao worktree so với nguồn ở lần chạy
+   * GẦN NHẤT: nhân điền ngay khi lần chạy kết thúc — việc "done"
+   * lẫn "failed" đều có bảng kê (việc hỏng vẫn phải cho xem nó đã
+   * đổi những gì trước khi hỏng). Việc chưa từng chạy, hoặc việc
+   * không có worktree, thì luôn rỗng. Việc chạy lại (thử lại/định
+   * kỳ) giữ bảng kê của lần gần nhất cho tới khi lần kế tiếp kết
+   * thúc và bảng kê được tính lại.
+   */
+  worktreeChanges: WorktreeChange[];
+  /**
+   * Sản phẩm đầu ra đã kiểm kê: nhân điền danh sách này ngay khi việc
+   * chuyển sang "done" (kiểm kê thư mục riêng của việc). Việc chưa "done"
+   * thì luôn rỗng — OS không kiểm kê việc chưa chạy xong. Việc định kỳ
+   * được xếp lịch lại vẫn giữ danh sách của lần chạy gần nhất, tới khi lần
+   * chạy kế tiếp "done" và danh sách được kiểm kê lại.
+   */
+  artifacts: JobArtifact[];
+  status: JobStatus;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  exitCode: number | null;
+  output: string;
+  blockedReason: string | null;
+}
+
+export interface NewJobInput {
+  id: string;
+  title: string;
+  kind: JobKind;
+  commandLine: string;
+  cost: number;
+  createdAt: string;
+  priority?: number;
+  maxRetries?: number;
+  /** Trần thời gian riêng (mili-giây, phải > 0); không có = dùng trần mặc định của OS. */
+  timeoutMs?: number;
+  /** Id các việc phụ thuộc (phải "done" trước); mặc định không phụ thuộc. */
+  dependsOn?: string[];
+  /**
+   * Thư mục NGUỒN worktree (đường dẫn tuyệt đối) — có thì việc thành
+   * việc worktree: mỗi lần chạy làm trong một bản sao riêng của thư
+   * mục này. createJob kiểm tra dạng đường dẫn + các gốc bị cấm ở mức
+   * chuỗi; tồn tại/là thư mục/trần kích thước do infra kiểm lúc chuẩn
+   * bị bản sao (xem validateWorktreeSource bên dưới).
+   */
+  worktreeSource?: string;
+  /** Khoảng lặp (mili-giây, phải > 0) — có thì việc thành việc định kỳ. */
+  everyMs?: number;
+  /** Mốc giờ tường một lần (ISO) — có thì việc hẹn chạy một lần vào mốc đó. */
+  runAt?: string;
+  /** Giờ tường hằng ngày "HH:MM" — có thì việc hẹn chạy hằng ngày vào giờ đó. */
+  dailyAt?: string;
+  /** Thứ trong tuần (0–6, 0 = Chủ nhật) — đi cặp với weeklyAt, có cả hai thì việc hẹn chạy hằng tuần. */
+  weeklyDay?: number;
+  /** Giờ tường "HH:MM" của lịch hằng tuần — đi cặp với weeklyDay. */
+  weeklyAt?: string;
+  /** Ngày trong tháng (1–31) — đi cặp với monthlyAt, có cả hai thì việc hẹn chạy hằng tháng. */
+  monthlyDay?: number;
+  /** Giờ tường "HH:MM" của lịch hằng tháng — đi cặp với monthlyDay. */
+  monthlyAt?: string;
+  /**
+   * Múi giờ dùng để dịch giờ tường (hằng ngày/tuần/tháng) sang mốc ISO
+   * (mặc định "UTC"); nhân truyền múi giờ của tiến trình vào đây (xem
+   * domain/wallclock.ts về quy tắc chọn múi giờ).
+   */
+  timeZone?: string;
+}
+
+/**
+ * Các gốc HỆ THỐNG bị cấm làm thư mục nguồn worktree: nguồn bằng hoặc
+ * nằm trong một gốc này đều bị từ chối — sao chép cả cây hệ thống vào
+ * hộp cát vừa vô nghĩa vừa nguy hiểm (và /proc, /sys, /dev không phải
+ * cây file thường để sao được). Thư mục dữ liệu của chính OS và thư
+ * mục nhà của người dùng do INFRA cấm thêm lúc chuẩn bị bản sao, vì
+ * domain không biết hai đường dẫn đó.
+ */
+const WORKTREE_FORBIDDEN_ROOTS: readonly string[] = [
+  "/etc",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib32",
+  "/lib64",
+  "/libx32",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/boot",
+  "/root",
+];
+
+/** Chuẩn hoá một đường dẫn POSIX ở mức CHUỖI: gộp "." và "..", bỏ dấu "/" thừa. */
+function normalizePosixPath(path: string): string {
+  const segments: string[] = [];
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  return `/${segments.join("/")}`;
+}
+
+/**
+ * Kiểm tra dạng của thư mục NGUỒN worktree ở mức THUẦN CHUỖI (domain
+ * không chạm đĩa): phải là đường dẫn tuyệt đối; không phải gốc "/"
+ * hay thư mục cha của mọi nhà (/home); không bằng/nằm trong các gốc
+ * hệ thống bị cấm. Trả đường dẫn ĐÃ CHUẨN HOÁ khi hợp lệ; ném lỗi rõ
+ * lý do khi không. Tồn tại thật/là thư mục/kích thước là việc của
+ * infra lúc chuẩn bị bản sao (cổng môi trường) — ở đây chỉ chặn các
+ * nguồn vô nghĩa/nguy hiểm ngay từ cổng nạp việc.
+ */
+export function validateWorktreeSource(source: string): string {
+  const trimmed = source.trim();
+  if (trimmed.length === 0 || !trimmed.startsWith("/")) {
+    throw new Error(
+      `Thư mục nguồn worktree không hợp lệ: "${source}" (cần đường dẫn TUYỆT ĐỐI tới một thư mục, ví dụ /home/ban/du-an).`,
+    );
+  }
+  const normalized = normalizePosixPath(trimmed);
+  if (normalized === "/") {
+    throw new Error(
+      "Thư mục nguồn worktree bị cấm: gốc \"/\" — không sao chép cả cây hệ thống làm bản sao việc.",
+    );
+  }
+  if (normalized === "/home") {
+    throw new Error(
+      "Thư mục nguồn worktree bị cấm: \"/home\" là thư mục cha của mọi nhà người dùng — hãy trỏ vào đúng thư mục dự án bên trong nhà của bạn.",
+    );
+  }
+  for (const root of WORKTREE_FORBIDDEN_ROOTS) {
+    if (normalized === root || normalized.startsWith(`${root}/`)) {
+      throw new Error(
+        `Thư mục nguồn worktree bị cấm: "${normalized}" nằm trong gốc hệ thống ${root} — chỉ trỏ worktree vào thư mục dự án của bạn.`,
+      );
+    }
+  }
+  return normalized;
+}
+
+export function createJob(input: NewJobInput): Job {
+  const everyMs = input.everyMs ?? null;
+  if (everyMs !== null && (!Number.isFinite(everyMs) || everyMs <= 0)) {
+    throw new Error(
+      `Khoảng lặp không hợp lệ: ${input.everyMs} (cần số mili-giây > 0).`,
+    );
+  }
+  // Lịch giờ tường: chuẩn hoá + kiểm tra dạng ngay tại cổng tạo việc.
+  let runAt: string | null = null;
+  if (input.runAt !== undefined) {
+    const runAtMs = Date.parse(input.runAt);
+    if (!Number.isFinite(runAtMs)) {
+      throw new Error(
+        `Mốc giờ tường không hợp lệ: "${input.runAt}" (cần một thời điểm ISO đọc được, ví dụ 2026-11-29T09:00:00+09:00).`,
+      );
+    }
+    runAt = new Date(runAtMs).toISOString();
+  }
+  let dailyAt: string | null = null;
+  if (input.dailyAt !== undefined) {
+    const parsedDaily = parseDailyTime(input.dailyAt);
+    if (parsedDaily === null) {
+      throw new Error(
+        `Giờ tường hằng ngày không hợp lệ: "${input.dailyAt}" (cần dạng HH:MM, 00:00–23:59).`,
+      );
+    }
+    dailyAt = formatDailyTime(parsedDaily);
+  }
+  // Lịch hằng tuần: thứ và giờ là MỘT cặp — thiếu một trong hai là lỗi,
+  // vì "hằng tuần" không có giờ (hoặc không có thứ) không hẹn được gì.
+  let weeklyDay: number | null = null;
+  let weeklyAt: string | null = null;
+  if (input.weeklyDay !== undefined || input.weeklyAt !== undefined) {
+    if (input.weeklyDay === undefined || input.weeklyAt === undefined) {
+      throw new Error(
+        "Lịch hằng tuần cần đủ cả thứ (0–6, 0 = Chủ nhật) và giờ (HH:MM) — đang thiếu một trong hai.",
+      );
+    }
+    if (
+      !Number.isInteger(input.weeklyDay) ||
+      input.weeklyDay < 0 ||
+      input.weeklyDay > 6
+    ) {
+      throw new Error(
+        `Thứ trong tuần không hợp lệ: ${input.weeklyDay} (cần số nguyên 0–6, 0 = Chủ nhật).`,
+      );
+    }
+    const parsedWeekly = parseDailyTime(input.weeklyAt);
+    if (parsedWeekly === null) {
+      throw new Error(
+        `Giờ tường hằng tuần không hợp lệ: "${input.weeklyAt}" (cần dạng HH:MM, 00:00–23:59).`,
+      );
+    }
+    weeklyDay = input.weeklyDay;
+    weeklyAt = formatDailyTime(parsedWeekly);
+  }
+  // Lịch hằng tháng: cùng quy tắc cặp ngày + giờ như lịch hằng tuần.
+  let monthlyDay: number | null = null;
+  let monthlyAt: string | null = null;
+  if (input.monthlyDay !== undefined || input.monthlyAt !== undefined) {
+    if (input.monthlyDay === undefined || input.monthlyAt === undefined) {
+      throw new Error(
+        "Lịch hằng tháng cần đủ cả ngày (1–31) và giờ (HH:MM) — đang thiếu một trong hai.",
+      );
+    }
+    if (
+      !Number.isInteger(input.monthlyDay) ||
+      input.monthlyDay < 1 ||
+      input.monthlyDay > 31
+    ) {
+      throw new Error(
+        `Ngày trong tháng không hợp lệ: ${input.monthlyDay} (cần số nguyên 1–31).`,
+      );
+    }
+    const parsedMonthly = parseDailyTime(input.monthlyAt);
+    if (parsedMonthly === null) {
+      throw new Error(
+        `Giờ tường hằng tháng không hợp lệ: "${input.monthlyAt}" (cần dạng HH:MM, 00:00–23:59).`,
+      );
+    }
+    monthlyDay = input.monthlyDay;
+    monthlyAt = formatDailyTime(parsedMonthly);
+  }
+  // Một việc chỉ mang MỘT kiểu lịch: lặp theo khoảng (--every) và hẹn
+  // theo giờ tường (--at/--daily/--weekly/--monthly) loại trừ nhau —
+  // trộn vào một việc thì "lần chạy kế tiếp" không còn một nghĩa duy nhất.
+  const scheduleKinds = [
+    everyMs !== null ? "--every" : null,
+    runAt !== null ? "--at" : null,
+    dailyAt !== null ? "--daily" : null,
+    weeklyAt !== null ? "--weekly" : null,
+    monthlyAt !== null ? "--monthly" : null,
+  ].filter((kind) => kind !== null);
+  if (scheduleKinds.length > 1) {
+    throw new Error(
+      `Xung đột lịch: một việc chỉ được mang một kiểu lịch, đang nhận ${scheduleKinds.join(" + ")} — bỏ bớt, giữ lại một.`,
+    );
+  }
+  const timeoutMs = input.timeoutMs ?? null;
+  if (timeoutMs !== null && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+    throw new Error(
+      `Trần thời gian không hợp lệ: ${input.timeoutMs} (cần số mili-giây > 0).`,
+    );
+  }
+  // Nguồn worktree: kiểm tra dạng + gốc cấm ngay tại cổng tạo việc
+  // (mức chuỗi thuần); đường dẫn lưu vào hồ sơ là bản ĐÃ CHUẨN HOÁ để
+  // mọi lớp sau (bản sao, bảng kê, hiển thị) nói cùng một đường dẫn.
+  const worktreeSource =
+    input.worktreeSource !== undefined
+      ? validateWorktreeSource(input.worktreeSource)
+      : null;
+  // Lần chạy đầu tiên của mỗi kiểu lịch: --every là tới hẹn ngay;
+  // --at là chính mốc đích (quá khứ cũng giữ nguyên — việc được coi là
+  // đã tới hẹn và chạy ở chu kỳ đầu tiên); --daily/--weekly/--monthly
+  // là lần xuất hiện kế tiếp của lịch hẹn theo múi giờ của tiến trình.
+  const timeZone = input.timeZone ?? "UTC";
+  const firstRunAt =
+    everyMs !== null
+      ? input.createdAt
+      : runAt !== null
+        ? runAt
+        : dailyAt !== null
+          ? nextDailyOccurrence(input.createdAt, dailyAt, timeZone)
+          : weeklyDay !== null && weeklyAt !== null
+            ? nextWeeklyOccurrence(
+                input.createdAt,
+                weeklyDay,
+                weeklyAt,
+                timeZone,
+              )
+            : monthlyDay !== null && monthlyAt !== null
+              ? nextMonthlyOccurrence(
+                  input.createdAt,
+                  monthlyDay,
+                  monthlyAt,
+                  timeZone,
+                )
+              : null;
+  return {
+    id: input.id,
+    title: input.title,
+    kind: input.kind,
+    commandLine: input.commandLine,
+    cost: input.cost,
+    priority: input.priority ?? 0,
+    maxRetries: input.maxRetries ?? 0,
+    attempts: 0,
+    timeoutMs,
+    everyMs,
+    runAt,
+    dailyAt,
+    weeklyDay,
+    weeklyAt,
+    monthlyDay,
+    monthlyAt,
+    nextRunAt: firstRunAt,
+    // Khử trùng lặp ngay tại đây để invariant "mỗi phụ thuộc chỉ liệt kê
+    // một lần" giữ ở mọi đường tạo việc.
+    dependsOn: [...new Set(input.dependsOn ?? [])],
+    worktreeSource,
+    worktreeChanges: [],
+    artifacts: [],
+    status: "queued",
+    createdAt: input.createdAt,
+    startedAt: null,
+    finishedAt: null,
+    exitCode: null,
+    output: "",
+    blockedReason: null,
+  };
+}
+
+/**
+ * Viết một trần thời gian (mili-giây) thành nhãn giây gọn cho thông báo:
+ * 1000 → "1 giây", 5000 → "5 giây", 150 → "0.15 giây". Mọi lớp (nhân,
+ * worker, CLI) dùng chung hàm này để lý do "quá thời gian cho phép" luôn
+ * viết một kiểu duy nhất.
+ */
+export function formatTimeoutSeconds(timeoutMs: number): string {
+  const seconds = timeoutMs / 1000;
+  const text = Number.isInteger(seconds)
+    ? String(seconds)
+    : String(Number(seconds.toFixed(3)));
+  return `${text} giây`;
+}
+
+/** Bảng chuyển trạng thái hợp lệ — trái bảng này là lỗi lập trình, phải ném lỗi. */
+const ALLOWED: Record<JobStatus, JobStatus[]> = {
+  queued: ["running", "blocked"],
+  running: ["done", "failed"],
+  // Việc có lịch chạy lại (--every theo khoảng, hoặc lịch giờ tường
+  // --daily/--weekly/--monthly) chạy xong được nhân xếp lại vào hàng
+  // đợi cho lần chạy kế tiếp (kèm nextRunAt mới) — đây là đường "done"
+  // duy nhất không phải trạng thái cuối, và chỉ nhân mới được đi đường này.
+  done: ["queued"],
+  // Việc thất bại còn lượt thử lại được xếp lại vào hàng đợi (do nhân quyết,
+  // dựa trên attempts < maxRetries); hết lượt thì "failed" là trạng thái cuối.
+  failed: ["queued"],
+  blocked: [],
+};
+
+export function canTransition(from: JobStatus, to: JobStatus): boolean {
+  return ALLOWED[from].includes(to);
+}
+
+export function transition(
+  job: Job,
+  to: JobStatus,
+  patch: Partial<Job> = {},
+): Job {
+  if (!canTransition(job.status, to)) {
+    throw new Error(
+      `Chuyển trạng thái trái luật: ${job.status} -> ${to} (việc ${job.id})`,
+    );
+  }
+  return { ...job, ...patch, status: to };
+}
+
+/** Đếm số việc theo từng trạng thái — nguyên liệu cho báo cáo trạng thái. */
+export function summarize(jobs: Job[]): Record<JobStatus, number> {
+  const counts: Record<JobStatus, number> = {
+    queued: 0,
+    running: 0,
+    done: 0,
+    failed: 0,
+    blocked: 0,
+  };
+  for (const job of jobs) {
+    counts[job.status] += 1;
+  }
+  return counts;
+}

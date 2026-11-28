@@ -1,0 +1,908 @@
+// Nhân điều phối (kernel) — "bộ não" của AI OS.
+// Nó giữ nhịp heartbeat, nhận việc từ hàng đợi, cho qua cổng chính sách,
+// giao cho quản lý worker chạy, và ghi mọi sự kiện vào nhật ký.
+// Nhân không biết việc được lưu ở đâu hay worker chạy bằng cách nào —
+// tất cả qua cổng (port), nên thay hạ tầng không đổi được hành vi nhân.
+import { evaluateDependencies, indexById } from "./dependencies.js";
+import {
+  createJob,
+  formatTimeoutSeconds,
+  summarize,
+  transition,
+  type Job,
+  type JobKind,
+  type JobStatus,
+} from "./job.js";
+import type {
+  ArtifactInventory,
+  Clock,
+  IdGen,
+  JobRunRecord,
+  Journal,
+  JobStore,
+  Sleeper,
+  StopSignal,
+  WorkerResult,
+  WorkerRunner,
+  WorktreeInventory,
+} from "./ports.js";
+import { evaluateJob, planCycle, type PolicyConfig } from "./policy.js";
+import {
+  formatWeekday,
+  nextDailyOccurrence,
+  nextMonthlyOccurrence,
+  nextWeeklyOccurrence,
+} from "./wallclock.js";
+
+export interface KernelDeps {
+  store: JobStore;
+  journal: Journal;
+  stopSignal: StopSignal;
+  /** Mỗi loại việc một bộ chạy; thiếu loại nào thì việc loại đó bị "failed". */
+  workers: Partial<Record<JobKind, WorkerRunner>>;
+  /**
+   * Bộ kiểm kê sản phẩm đầu ra (tuỳ chọn): khi được lắp, nhân kiểm kê thư
+   * mục riêng của mỗi việc NGAY khi nó chuyển sang "done" và lưu danh
+   * sách vào hồ sơ việc (sự kiện job.artifacts). Không lắp thì việc "done"
+   * vẫn giữ danh sách rỗng như trước — hành vi cũ không đổi.
+   */
+  artifactInventory?: ArtifactInventory;
+  /**
+   * Bộ sổ sách WORKTREE (tuỳ chọn): khi được lắp, nhân tính BẢNG KÊ
+   * THAY ĐỔI của bản sao worktree ngay khi một lần chạy của việc
+   * worktree kết thúc (cả "done" lẫn "failed"), lưu vào hồ sơ việc
+   * (sự kiện job.worktree.diff), rồi dọn bản sao. Không lắp thì việc
+   * worktree vẫn chạy (bản sao do cổng môi trường tạo) nhưng không
+   * có bảng kê và bản sao không được dọn — điểm lắp ráp thật luôn
+   * lắp bộ này cùng gốc hộp cát với cổng môi trường.
+   */
+  worktreeInventory?: WorktreeInventory;
+  clock: Clock;
+  idGen: IdGen;
+  sleeper: Sleeper;
+  config: PolicyConfig;
+  /**
+   * Múi giờ của TIẾN TRÌNH, dùng để dịch lịch giờ tường (--daily
+   * "HH:MM", --weekly, --monthly) sang mốc ISO — quy tắc chọn múi giờ
+   * ghi ở domain/wallclock.ts (điểm lắp ráp truyền biến TZ nếu có,
+   * không thì múi giờ hệ thống). Thiếu thì nhân dùng "UTC".
+   */
+  timeZone?: string;
+}
+
+export interface EnqueueInput {
+  title: string;
+  kind: JobKind;
+  commandLine: string;
+  cost?: number;
+  /** Độ ưu tiên: càng lớn càng được nhận trước (mặc định 0). */
+  priority?: number;
+  /** Số lần tối đa thử lại khi thất bại (mặc định 0 = không thử lại). */
+  maxRetries?: number;
+  /**
+   * Trần thời gian riêng của việc (mili-giây, > 0): worker bị giết đúng
+   * ở trần này thay cho trần mặc định của OS. Không có thì việc dùng
+   * trần mặc định (PolicyConfig.workerTimeoutMs).
+   */
+  timeoutMs?: number;
+  /**
+   * Id các việc phụ thuộc: việc mới chỉ chạy khi mọi việc này đã "done".
+   * Mỗi id phải là của một việc ĐÃ có trong hàng đợi (nên vòng phụ thuộc
+   * không thể hình thành — phụ thuộc luôn trỏ về việc nạp trước).
+   */
+  dependsOn?: string[];
+  /**
+   * Khoảng lặp (mili-giây, > 0): có thì việc là việc ĐỊNH KỲ — chạy xong
+   * sẽ tự xếp lại vào hàng đợi với thời điểm chạy kế tiếp = lúc hoàn
+   * thành + khoảng này. Không có thì là việc một lần như thường.
+   */
+  everyMs?: number;
+  /**
+   * Mốc giờ tường MỘT LẦN (ISO): có thì việc hẹn chạy đúng một lần vào
+   * mốc đó (mốc ở quá khứ = tới hẹn ngay, chạy ở chu kỳ đầu tiên).
+   * Không kết hợp được với everyMs/dailyAt — createJob từ chối xung đột.
+   */
+  runAt?: string;
+  /**
+   * Giờ tường HẰNG NGÀY ("HH:MM", theo múi giờ của tiến trình): có thì
+   * việc hẹn chạy mỗi ngày vào giờ đó; chạy xong tự xếp lịch sang ngày
+   * mai cùng giờ. Không kết hợp được với everyMs/runAt.
+   */
+  dailyAt?: string;
+  /**
+   * Thứ trong tuần (0–6, 0 = Chủ nhật) của lịch HẰNG TUẦN — đi cặp với
+   * weeklyAt: có cả hai thì việc hẹn chạy mỗi tuần vào thứ + giờ đó;
+   * chạy xong tự xếp lịch sang tuần sau. Không kết hợp với các lịch khác.
+   */
+  weeklyDay?: number;
+  /** Giờ tường "HH:MM" của lịch hằng tuần — đi cặp với weeklyDay. */
+  weeklyAt?: string;
+  /**
+   * Ngày trong tháng (1–31) của lịch HẰNG THÁNG — đi cặp với monthlyAt:
+   * có cả hai thì việc hẹn chạy mỗi tháng vào ngày + giờ đó; tháng thiếu
+   * ngày hẹn thì BỎ QUA tháng đó (không chạy bù, không kẹp cuối tháng).
+   * Không kết hợp với các lịch khác.
+   */
+  monthlyDay?: number;
+  /** Giờ tường "HH:MM" của lịch hằng tháng — đi cặp với monthlyDay. */
+  monthlyAt?: string;
+  /**
+   * Thư mục NGUỒN worktree (đường dẫn tuyệt đối): có thì việc là
+   * việc worktree — mỗi lần chạy làm trong một bản sao riêng của
+   * thư mục này (nguồn không bao giờ bị ghi; thay đổi nằm ở bản
+   * sao và được tính thành bảng kê khi lần chạy kết thúc). Dạng
+   * đường dẫn + gốc cấm do createJob kiểm (domain/job.ts).
+   */
+  worktreeSource?: string;
+}
+
+export interface CycleSummary {
+  cycle: number;
+  halted: boolean;
+  ran: number;
+  blocked: number;
+  failed: number;
+  deferred: number;
+}
+
+export interface KernelStatus {
+  stopped: boolean;
+  counts: Record<JobStatus, number>;
+  total: number;
+}
+
+export interface ServeOptions {
+  /** Nghỉ giữa hai chu kỳ khi chạy nền (mili-giây); 0 = chạy liền không nghỉ. */
+  intervalMs: number;
+  /** Trần số chu kỳ; 0 hoặc âm = không giới hạn (chạy tới khi STOP bật). */
+  maxCycles: number;
+  /** Móc báo cáo tuỳ chọn: được gọi sau mỗi chu kỳ (CLI dùng để in tiến độ). */
+  onCycle?: (summary: CycleSummary) => void;
+}
+
+/** Lý do vòng lặp chạy nền kết thúc: chạm trần số chu kỳ, hoặc công tắc STOP. */
+export type ServeEndReason = "stop" | "maxcycles";
+
+export interface ServeSummary {
+  /** Số chu kỳ đã chạy (gồm cả chu kỳ bị STOP chặn ở nhịp đầu, nếu có). */
+  cyclesRun: number;
+  endReason: ServeEndReason;
+  ran: number;
+  blocked: number;
+  failed: number;
+  deferred: number;
+}
+
+export class Kernel {
+  constructor(private readonly deps: KernelDeps) {}
+
+  /** Múi giờ hiệu lực cho lịch giờ tường (xem KernelDeps.timeZone). */
+  private get timeZone(): string {
+    return this.deps.timeZone ?? "UTC";
+  }
+
+  private log(
+    event: string,
+    jobId: string | null,
+    message: string,
+    metrics?: JobRunRecord,
+  ) {
+    return this.deps.journal.append({
+      at: this.deps.clock.nowIso(),
+      event,
+      jobId,
+      message,
+      ...(metrics !== undefined ? { metrics } : {}),
+    });
+  }
+
+  /**
+   * Dựng SỔ CÔNG SỨC (JobRunRecord) cho một lần chạy vừa kết thúc, để
+   * gắn vào sự kiện kết thúc trong nhật ký. Nguồn số đo theo thứ tự ưu
+   * tiên: (1) số worker tự đo — thời lượng bằng đồng hồ đơn điệu quanh
+   * vòng đời tiến trình + CPU/bộ nhớ lấy mẫu từ /proc; (2) thời lượng
+   * lùi về hiệu finishedAt − startedAt theo đồng hồ của OS khi worker
+   * không đo (worker giả, hoặc kết quả "chưa có bộ chạy"); (3) CPU/bộ
+   * nhớ không có nguồn nào thì null — sổ công sức không bịa số.
+   */
+  private runRecord(
+    startedAt: string | null,
+    finishedAt: string | null,
+    result: WorkerResult,
+  ): JobRunRecord {
+    const startMs = startedAt !== null ? Date.parse(startedAt) : Number.NaN;
+    const endMs = finishedAt !== null ? Date.parse(finishedAt) : Number.NaN;
+    const clockDurationMs =
+      Number.isFinite(startMs) && Number.isFinite(endMs)
+        ? Math.max(0, endMs - startMs)
+        : null;
+    return {
+      durationMs: result.metrics?.durationMs ?? clockDurationMs,
+      exitCode: result.exitCode,
+      signal: result.signal ?? null,
+      cpuMs: result.metrics?.cpuMs ?? null,
+      peakMemoryBytes: result.metrics?.peakMemoryBytes ?? null,
+    };
+  }
+
+  /** Thêm một việc mới vào hàng đợi (trạng thái "queued") và ghi nhật ký. */
+  async enqueue(input: EnqueueInput): Promise<Job> {
+    const jobs = await this.deps.store.load();
+    const job = createJob({
+      id: this.deps.idGen.next(),
+      title: input.title,
+      kind: input.kind,
+      commandLine: input.commandLine,
+      cost: input.cost ?? 1,
+      createdAt: this.deps.clock.nowIso(),
+      priority: input.priority,
+      maxRetries: input.maxRetries,
+      timeoutMs: input.timeoutMs,
+      dependsOn: input.dependsOn,
+      everyMs: input.everyMs,
+      runAt: input.runAt,
+      dailyAt: input.dailyAt,
+      weeklyDay: input.weeklyDay,
+      weeklyAt: input.weeklyAt,
+      monthlyDay: input.monthlyDay,
+      monthlyAt: input.monthlyAt,
+      worktreeSource: input.worktreeSource,
+      timeZone: this.timeZone,
+    });
+    // Phụ thuộc chỉ được trỏ tới việc đã có trong hàng đợi: id lạ bị từ
+    // chối ngay tại cổng nạp, thay vì để việc con treo vô hạn chờ một việc
+    // không bao giờ xuất hiện.
+    for (const depId of job.dependsOn) {
+      if (!jobs.some((existing) => existing.id === depId)) {
+        throw new Error(
+          `Không thể thêm việc "${job.title}": việc phụ thuộc ${depId} không tồn tại trong hàng đợi.`,
+        );
+      }
+    }
+    jobs.push(job);
+    await this.deps.store.save(jobs);
+    const notes: string[] = [];
+    if (job.dependsOn.length > 0) {
+      notes.push(`phụ thuộc: ${job.dependsOn.join(", ")}`);
+    }
+    if (job.timeoutMs !== null) {
+      notes.push(`trần thời gian riêng ${formatTimeoutSeconds(job.timeoutMs)}`);
+    }
+    if (job.everyMs !== null) {
+      notes.push(`định kỳ mỗi ${job.everyMs}ms`);
+    }
+    if (job.runAt !== null) {
+      notes.push(`lịch tường một lần lúc ${job.runAt}`);
+    }
+    if (job.dailyAt !== null) {
+      notes.push(
+        `lịch tường hằng ngày ${job.dailyAt} (${this.timeZone}), chạy đầu lúc ${job.nextRunAt ?? "—"}`,
+      );
+    }
+    if (job.weeklyDay !== null && job.weeklyAt !== null) {
+      notes.push(
+        `lịch tường hằng tuần ${formatWeekday(job.weeklyDay)} ${job.weeklyAt} (${this.timeZone}), chạy đầu lúc ${job.nextRunAt ?? "—"}`,
+      );
+    }
+    if (job.monthlyDay !== null && job.monthlyAt !== null) {
+      notes.push(
+        `lịch tường hằng tháng ngày ${job.monthlyDay} ${job.monthlyAt} (${this.timeZone}), chạy đầu lúc ${job.nextRunAt ?? "—"}`,
+      );
+    }
+    if (job.worktreeSource !== null) {
+      notes.push(
+        `worktree: chạy trong bản sao riêng của ${job.worktreeSource} (nguồn không bị ghi)`,
+      );
+    }
+    await this.log(
+      "job.enqueued",
+      job.id,
+      notes.length > 0
+        ? `Thêm việc: ${job.title} (${notes.join("; ")})`
+        : `Thêm việc: ${job.title}`,
+    );
+    return job;
+  }
+
+  async listJobs(): Promise<Job[]> {
+    return this.deps.store.load();
+  }
+
+  /**
+   * Huỷ một việc đang "queued" theo lệnh của chủ (qua bảng điều khiển
+   * web): việc chuyển sang "blocked" — trạng thái cuối dành cho việc
+   * không chạy được — kèm lý do huỷ rõ ràng, và sự kiện "job.cancelled".
+   * Việc ở trạng thái khác (đang chạy/đã xong/đã lỗi/đã chặn) KHÔNG huỷ
+   * được: ném lỗi rõ lý do để nơi gọi báo lại cho chủ, không âm thầm
+   * bỏ qua. Việc bị huỷ không còn được nhân nhận nữa (nó không còn
+   * "queued"), nhưng hồ sơ vẫn nằm trong hàng đợi để tra cứu.
+   */
+  async cancelJob(id: string): Promise<Job> {
+    const jobs = await this.deps.store.load();
+    const job = jobs.find((candidate) => candidate.id === id);
+    if (!job) {
+      throw new Error(`Không huỷ được: việc ${id} không tồn tại trong hàng đợi.`);
+    }
+    if (job.status !== "queued") {
+      throw new Error(
+        `Không huỷ được việc "${job.title}": chỉ huỷ được việc đang chờ (queued), việc này đang ở trạng thái ${job.status}.`,
+      );
+    }
+    const cancelled = transition(job, "blocked", {
+      blockedReason: "Đã huỷ bởi chủ qua bảng điều khiển web.",
+      finishedAt: this.deps.clock.nowIso(),
+    });
+    await this.deps.store.save(replace(jobs, cancelled));
+    await this.log(
+      "job.cancelled",
+      job.id,
+      `Chủ đã huỷ việc đang chờ: ${job.title}`,
+    );
+    return cancelled;
+  }
+
+  /**
+   * Chạy lại một việc "failed" theo lệnh của chủ (qua bảng điều khiển
+   * web): việc quay về "queued" để chu kỳ kế tiếp nhận chạy lại, sự kiện
+   * "job.requeued". QUY TẮC SỐ LẦN THỬ ĐƯỢC GIỮ NGUYÊN: số lần đã thử
+   * (attempts) không bị đặt lại — lần chạy lại này là một lượt chạy thêm
+   * do chủ quyết, và nếu nó lại thất bại, cơ chế thử lại tự động của
+   * nhân vẫn xét trên attempts/maxRetries như thường (việc đã hết lượt
+   * thử tự động thì lần chạy tay này là cơ hội cuối, fail nữa là nằm
+   * yên "failed"). Việc không ở trạng thái "failed" thì ném lỗi rõ.
+   */
+  async requeueJob(id: string): Promise<Job> {
+    const jobs = await this.deps.store.load();
+    const job = jobs.find((candidate) => candidate.id === id);
+    if (!job) {
+      throw new Error(
+        `Không chạy lại được: việc ${id} không tồn tại trong hàng đợi.`,
+      );
+    }
+    if (job.status !== "failed") {
+      throw new Error(
+        `Không chạy lại được việc "${job.title}": chỉ chạy lại được việc đã thất bại (failed), việc này đang ở trạng thái ${job.status}.`,
+      );
+    }
+    const requeued = transition(job, "queued", {
+      startedAt: null,
+      finishedAt: null,
+      exitCode: null,
+    });
+    await this.deps.store.save(replace(jobs, requeued));
+    await this.log(
+      "job.requeued",
+      job.id,
+      `Chủ xếp lại việc đã thất bại vào hàng đợi để chạy lại: ${job.title} (giữ nguyên số lần đã thử ${job.attempts}/${job.maxRetries}).`,
+    );
+    return requeued;
+  }
+
+  async status(): Promise<KernelStatus> {
+    const jobs = await this.deps.store.load();
+    return {
+      stopped: await this.deps.stopSignal.isStopped(),
+      counts: summarize(jobs),
+      total: jobs.length,
+    };
+  }
+
+  /**
+   * Chạy một chu kỳ heartbeat:
+   * 1) Nếu công tắc STOP đang bật → ghi nhật ký và dừng ngay, không nhận việc.
+   * 2) Quét phụ thuộc: việc nào có phụ thuộc đã kết thúc "failed"/"blocked"
+   *    thì bị "blocked" kèm lý do (xếp tầng: chặn một việc có thể làm lộ
+   *    thêm việc cháu cũng phải chặn trong cùng bước quét). Việc còn chờ
+   *    phụ thuộc chưa xong thì ở yên "queued" — không phải lỗi.
+   * 3) Lập kế hoạch theo trần của cổng chính sách (số việc + ngân sách),
+   *    chỉ chọn việc đã đủ phụ thuộc ("ready") và đã tới hẹn (việc định
+   *    kỳ chưa tới hẹn ở yên "queued", tính là hoãn).
+   * 4) Từng việc: qua cổng → bị cấm thì "blocked"; qua được thì worker chạy
+   *    dưới sự giám sát của nhân → "done" hoặc "failed". Việc bị worker
+   *    giết vì quá trần thời gian hiệu lực (trần riêng của việc nếu có —
+   *    xem Job.timeoutMs — không thì trần mặc định của OS) vẫn kết thúc
+   *    "failed" và vẫn được thử lại như thường, nhưng sự kiện nhật ký là
+   *    "job.timeout" để phân biệt với thất bại thường. Mọi sự kiện kết
+   *    thúc một lần chạy đều mang SỔ CÔNG SỨC (trường metrics: thời
+   *    lượng thực, mã thoát, tín hiệu, CPU/bộ nhớ do worker đo — xem
+   *    runRecord) để lệnh `stats` và dashboard tổng hợp được việc nào
+   *    tốn bao nhiêu. Nếu worker báo
+   *    mức cách ly mức hệ điều hành qua kết quả (WorkerResult.isolation
+   *    — worker shell và worker agent đều có tầng namespace), nhân ghi
+   *    thêm sự kiện "job.isolation" với mức thực tế của lần chạy đó.
+   *    Việc "done" được
+   *    kiểm kê SẢN PHẨM ĐẦU RA ngay (nếu bộ kiểm kê được lắp): các file
+   *    trong thư mục riêng của việc được lưu vào hồ sơ việc kèm đường
+   *    dẫn đầy đủ + mã băm (sự kiện job.artifacts); việc không "done"
+   *    không bao giờ được kiểm kê. Việc WORKTREE (có thư mục nguồn)
+   *    được tính BẢNG KÊ THAY ĐỔI của bản sao so với nguồn ngay khi
+   *    lần chạy kết thúc — cả "done" lẫn "failed" — nếu bộ sổ sách
+   *    worktree được lắp: bảng kê lưu vào hồ sơ việc (sự kiện
+   *    job.worktree.diff), bản sao bị dọn ngay sau đó, và OS KHÔNG
+   *    bao giờ tự ghi đè về thư mục nguồn. Việc ĐỊNH KỲ
+   *    "done" được xếp lịch lại (sự kiện job.rescheduled, hẹn kế tiếp =
+   *    lúc hoàn thành + khoảng lặp); việc định kỳ "failed" hết lượt thử
+   *    lại thì dừng hẳn ở "failed" (sự kiện job.reschedule.skipped).
+   *    Việc có LỊCH GIỜ TƯỜNG cũng đi qua cùng cơ chế tới-hẹn này: việc
+   *    --at chưa tới mốc thì hoãn như việc định kỳ chưa tới hẹn, tới
+   *    mốc thì chạy đúng một lần rồi "done" hẳn; việc --daily "done"
+   *    được xếp lịch lại sang ngày mai cùng giờ tường (sự kiện RIÊNG
+   *    job.rescheduled.wallclock); việc --weekly/--monthly "done" cũng
+   *    xếp lịch lại bằng chính sự kiện đó (sang tuần/tháng kế tiếp —
+   *    tháng thiếu ngày hẹn thì bỏ qua tháng đó); việc có lịch giờ
+   *    tường "failed" hết lượt thử lại cũng dừng hẳn (cùng sự kiện
+   *    job.reschedule.skipped).
+   */
+  async runCycle(cycle: number): Promise<CycleSummary> {
+    const { config } = this.deps;
+    if (await this.deps.stopSignal.isStopped()) {
+      await this.log(
+        "kernel.halted",
+        null,
+        `Chu kỳ ${cycle}: công tắc STOP đang bật — không nhận việc.`,
+      );
+      return { cycle, halted: true, ran: 0, blocked: 0, failed: 0, deferred: 0 };
+    }
+
+    let jobs = await this.deps.store.load();
+
+    // Bước 2 — quét phụ thuộc: chặn xếp tầng mọi việc mà phụ thuộc của nó
+    // đã kết thúc xấu. Lặp cho tới khi một lượt quét trọn không chặn thêm
+    // việc nào: chặn B (phụ thuộc A đã failed) có thể khiến C (phụ thuộc B)
+    // cũng thành "broken" trong cùng chu kỳ, dù C nằm trước B trong hàng.
+    let depBlocked = 0;
+    let swept = true;
+    while (swept) {
+      swept = false;
+      const byId = indexById(jobs);
+      for (const job of jobs) {
+        if (job.status !== "queued") {
+          continue;
+        }
+        const verdict = evaluateDependencies(job, byId);
+        if (verdict.kind !== "broken") {
+          continue;
+        }
+        const blockedJob = transition(job, "blocked", {
+          blockedReason: verdict.reason,
+          finishedAt: this.deps.clock.nowIso(),
+        });
+        jobs = replace(jobs, blockedJob);
+        byId.set(job.id, blockedJob);
+        await this.deps.store.save(jobs);
+        await this.log("job.blocked", job.id, verdict.reason);
+        depBlocked += 1;
+        swept = true;
+      }
+    }
+
+    // Truyền mốc "bây giờ" để việc định kỳ chưa tới hẹn không bị nhận:
+    // chúng ở yên "queued" và tính là hoãn, không phải lỗi.
+    const plan = planCycle(jobs, config, this.deps.clock.nowIso());
+    await this.log(
+      "cycle.start",
+      null,
+      `Chu kỳ ${cycle}: nhận ${plan.selected.length} việc (ngân sách ${plan.spentBudget}/${config.budgetPerCycle}), hoãn ${plan.deferred.length} việc.`,
+    );
+
+    let ran = 0;
+    let blocked = depBlocked;
+    let failed = 0;
+
+    for (const planned of plan.selected) {
+      const decision = evaluateJob(planned, config);
+      if (!decision.allowed) {
+        jobs = replace(
+          jobs,
+          transition(planned, "blocked", {
+            blockedReason: decision.reason,
+            finishedAt: this.deps.clock.nowIso(),
+          }),
+        );
+        await this.deps.store.save(jobs);
+        await this.log("job.blocked", planned.id, decision.reason);
+        blocked += 1;
+        continue;
+      }
+
+      const running = transition(planned, "running", {
+        startedAt: this.deps.clock.nowIso(),
+      });
+      jobs = replace(jobs, running);
+      await this.deps.store.save(jobs);
+      await this.log("job.started", planned.id, `Worker bắt đầu: ${planned.title}`);
+
+      const worker = this.deps.workers[planned.kind];
+      const result = worker
+        ? await worker.run(running)
+        : {
+            ok: false,
+            exitCode: null,
+            output: `Chưa có bộ chạy cho loại việc "${planned.kind}"`,
+          };
+
+      let finished = transition(
+        running,
+        result.ok ? "done" : "failed",
+        {
+          exitCode: result.exitCode,
+          output: result.output.slice(0, 4000),
+          finishedAt: this.deps.clock.nowIso(),
+        },
+      );
+      jobs = replace(jobs, finished);
+      await this.deps.store.save(jobs);
+      // Thất bại vì bị giết do QUÁ TRẦN thời gian (worker đánh dấu
+      // timedOut) được ghi bằng sự kiện RIÊNG "job.timeout" để phân biệt
+      // với "job.failed" thường khi tra nhật ký — trạng thái cuối vẫn là
+      // "failed" và khối thử lại bên dưới áp dụng y như thất bại thường.
+      const timedOut = !result.ok && result.timedOut === true;
+      // SỔ CÔNG SỨC của lần chạy này đi kèm sự kiện kết thúc (cả ba
+      // loại: done/failed/timeout) — việc timeout ghi thời lượng THỰC
+      // tới lúc bị giết qua chính sự kiện job.timeout này, ngữ nghĩa
+      // của sự kiện không đổi. Lệnh `stats` và dashboard tổng hợp từ
+      // các sổ này; sửa số đo trong file là gãy chuỗi băm.
+      await this.log(
+        result.ok ? "job.done" : timedOut ? "job.timeout" : "job.failed",
+        planned.id,
+        result.ok
+          ? `Hoàn thành (mã thoát ${result.exitCode}).`
+          : timedOut
+            ? `Quá thời gian cho phép ${formatTimeoutSeconds(planned.timeoutMs ?? config.workerTimeoutMs)} — worker bị giết, việc tính là thất bại (mã thoát ${result.exitCode ?? "không có"}).`
+            : `Thất bại (mã thoát ${result.exitCode ?? "không có"}).`,
+        this.runRecord(running.startedAt, finished.finishedAt, result),
+      );
+      // Mức CÁCH LY mức hệ điều hành của lần chạy (worker báo qua kết
+      // quả — xem WorkerResult.isolation) được ghi bằng sự kiện RIÊNG
+      // "job.isolation": cả khi namespace đã tắt mạng của việc lẫn khi
+      // cách ly không khả dụng/đã tắt theo cấu hình, để tra sổ là biết
+      // mỗi việc đã chạy trong hàng rào nào, không việc nào "được cách
+      // ly" trong im lặng hay trên giấy. Worker không có tầng cách ly
+      // (worker giả, hoặc worker thật không lắp bộ bọc) không trả
+      // trường này — không ghi sự kiện.
+      if (result.isolation) {
+        await this.log(
+          "job.isolation",
+          planned.id,
+          `Mức cách ly khi chạy việc "${planned.title}": ${result.isolation.note}.`,
+        );
+      }
+      ran += 1;
+      if (result.ok && this.deps.artifactInventory) {
+        // Kiểm kê SẢN PHẨM ĐẦU RA: chỉ việc "done" mới được kiểm kê —
+        // việc failed/blocked giữ danh sách rỗng. Danh sách (tên file,
+        // đường dẫn đầy đủ, kích thước, mã băm) được lưu vào hồ sơ việc
+        // để việc phụ thuộc hoặc chủ tra bằng lệnh `artifacts <jobId>`.
+        const artifacts = await this.deps.artifactInventory.inventory(
+          planned.id,
+        );
+        finished = { ...finished, artifacts };
+        jobs = replace(jobs, finished);
+        await this.deps.store.save(jobs);
+        await this.log(
+          "job.artifacts",
+          planned.id,
+          artifacts.length > 0
+            ? `Việc "${planned.title}" để lại ${artifacts.length} sản phẩm đầu ra: ${artifacts.map((a) => a.name).join(", ")}.`
+            : `Việc "${planned.title}" không để lại sản phẩm đầu ra nào.`,
+        );
+      }
+      if (planned.worktreeSource !== null && this.deps.worktreeInventory) {
+        // Sổ sách WORKTREE: lần chạy vừa kết thúc — "done" hay
+        // "failed" đều tính BẢNG KÊ THAY ĐỔI của bản sao so với
+        // nguồn (việc hỏng vẫn phải cho xem nó đã đổi những gì),
+        // lưu vào hồ sơ việc + sự kiện RIÊNG job.worktree.diff, rồi
+        // DỌN bản sao (giữ bảng kê, không giữ cả cây thư mục). Số
+        // lần thử của lần chạy này là attempts của việc lúc được
+        // nhận (planned) — bản sao đặt tên theo số đó. Lỗi sổ sách
+        // (đĩa hỏng giữa chừng...) KHÔNG được làm hỏng chu kỳ: ghi
+        // sự kiện job.worktree.error và đi tiếp; việc dọn bản sao
+        // vẫn được thử trong mọi trường hợp.
+        const inventory = this.deps.worktreeInventory;
+        try {
+          const changes = await inventory.diff(planned, planned.attempts);
+          finished = { ...finished, worktreeChanges: changes };
+          jobs = replace(jobs, finished);
+          await this.deps.store.save(jobs);
+          const added = changes.filter((c) => c.kind === "added").length;
+          const modified = changes.filter(
+            (c) => c.kind === "modified",
+          ).length;
+          const deleted = changes.filter((c) => c.kind === "deleted").length;
+          const preview = changes
+            .slice(0, 5)
+            .map((c) => c.path)
+            .join(", ");
+          await this.log(
+            "job.worktree.diff",
+            planned.id,
+            changes.length > 0
+              ? `Bảng kê worktree của việc "${planned.title}" so với nguồn ${planned.worktreeSource}: ${added} tệp thêm, ${modified} tệp sửa, ${deleted} tệp xoá${preview ? ` (${preview}${changes.length > 5 ? ", …" : ""})` : ""}. OS không tự gộp về nguồn — chủ xem bằng lệnh artifacts rồi quyết.`
+              : `Bảng kê worktree của việc "${planned.title}": không có thay đổi nào so với nguồn ${planned.worktreeSource} được ghi nhận — không có gì để gộp.`,
+          );
+        } catch (err) {
+          await this.log(
+            "job.worktree.error",
+            planned.id,
+            `Không tính được bảng kê worktree cho việc "${planned.title}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } finally {
+          await inventory
+            .cleanup(planned, planned.attempts)
+            .catch(() => undefined);
+        }
+      }
+      if (
+        result.ok &&
+        finished.everyMs !== null &&
+        finished.finishedAt !== null
+      ) {
+        // Việc ĐỊNH KỲ chạy xong: tự xếp lại vào hàng đợi cho lần chạy kế
+        // tiếp — thời điểm hẹn = lúc hoàn thành + khoảng lặp. Số lần đã
+        // thử lại được đặt lại từ đầu: mỗi lần chạy theo lịch là một lượt
+        // mới, hưởng trọn ngân sách thử lại của riêng nó.
+        const nextRunAt = new Date(
+          Date.parse(finished.finishedAt) + finished.everyMs,
+        ).toISOString();
+        const rescheduled = transition(finished, "queued", {
+          attempts: 0,
+          startedAt: null,
+          finishedAt: null,
+          exitCode: null,
+          nextRunAt,
+        });
+        jobs = replace(jobs, rescheduled);
+        await this.deps.store.save(jobs);
+        await this.log(
+          "job.rescheduled",
+          planned.id,
+          `Việc định kỳ "${planned.title}" đã chạy xong — xếp lịch lại: lần chạy kế tiếp lúc ${nextRunAt} (lặp mỗi ${finished.everyMs}ms).`,
+        );
+      }
+      if (
+        result.ok &&
+        finished.dailyAt !== null &&
+        finished.finishedAt !== null
+      ) {
+        // Việc HẰNG NGÀY theo giờ tường chạy xong: xếp lịch lại sang
+        // lần xuất hiện kế tiếp của giờ hẹn — tính từ lúc hoàn thành
+        // theo chế độ "sau tuyệt đối", nên lần chạy vừa xong (thường
+        // kết thúc ngay trong chính phút hẹn) không tự kích hoạt lại
+        // mình: hẹn kế tiếp luôn là ngày mai cùng giờ tường. Số lần đã
+        // thử lại đặt lại từ đầu như việc định kỳ.
+        const nextRunAt = nextDailyOccurrence(
+          finished.finishedAt,
+          finished.dailyAt,
+          this.timeZone,
+          { strictlyAfter: true },
+        );
+        const rescheduled = transition(finished, "queued", {
+          attempts: 0,
+          startedAt: null,
+          finishedAt: null,
+          exitCode: null,
+          nextRunAt,
+        });
+        jobs = replace(jobs, rescheduled);
+        await this.deps.store.save(jobs);
+        await this.log(
+          "job.rescheduled.wallclock",
+          planned.id,
+          `Việc lịch tường "${planned.title}" đã chạy xong — xếp lịch lại: lần chạy kế tiếp lúc ${nextRunAt} (hằng ngày ${finished.dailyAt} theo giờ ${this.timeZone}).`,
+        );
+      }
+      if (
+        result.ok &&
+        finished.weeklyDay !== null &&
+        finished.weeklyAt !== null &&
+        finished.finishedAt !== null
+      ) {
+        // Việc HẰNG TUẦN theo giờ tường chạy xong: cùng cơ chế như
+        // --daily — xếp lịch sang lần xuất hiện kế tiếp của thứ + giờ
+        // hẹn, tính từ lúc hoàn thành theo chế độ "sau tuyệt đối" (lần
+        // chạy vừa xong không tự kích hoạt lại mình), cùng sự kiện
+        // job.rescheduled.wallclock.
+        const nextRunAt = nextWeeklyOccurrence(
+          finished.finishedAt,
+          finished.weeklyDay,
+          finished.weeklyAt,
+          this.timeZone,
+          { strictlyAfter: true },
+        );
+        const rescheduled = transition(finished, "queued", {
+          attempts: 0,
+          startedAt: null,
+          finishedAt: null,
+          exitCode: null,
+          nextRunAt,
+        });
+        jobs = replace(jobs, rescheduled);
+        await this.deps.store.save(jobs);
+        await this.log(
+          "job.rescheduled.wallclock",
+          planned.id,
+          `Việc lịch tường "${planned.title}" đã chạy xong — xếp lịch lại: lần chạy kế tiếp lúc ${nextRunAt} (hằng tuần ${formatWeekday(finished.weeklyDay)} ${finished.weeklyAt} theo giờ ${this.timeZone}).`,
+        );
+      }
+      if (
+        result.ok &&
+        finished.monthlyDay !== null &&
+        finished.monthlyAt !== null &&
+        finished.finishedAt !== null
+      ) {
+        // Việc HẰNG THÁNG theo giờ tường chạy xong: cùng cơ chế như
+        // --daily — xếp lịch sang lần xuất hiện kế tiếp của ngày + giờ
+        // hẹn; tháng thiếu ngày hẹn thì nextMonthlyOccurrence tự bỏ
+        // qua tháng đó (không chạy bù, không kẹp cuối tháng).
+        const nextRunAt = nextMonthlyOccurrence(
+          finished.finishedAt,
+          finished.monthlyDay,
+          finished.monthlyAt,
+          this.timeZone,
+          { strictlyAfter: true },
+        );
+        const rescheduled = transition(finished, "queued", {
+          attempts: 0,
+          startedAt: null,
+          finishedAt: null,
+          exitCode: null,
+          nextRunAt,
+        });
+        jobs = replace(jobs, rescheduled);
+        await this.deps.store.save(jobs);
+        await this.log(
+          "job.rescheduled.wallclock",
+          planned.id,
+          `Việc lịch tường "${planned.title}" đã chạy xong — xếp lịch lại: lần chạy kế tiếp lúc ${nextRunAt} (hằng tháng ngày ${finished.monthlyDay} ${finished.monthlyAt} theo giờ ${this.timeZone}).`,
+        );
+      }
+      if (!result.ok) {
+        failed += 1;
+        // Thử lại: còn lượt (attempts < maxRetries) thì xếp việc lại vào
+        // hàng đợi, tăng số lần đã thử; chu kỳ sau nhân sẽ nhận lại theo
+        // thứ tự ưu tiên như mọi việc queued khác. Hết lượt thì giữ failed.
+        if (finished.attempts < finished.maxRetries) {
+          const requeued = transition(finished, "queued", {
+            attempts: finished.attempts + 1,
+            startedAt: null,
+            finishedAt: null,
+            exitCode: null,
+          });
+          jobs = replace(jobs, requeued);
+          await this.deps.store.save(jobs);
+          await this.log(
+            "job.retry",
+            planned.id,
+            `Xếp lại hàng đợi: thử lần ${requeued.attempts + 1}/${requeued.maxRetries + 1} cho việc: ${planned.title}`,
+          );
+        } else if (
+          finished.everyMs !== null ||
+          finished.dailyAt !== null ||
+          finished.weeklyAt !== null ||
+          finished.monthlyAt !== null
+        ) {
+          // Việc có lịch chạy lại (định kỳ theo khoảng hoặc lịch giờ
+          // tường hằng ngày/tuần/tháng) đã hết lượt thử lại: dừng hẳn ở
+          // "failed", KHÔNG xếp lịch lại — ghi rõ vào nhật ký để không
+          // ai tưởng nó sẽ tự sống lại ở chu kỳ sau.
+          await this.log(
+            "job.reschedule.skipped",
+            planned.id,
+            `Việc có lịch chạy lại "${planned.title}" đã hết lượt thử lại — dừng hẳn ở trạng thái failed, KHÔNG xếp lịch lại.`,
+          );
+        }
+      }
+    }
+
+    await this.log(
+      "cycle.end",
+      null,
+      `Chu kỳ ${cycle} xong: chạy ${ran}, chặn ${blocked}, lỗi ${failed}.`,
+    );
+    return {
+      cycle,
+      halted: false,
+      ran,
+      blocked,
+      failed,
+      deferred: plan.deferred.length,
+    };
+  }
+
+  /** Nhịp heartbeat: chạy N chu kỳ liên tiếp; gặp STOP thì dừng sớm. */
+  async runHeartbeat(cycles: number): Promise<CycleSummary[]> {
+    const summaries: CycleSummary[] = [];
+    for (let cycle = 1; cycle <= cycles; cycle += 1) {
+      const summary = await this.runCycle(cycle);
+      summaries.push(summary);
+      if (summary.halted) {
+        break;
+      }
+      if (cycle < cycles && this.deps.config.cycleDelayMs > 0) {
+        await this.deps.sleeper.sleep(this.deps.config.cycleDelayMs);
+      }
+    }
+    return summaries;
+  }
+
+  /**
+   * Chế độ chạy nền (serve): heartbeat lặp liên tục cho tới khi chạm trần
+   * số chu kỳ (maxCycles) hoặc công tắc STOP bật. Khác với runHeartbeat:
+   * - Mỗi chu kỳ nạp lại hàng đợi từ kho lưu (runCycle tự load), nên việc
+   *   được thêm vào TRONG lúc đang chạy — kể cả từ một tiến trình khác ghi
+   *   vào cùng kho — vẫn được nhận ở chu kỳ kế tiếp.
+   * - Trần ngân sách + trần số việc mỗi chu kỳ của cổng chính sách giữ
+   *   nguyên (runCycle thi hành); serve chỉ lặp lại chu kỳ.
+   * - STOP được tôn trọng tuyệt đối: STOP bật giữa chu kỳ thì chu kỳ hiện
+   *   tại chạy xong gọn gàng rồi vòng lặp dừng, không bắt đầu chu kỳ mới;
+   *   STOP bật lúc nghỉ thì chu kỳ kế tiếp bị chặn ngay ở nhịp đầu.
+   * - Kết thúc vì lý do nào cũng ghi một sự kiện RIÊNG vào nhật ký
+   *   (serve.ended.stop / serve.ended.maxcycles) kèm tổng số liệu.
+   */
+  async serve(options: ServeOptions): Promise<ServeSummary> {
+    const unlimited = options.maxCycles <= 0;
+    await this.log(
+      "serve.started",
+      null,
+      `Bắt đầu chạy nền: nghỉ ${options.intervalMs}ms giữa các chu kỳ, ` +
+        (unlimited
+          ? "không giới hạn số chu kỳ (dừng bằng công tắc STOP)."
+          : `tối đa ${options.maxCycles} chu kỳ.`),
+    );
+
+    let cyclesRun = 0;
+    let ran = 0;
+    let blocked = 0;
+    let failed = 0;
+    let deferred = 0;
+    let endReason: ServeEndReason = "maxcycles";
+
+    for (;;) {
+      cyclesRun += 1;
+      const summary = await this.runCycle(cyclesRun);
+      options.onCycle?.(summary);
+      ran += summary.ran;
+      blocked += summary.blocked;
+      failed += summary.failed;
+      deferred += summary.deferred;
+
+      if (summary.halted) {
+        endReason = "stop";
+        break;
+      }
+      // STOP bật giữa chu kỳ: chu kỳ hiện tại đã kết thúc gọn gàng ở trên,
+      // vòng lặp dừng tại đây thay vì bắt đầu chu kỳ mới.
+      if (await this.deps.stopSignal.isStopped()) {
+        endReason = "stop";
+        break;
+      }
+      if (!unlimited && cyclesRun >= options.maxCycles) {
+        endReason = "maxcycles";
+        break;
+      }
+      if (options.intervalMs > 0) {
+        await this.deps.sleeper.sleep(options.intervalMs);
+      }
+    }
+
+    const totals = `tổng chạy ${ran}, chặn ${blocked}, lỗi ${failed}, hoãn ${deferred}`;
+    if (endReason === "stop") {
+      await this.log(
+        "serve.ended.stop",
+        null,
+        `Kết thúc chạy nền vì công tắc STOP sau ${cyclesRun} chu kỳ — ${totals}.`,
+      );
+    } else {
+      await this.log(
+        "serve.ended.maxcycles",
+        null,
+        `Kết thúc chạy nền vì đủ ${cyclesRun} chu kỳ (trần max-cycles) — ${totals}.`,
+      );
+    }
+    return { cyclesRun, endReason, ran, blocked, failed, deferred };
+  }
+}
+
+function replace(jobs: Job[], updated: Job): Job[] {
+  return jobs.map((job) => (job.id === updated.id ? updated : job));
+}
