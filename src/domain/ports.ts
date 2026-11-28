@@ -134,7 +134,9 @@ export interface StopSignal {
  *   việc chạy chỉ với cổng môi trường, theo lựa chọn của chủ.
  * - "docker": việc chạy trong một HỘP DOCKER dùng-một-lần (backend
  *   sandbox Docker — xem cổng SandboxBackend bên dưới): mạng tắt ở
- *   mức container (--network none), thư mục việc gắn tại /work là
+ *   mức container (--network none) — trừ việc agent khi chủ bật
+ *   agentAllowNetwork, khi đó hộp dùng mạng mặc định và ghi chú nói
+ *   rõ (xem SandboxLaunchContext.allowNetwork), thư mục việc gắn tại /work là
  *   vùng ghi duy nhất được chia sẻ với máy chủ, trần bộ nhớ/CPU là
  *   trần CGROUP thật của Docker (không phải ulimit như các mức
  *   namespace). Hộp dùng chung nhân với máy chủ — là container,
@@ -189,6 +191,20 @@ export interface SandboxLaunchContext {
    * -e vì tiến trình `docker` con không tự truyền env của nó vào hộp.
    */
   env: Record<string, string>;
+  /**
+   * Chủ cho phép lần chạy này DÙNG MẠNG hay không (mặc định vắng mặt =
+   * KHÔNG — mọi hộp đều tắt mạng như cũ). CHỈ worker agent mới được
+   * đặt true, và chỉ khi cấu hình của chủ bật công tắc riêng cho việc
+   * agent (agentAllowNetwork — xem infra/agentWorker.ts): gọi API của
+   * agent là việc cần mạng, nhưng việc shell KHÔNG bao giờ được hưởng
+   * công tắc này. Backend thi hành: namespace bỏ lớp network
+   * namespace rỗng (việc dùng mạng của máy chủ, các lớp mount/PID/jail
+   * giữ nguyên), Docker bỏ cờ --network none. Dù backend nào, GHI
+   * CHÚ của lần chạy phải nói nổi bật "mạng BẬT theo cấu hình chủ" —
+   * không một lần chạy có mạng nào được ghi sổ như thể nó bị tắt
+   * mạng.
+   */
+  allowNetwork?: boolean;
 }
 
 /** Một bước của dãy KẾT LIỄU HỘP: một lệnh chạy trên máy chủ, lỗi của nó bị bỏ qua theo thiết kế. */
@@ -332,6 +348,17 @@ export interface WorkerResult {
     level: IsolationLevel;
     note: string;
   };
+  /**
+   * Mô tả LỆNH AGENT đã thực sự chạy cho lần chạy này (tên lệnh + tham
+   * số sau khi đã thay chỗ giữ chỗ {prompt}), do worker agent dựng và
+   * ĐÃ CHE GIẤU mọi giá trị trông giống bí mật (xem
+   * infra/agentWorker.ts). Nhân ghi nó vào nhật ký bằng sự kiện RIÊNG
+   * "job.agent" để chủ tra sổ là thấy đúng lệnh bên thứ ba nào đã chạy
+   * trong hộp — lệnh agent là mã bên ngoài mà chủ cấu hình tin tưởng,
+   * sổ phải nói rõ nó là lệnh gì. Chỉ worker agent trả trường này;
+   * worker khác vắng mặt thì nhân không ghi sự kiện.
+   */
+  agentCommand?: string;
 }
 
 /** Bộ chạy worker: thực thi đúng một việc và trả kết quả, không tự quyết định. */
