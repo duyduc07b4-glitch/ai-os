@@ -162,7 +162,13 @@ export class NamespaceSandboxBackend implements SandboxBackend {
   ): Promise<SandboxLaunch> {
     const launch = await this.isolator.wrap(
       wrapCommandLineWithMemoryLimit(commandLine, context.memoryLimitMb),
-      { workDir: context.workDir },
+      {
+        workDir: context.workDir,
+        // Công tắc mạng của chủ cho việc agent (chỉ worker agent
+        // đặt qua SandboxLaunchContext.allowNetwork) — bộ bọc bỏ
+        // lớp network namespace và ghi chú nói rõ mạng BẬT.
+        networkAllowed: context.allowNetwork === true,
+      },
     );
     return adaptIsolatedLaunch(launch);
   }
@@ -173,7 +179,10 @@ export class NamespaceSandboxBackend implements SandboxBackend {
   ): Promise<SandboxLaunch> {
     const launch = await this.isolator.wrapArgv(
       wrapArgvWithMemoryLimit(argv, context.memoryLimitMb),
-      { workDir: context.workDir },
+      {
+        workDir: context.workDir,
+        networkAllowed: context.allowNetwork === true,
+      },
     );
     return adaptIsolatedLaunch(launch);
   }
@@ -211,7 +220,25 @@ export interface DockerLaunchSpec {
   commandLine?: string;
   /** Mảng tham số (việc agent) — nguyên vẹn từng phần tử sau tên ảnh. */
   argv?: readonly string[];
+  /**
+   * Chủ mở mạng cho lần chạy này (chỉ việc agent qua công tắc
+   * agentAllowNetwork): KHÔNG gắn --network none — hộp dùng mạng
+   * mặc định của Docker và ghi chú nói rõ mạng BẬT theo cấu hình
+   * chủ. Vắng mặt/false = mạng tắt như cũ.
+   */
+  networkAllowed?: boolean;
 }
+
+/**
+ * Tên biến môi trường trông giống BÍ MẬT (khoá API, token, mật
+ * khẩu...): giá trị của chúng không bao giờ được viết vào dòng lệnh
+ * `docker run` (nơi mọi tiến trình trên máy chủ đều đọc được qua
+ * danh sách tiến trình) — cờ -e chỉ mang TÊN biến, Docker tự lấy
+ * giá trị từ môi trường của chính tiến trình CLI docker (worker
+ * spawn CLI bằng đúng env đã gột + biến chủ cho phép truyền, nên
+ * giá trị vẫn tới được hộp mà không lộ trên dòng lệnh).
+ */
+const SECRET_ENV_NAME = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i;
 
 /**
  * Dựng dãy tham số `docker run` cho một lần chạy — hàm THUẦN, test
@@ -221,7 +248,9 @@ export interface DockerLaunchSpec {
  *   (việc shell không đọc stdin thì vô hại).
  * - `--network none`: MẠNG TẮT ở mức container — hộp không có giao
  *   diện mạng nào ra ngoài (kể cả về máy chủ), default-deny như
- *   network namespace rỗng của tầng namespace.
+ *   network namespace rỗng của tầng namespace. NGOẠI LỆ duy nhất:
+ *   spec.networkAllowed (chủ mở mạng cho việc agent) thì cờ này
+ *   vắng mặt và hộp dùng mạng mặc định của Docker.
  * - `--memory <MB>m` + `--memory-swap` cùng giá trị: trần bộ nhớ
  *   CGROUP thật, và swap bị khoá bằng đúng trần đó (không đặt
  *   memory-swap thì hộp còn đổi bộ nhớ ra swap ngoài trần).
@@ -237,15 +266,13 @@ export interface DockerLaunchSpec {
  *   trong hộp.
  */
 export function buildDockerArgs(spec: DockerLaunchSpec): string[] {
-  const args: string[] = [
-    "run",
-    "--rm",
-    "-i",
-    "--name",
-    spec.containerName,
-    "--network",
-    "none",
-  ];
+  const args: string[] = ["run", "--rm", "-i", "--name", spec.containerName];
+  // Mạng: mặc định --network none (tắt hẳn). Chỉ khi chủ mở mạng
+  // cho việc agent (networkAllowed) mới bỏ cờ này — hộp khi đó
+  // dùng mạng mặc định của Docker, và ghi chú cách ly nói rõ.
+  if (!spec.networkAllowed) {
+    args.push("--network", "none");
+  }
   if (spec.memoryLimitMb > 0) {
     const mb = Math.floor(spec.memoryLimitMb);
     args.push("--memory", `${mb}m`, "--memory-swap", `${mb}m`);
@@ -262,7 +289,10 @@ export function buildDockerArgs(spec: DockerLaunchSpec): string[] {
     if (key === "HOME") {
       continue;
     }
-    args.push("-e", `${key}=${value}`);
+    // Biến trông giống bí mật: chỉ truyền TÊN (-e TÊN), Docker lấy
+    // giá trị từ env của tiến trình CLI — giá trị không nằm trên
+    // dòng lệnh cho cả máy chủ đọc (xem SECRET_ENV_NAME).
+    args.push("-e", SECRET_ENV_NAME.test(key) ? key : `${key}=${value}`);
   }
   args.push(spec.image);
   if (spec.commandLine !== undefined) {
@@ -284,6 +314,7 @@ export function dockerIsolationNote(spec: {
   cpus: number;
   memoryLimitMb: number;
   user: { uid: number; gid: number } | null;
+  networkAllowed?: boolean;
 }): string {
   const caps: string[] = [];
   if (spec.memoryLimitMb > 0) {
@@ -299,7 +330,14 @@ export function dockerIsolationNote(spec: {
   const userText = spec.user
     ? `, chạy bằng uid ${spec.user.uid} trong hộp (không phải root)`
     : " (không đặt --user: hộp chạy bằng root)";
-  return `cách ly: hộp Docker dùng-một-lần (ảnh ${spec.image}, mạng tắt --network none, thư mục việc gắn tại /work là vùng ghi duy nhất được chia sẻ với máy chủ${capsText}${userText}; hộp dùng chung nhân với máy chủ — container, không phải máy ảo)`;
+  // Mạng BẬT theo cấu hình chủ phải nổi bật ngay trong câu đầu của
+  // ghi chú, không chôn ở cuối — sổ không được nói "mạng tắt" cho
+  // một hộp có mạng (xem NETWORK_ALLOWED_NOTE_PREFIX ở tầng
+  // namespace cho cùng một kỷ luật).
+  const networkText = spec.networkAllowed
+    ? "⚠ MẠNG BẬT theo cấu hình chủ (agentAllowNetwork=true) — hộp dùng mạng mặc định của Docker, KHÔNG gắn --network none (chủ mở mạng cho việc agent để gọi API)"
+    : "mạng tắt --network none";
+  return `cách ly: hộp Docker dùng-một-lần (ảnh ${spec.image}, ${networkText}, thư mục việc gắn tại /work là vùng ghi duy nhất được chia sẻ với máy chủ${capsText}${userText}; hộp dùng chung nhân với máy chủ — container, không phải máy ảo)`;
 }
 
 /**
@@ -388,6 +426,9 @@ export class DockerSandboxBackend implements SandboxBackend {
     const user = (this.options.user ?? currentUserId)();
     const fullSpec: DockerLaunchSpec = {
       ...spec,
+      // Công tắc mạng đi theo BỐI CẢNH lần chạy (chỉ worker agent
+      // đặt khi chủ bật agentAllowNetwork) — backend không tự quyết.
+      networkAllowed: context.allowNetwork === true,
       image: this.options.image,
       cpus: this.options.cpus,
       user,

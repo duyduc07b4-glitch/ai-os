@@ -54,6 +54,22 @@
 //   gắn vào kết quả qua metrics + signal ở MỌI nhánh kết thúc, để nhân
 //   ghi vào nhật ký; việc bị giết vì quá trần mang thời lượng thực tới
 //   lúc bị giết.
+// - CẮM AI THẬT (cải tiến 22): ba cơ chế để lệnh agent là một AI thật
+//   thay vì lệnh mẫu. (1) HỢP ĐỒNG PROMPT LINH HOẠT: tham số cấu hình
+//   chứa "{prompt}" thì prompt thay vào mảng tham số (resolveAgentArgs)
+//   — CLI agent nhận prompt qua tham số dùng được, CLI nhận qua stdin
+//   giữ nguyên. (2) ENV TRUYỀN CÓ CHỌN LỌC: cấu hình khai
+//   envPassthrough (tên biến, ví dụ biến khoá API) thì đúng các biến
+//   đó được lấy từ môi trường tiến trình OS vào lần chạy — ngoại lệ
+//   tường minh duy nhất của cổng gột biến, chỉ cho việc agent. (3)
+//   MẠNG RIÊNG CHO AGENT: tuỳ chọn allowNetwork (cấu hình
+//   agentAllowNetwork của chủ, mặc định tắt) truyền qua bối cảnh
+//   backend — hộp agent được dùng mạng khi chủ bật, ghi chú cách ly
+//   nói nổi bật; việc shell không có công tắc này. Và CHỐT TIN CẬY:
+//   mọi kết quả mang agentCommand (lệnh + tham số hiệu lực, ĐÃ CHE
+//   GIẤU giá trị giống bí mật) để nhân ghi sự kiện job.agent — lệnh
+//   agent là mã bên thứ ba chủ cấu hình tin tưởng, hộp cát là hàng
+//   rào duy nhất, và sổ phải nói rõ lệnh nào đã chạy.
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { formatTimeoutSeconds, type Job } from "../domain/job.js";
@@ -77,8 +93,117 @@ import type {
 export interface AgentWorkerConfig {
   /** Tên lệnh agent (tìm theo PATH), ví dụ "my-agent-cli". */
   command: string;
-  /** Tham số cố định truyền cho lệnh mỗi lần chạy, ví dụ ["run", "--quiet"]. */
+  /**
+   * Tham số cố định truyền cho lệnh mỗi lần chạy, ví dụ ["run", "--quiet"].
+   * HỢP ĐỒNG PROMPT LINH HOẠT: một tham số chứa chỗ giữ chỗ "{prompt}"
+   * (xem PROMPT_PLACEHOLDER) thì prompt của việc được thay vào đúng vị
+   * trí đó trong MẢNG tham số (không qua shell — ký tự đặc biệt trong
+   * prompt không thể vỡ lệnh hay tiêm lệnh) và prompt KHÔNG còn được
+   * gửi qua stdin nữa; không tham số nào chứa chỗ giữ chỗ thì giữ
+   * hành vi gốc: tham số nguyên vẹn, prompt đi qua stdin.
+   */
   args: string[];
+  /**
+   * Tên các biến môi trường của TIẾN TRÌNH OS mà chủ cho phép truyền
+   * NGUYÊN GIÁ TRỊ xuống việc agent (ví dụ tên biến chứa khoá API cho
+   * bộ chuyển adapters/openai-agent.mjs). Cổng môi trường vốn gột hết
+   * các biến họ KEY, TOKEN, SECRET, PASSWORD của tiến trình cha; danh sách này là ngoại lệ
+   * TƯỜNG MINH duy nhất, và chỉ áp cho việc agent — việc shell không
+   * bao giờ nhận. Giá trị chỉ sống trong bộ nhớ của lần chạy: không
+   * ghi vào config, không vào nhật ký (mô tả lệnh ghi vào nhật ký
+   * che giấu chính các giá trị này — xem describeAgentCommand),
+   * không vào đầu ra của việc. Vắng mặt = không truyền gì (hành vi
+   * cũ).
+   */
+  envPassthrough?: string[];
+}
+
+/** Chỗ giữ chỗ prompt trong mẫu tham số của lệnh agent (xem AgentWorkerConfig.args). */
+export const PROMPT_PLACEHOLDER = "{prompt}";
+
+/**
+ * Phân giải tham số HIỆU LỰC của một lần chạy agent: có chỗ giữ chỗ
+ * "{prompt}" trong bất kỳ tham số nào → thay prompt vào mọi chỗ giữ
+ * chỗ (theo từng phần tử của mảng — không nối chuỗi, không qua
+ * shell) và prompt không đi qua stdin; không có → tham số nguyên
+ * vẹn và prompt đi qua stdin như hành vi gốc. Hàm thuần để test
+ * kiểm chứng cả hai đường.
+ */
+export function resolveAgentArgs(
+  config: AgentWorkerConfig,
+  prompt: string,
+): { args: string[]; promptViaStdin: boolean } {
+  const templated = config.args.some((arg) => arg.includes(PROMPT_PLACEHOLDER));
+  if (!templated) {
+    return { args: [...config.args], promptViaStdin: true };
+  }
+  return {
+    args: config.args.map((arg) => arg.split(PROMPT_PLACEHOLDER).join(prompt)),
+    promptViaStdin: false,
+  };
+}
+
+/** Giá trị tham số tự nó trông giống khoá truy cập của các nhà cung cấp phổ biến. */
+const SECRET_ARG_VALUE =
+  /^(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{8,})/;
+/** Tên cờ mà GIÁ TRỊ đi sau nó là bí mật (kiểu --api-key <giá trị>). */
+const SECRET_FLAG =
+  /^--?(api[-_]?key|apikey|token|access[-_]?token|secret|password|passwd|auth)$/i;
+/** Gán kiểu TÊN_BIẾN=giá trị mà tên biến trông giống bí mật. */
+const SECRET_ASSIGNMENT =
+  /^([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*)=.+$/i;
+
+/**
+ * Che giấu MỘT tham số trước khi ghi vào nhật ký: thay mọi lần xuất
+ * hiện của các giá trị bí mật đã biết (khoá được truyền qua
+ * envPassthrough) bằng "***", che giá trị tự trông giống khoá, che
+ * vế phải của gán TÊN=giá trị có tên giống bí mật, và che tham số
+ * đứng ngay sau một cờ bí mật. Tên lệnh và các tham số thường giữ
+ * nguyên — sổ phải đọc được lệnh gì đã chạy, chỉ giá trị bí mật là
+ * không được nằm trong sổ.
+ */
+export function redactAgentArg(
+  arg: string,
+  secretValues: readonly string[],
+  previousArg?: string,
+): string {
+  let out = arg;
+  for (const value of secretValues) {
+    if (value.length >= 4 && out.includes(value)) {
+      out = out.split(value).join("***");
+    }
+  }
+  if (SECRET_ARG_VALUE.test(out)) {
+    return "***";
+  }
+  const assignment = SECRET_ASSIGNMENT.exec(out);
+  if (assignment) {
+    return `${assignment[1]}=***`;
+  }
+  if (previousArg !== undefined && SECRET_FLAG.test(previousArg)) {
+    return "***";
+  }
+  return out;
+}
+
+/**
+ * Mô tả lệnh agent đã chạy (tên lệnh + tham số hiệu lực) để nhân
+ * ghi vào nhật ký (sự kiện job.agent) — đã che giấu bí mật qua
+ * redactAgentArg. Đây là bằng chứng sổ sách cho chốt tin cậy: lệnh
+ * agent là mã bên thứ ba chủ cấu hình, và sổ nói rõ đúng lệnh nào
+ * đã chạy trong hộp.
+ */
+export function describeAgentCommand(
+  command: string,
+  args: readonly string[],
+  secretValues: readonly string[] = [],
+): string {
+  const parts = [command, ...args];
+  return parts
+    .map((part, i) =>
+      redactAgentArg(part, secretValues, i > 0 ? parts[i - 1] : undefined),
+    )
+    .join(" ");
 }
 
 export interface AgentWorkerOptions {
@@ -112,6 +237,22 @@ export interface AgentWorkerOptions {
    * docker chuyển tiếp stdin vào hộp nhờ cờ -i).
    */
   backend?: SandboxBackend;
+  /**
+   * Công tắc MẠNG riêng cho việc agent (cấu hình agentAllowNetwork
+   * của chủ, mặc định false): true = lần chạy agent được dùng mạng
+   * (backend namespace bỏ lớp network namespace, backend Docker bỏ
+   * --network none) vì agent gọi API cần mạng; ghi chú cách ly của
+   * lần chạy nói nổi bật chuyện này. false/vắng mặt = hộp tắt mạng
+   * như mọi việc — agent CLI cục bộ không cần mạng vẫn chạy được.
+   * Công tắc này CHỈ sống ở worker agent: worker shell không có nó.
+   */
+  allowNetwork?: boolean;
+  /**
+   * Môi trường của tiến trình OS để phân giải envPassthrough của
+   * cấu hình agent (giá trị khoá API...); mặc định process.env.
+   * Tiêm được để test không đụng môi trường thật.
+   */
+  parentEnv?: NodeJS.ProcessEnv;
 }
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
@@ -148,6 +289,40 @@ export class AgentWorker implements WorkerRunner {
     const limitMb = this.options.memoryLimitMb;
     const limitKb = limitMb > 0 ? Math.floor(limitMb) * 1024 : 0;
 
+    // HỢP ĐỒNG PROMPT: mẫu tham số có "{prompt}" thì prompt thay vào
+    // tham số (và stdin đóng trống), không có thì prompt qua stdin
+    // như cũ — xem resolveAgentArgs.
+    const { args: effectiveArgs, promptViaStdin } = resolveAgentArgs(
+      this.agentConfig,
+      job.commandLine,
+    );
+
+    // ENV TRUYỀN CÓ CHỌN LỌC (envPassthrough): cổng môi trường đã gột
+    // hết bí mật của tiến trình cha; ở đây chỉ những TÊN BIẾN chủ
+    // khai tường minh trong cấu hình agent mới được lấy lại giá trị
+    // từ môi trường của tiến trình OS và cộng vào env của lần chạy
+    // này. Giá trị được giữ trong bộ nhớ để che giấu khi mô tả lệnh
+    // ghi nhật ký (secretValues) — không bao giờ ghi ra đâu khác.
+    const launchEnv: Record<string, string> = { ...launch.env };
+    const secretValues: string[] = [];
+    const parentEnv = this.options.parentEnv ?? process.env;
+    for (const name of this.agentConfig.envPassthrough ?? []) {
+      const value = parentEnv[name];
+      if (typeof value === "string" && value.length > 0) {
+        launchEnv[name] = value;
+        secretValues.push(value);
+      }
+    }
+
+    // Mô tả lệnh agent ĐÃ CHE GIẤU bí mật — gắn vào MỌI kết quả của
+    // lần chạy này để nhân ghi sự kiện job.agent vào nhật ký (chốt
+    // tin cậy: sổ nói rõ lệnh bên thứ ba nào đã chạy).
+    const agentCommand = describeAgentCommand(
+      this.agentConfig.command,
+      effectiveArgs,
+      secretValues,
+    );
+
     // DỰNG LẦN CHẠY: hai đường — backend sandbox (đường mới, thắng)
     // hoặc đường cũ (vỏ ulimit tự bọc + bộ bọc cách ly). Cả hai kết
     // về cùng một bộ giá trị: chương trình + argv khởi chạy, mức
@@ -166,19 +341,24 @@ export class AgentWorker implements WorkerRunner {
       // chuẩn bị môi trường, agent không được khởi động.
       try {
         sandboxLaunch = await this.options.backend.prepareArgv(
-          [this.agentConfig.command, ...this.agentConfig.args],
+          [this.agentConfig.command, ...effectiveArgs],
           {
             workDir: launch.cwd,
             jobId: job.id,
             attempt: job.attempts,
             memoryLimitMb: limitMb,
-            env: launch.env,
+            env: launchEnv,
+            // Công tắc mạng RIÊNG của việc agent (cấu hình
+            // agentAllowNetwork của chủ) — backend quyết hình dạng
+            // hộp theo nó và ghi chú nói rõ mạng BẬT khi bật.
+            allowNetwork: this.options.allowNetwork === true,
           },
         );
       } catch (err) {
         return {
           ok: false,
           exitCode: null,
+          agentCommand,
           output: `[không chuẩn bị được hộp cát: ${err instanceof Error ? err.message : String(err)}]`,
         };
       }
@@ -203,9 +383,9 @@ export class AgentWorker implements WorkerRunner {
               `ulimit -v ${limitKb}; exec "$@"`,
               "ai-os-agent",
               this.agentConfig.command,
-              ...this.agentConfig.args,
+              ...effectiveArgs,
             ]
-          : this.agentConfig.args;
+          : effectiveArgs;
 
       // Tầng cách ly (nếu được lắp) bọc NGOÀI CÙNG quanh argv vừa
       // dựng — theo đúng mảng tham số, không nối chuỗi qua shell:
@@ -216,6 +396,8 @@ export class AgentWorker implements WorkerRunner {
       const wrapped = this.options.isolator
         ? await this.options.isolator.wrapArgv([command, ...args], {
             workDir: launch.cwd,
+            // Công tắc mạng riêng của việc agent — như đường backend.
+            networkAllowed: this.options.allowNetwork === true,
           })
         : null;
       spawnFile = wrapped?.file ?? command;
@@ -281,7 +463,9 @@ export class AgentWorker implements WorkerRunner {
         killSignal,
         stdio: ["pipe", "pipe", "pipe"],
         cwd: launch.cwd,
-        env: launch.env,
+        // Env đã gột của cổng môi trường + các biến chủ cho phép
+        // truyền qua envPassthrough (đã cộng ở trên).
+        env: launchEnv,
       });
       // Lấy mẫu cây tiến trình chỉ khi lần chạy khai nó đại diện
       // trung thực cho việc (backend Docker khai false: tiến trình
@@ -342,7 +526,15 @@ export class AgentWorker implements WorkerRunner {
             cpuMs: sample?.cpuMs ?? null,
             peakMemoryBytes: sample?.peakMemoryBytes ?? null,
           };
-          const withMetrics: WorkerResult = { ...result, signal, metrics };
+          const withMetrics: WorkerResult = {
+            ...result,
+            signal,
+            metrics,
+            // Mô tả lệnh agent đã che giấu bí mật — nhân ghi sự
+            // kiện job.agent. Gắn ở đích cuối này để MỌI nhánh kết
+            // thúc (xong/hỏng/quá trần/cắt đầu ra) đều mang nó.
+            agentCommand: result.agentCommand ?? agentCommand,
+          };
           if (!isolated) {
             resolve(withMetrics);
             return;
@@ -435,10 +627,13 @@ export class AgentWorker implements WorkerRunner {
         );
       });
 
-      // Truyền prompt cho agent qua stdin. Lệnh agent có thể thoát sớm —
+      // Truyền prompt cho agent: qua stdin khi mẫu tham số không có
+      // chỗ giữ chỗ "{prompt}"; khi có, prompt đã nằm trong tham số
+      // nên stdin chỉ được đóng trống (agent nào đọc stdin vẫn nhận
+      // EOF ngay, không treo chờ). Lệnh agent có thể thoát sớm —
       // lỗi ghi ống (EPIPE) khi đó là bình thường, bỏ qua.
       child.stdin.on("error", () => {});
-      child.stdin.end(job.commandLine, "utf8");
+      child.stdin.end(promptViaStdin ? job.commandLine : "", "utf8");
     });
   }
 }

@@ -24,6 +24,7 @@ import {
   buildDockerArgs,
   DockerSandboxBackend,
   dockerContainerName,
+  dockerIsolationNote,
   DOCKER_DEGRADED_NOTE_PREFIX,
   killSignalForLevel,
   NamespaceSandboxBackend,
@@ -616,5 +617,116 @@ describe("trọn đường worker ↔ backend Docker qua CLI docker giả lập"
     expect(result.isolation?.level).toBe("namespaces");
     expect(result.isolation?.note).toContain("DOCKER KHÔNG KHẢ DỤNG");
     expect(result.output).toContain("DOCKER KHÔNG KHẢ DỤNG");
+  });
+});
+
+describe("công tắc mạng cho việc agent + env bí mật qua Docker — cải tiến 22", () => {
+  const baseSpec: DockerLaunchSpec = {
+    image: "alpine:latest",
+    cpus: 1,
+    memoryLimitMb: 512,
+    workDir: "/hop/viec-1",
+    env: { PATH: "/usr/bin:/bin" },
+    user: { uid: 1000, gid: 1000 },
+    containerName: "ai-os-job-1-a0",
+    argv: ["my-agent", "run"],
+  };
+
+  it("buildDockerArgs với networkAllowed: KHÔNG có --network none, các cờ an toàn khác giữ nguyên", () => {
+    const args = buildDockerArgs({ ...baseSpec, networkAllowed: true });
+    expect(args).not.toContain("--network");
+    expect(args).not.toContain("none");
+    expect(args).toContain("--rm");
+    expect(args).toContain("--memory");
+    expect(args.slice(-3)).toEqual(["alpine:latest", "my-agent", "run"]);
+  });
+
+  it("buildDockerArgs mặc định: vẫn --network none như cũ", () => {
+    const args = buildDockerArgs(baseSpec);
+    const idx = args.indexOf("--network");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe("none");
+  });
+
+  it("dockerIsolationNote với networkAllowed: câu đầu nói MẠNG BẬT theo cấu hình chủ, không nói mạng tắt", () => {
+    const note = dockerIsolationNote({
+      image: "alpine:latest",
+      cpus: 1,
+      memoryLimitMb: 512,
+      user: { uid: 1000, gid: 1000 },
+      networkAllowed: true,
+    });
+    expect(note).toContain("MẠNG BẬT theo cấu hình chủ (agentAllowNetwork=true)");
+    expect(note).not.toContain("mạng tắt");
+  });
+
+  it("env trông giống bí mật: chỉ truyền TÊN biến (-e TÊN), giá trị không nằm trên dòng lệnh docker", () => {
+    const args = buildDockerArgs({
+      ...baseSpec,
+      env: {
+        PATH: "/usr/bin:/bin",
+        AIOS_AGENT_API_KEY: "gia-tri-khoa-that",
+        MY_TOKEN: "gia-tri-token",
+      },
+    });
+    expect(args).toContain("PATH=/usr/bin:/bin");
+    expect(args).toContain("AIOS_AGENT_API_KEY");
+    expect(args).not.toContain("AIOS_AGENT_API_KEY=gia-tri-khoa-that");
+    expect(args.join(" ")).not.toContain("gia-tri-khoa-that");
+    expect(args).toContain("MY_TOKEN");
+    expect(args.join(" ")).not.toContain("gia-tri-token");
+  });
+
+  it("NamespaceSandboxBackend: bối cảnh allowNetwork=true được truyền xuống bộ bọc thành networkAllowed=true", async () => {
+    const seenContexts: unknown[] = [];
+    const isolator: JobIsolator = {
+      async wrap(commandLine: string): Promise<IsolatedLaunch> {
+        return {
+          file: "sh",
+          args: ["-c", commandLine],
+          level: "none",
+          note: isolationNote("none"),
+        };
+      },
+      async wrapArgv(
+        argv: readonly string[],
+        context?: { workDir?: string; networkAllowed?: boolean },
+      ): Promise<IsolatedLaunch> {
+        seenContexts.push(context);
+        return {
+          file: argv[0] ?? "sh",
+          args: argv.slice(1),
+          level: "none",
+          note: isolationNote("none"),
+        };
+      },
+    };
+    const backend = new NamespaceSandboxBackend(isolator);
+    await backend.prepareArgv(["my-agent"], { ...CONTEXT, allowNetwork: true });
+    await backend.prepareArgv(["my-agent"], CONTEXT);
+    expect(seenContexts).toEqual([
+      { workDir: CONTEXT.workDir, networkAllowed: true },
+      { workDir: CONTEXT.workDir, networkAllowed: false },
+    ]);
+  });
+
+  it("DockerSandboxBackend (docker khả dụng): bối cảnh allowNetwork=true → lần chạy không --network none, ghi chú MẠNG BẬT", async () => {
+    const backend = new DockerSandboxBackend({
+      image: "alpine:latest",
+      cpus: 1,
+      fallback: new NamespaceSandboxBackend(fakeIsolator("none").isolator),
+      probe: async () => true,
+      user: () => ({ uid: 1000, gid: 1000 }),
+    });
+    const launch = await backend.prepareArgv(["my-agent"], {
+      ...CONTEXT,
+      allowNetwork: true,
+    });
+    expect(launch.level).toBe("docker");
+    expect(launch.args).not.toContain("--network");
+    expect(launch.note).toContain("MẠNG BẬT theo cấu hình chủ");
+    const closed = await backend.prepareArgv(["my-agent"], CONTEXT);
+    expect(closed.args).toContain("--network");
+    expect(closed.note).toContain("mạng tắt --network none");
   });
 });

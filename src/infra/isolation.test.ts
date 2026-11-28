@@ -5,12 +5,15 @@ import { isAbsolute, join, relative } from "node:path";
 import {
   buildIsolatedArgvLaunch,
   buildIsolatedLaunch,
+  buildJailArgvLaunch,
   buildJailSetupScript,
   detectIsolationCapability,
   filesystemNoteSuffix,
   isolationNote,
   jailRootDirFor,
   levelForCapability,
+  NETWORK_ALLOWED_NOTE_PREFIX,
+  networkAllowedNote,
   pidNoteSuffix,
   planJail,
   procNoteSuffix,
@@ -962,5 +965,100 @@ describe("UnshareIsolator — phần PID qua bộ dò PID giả", () => {
     const launch = await isolator.wrap("echo x", { workDir });
     expect(launch.level).toBe("namespaces");
     expect(pidCalls.count).toBe(0);
+  });
+});
+
+describe("mở mạng theo cấu hình chủ (agentAllowNetwork) — cải tiến 22", () => {
+  it("networkAllowedNote: tiền tố nổi bật + thay khẳng định mạng tắt thành mạng bật", () => {
+    const noted = networkAllowedNote(isolationNote("namespaces"));
+    expect(noted.startsWith(NETWORK_ALLOWED_NOTE_PREFIX)).toBe(true);
+    expect(noted).toContain("mạng bật");
+    expect(noted).not.toContain("mạng tắt");
+    // Mức không khẳng định gì về mạng (none): chỉ thêm tiền tố.
+    const noneNoted = networkAllowedNote(isolationNote("none"));
+    expect(noneNoted.startsWith(NETWORK_ALLOWED_NOTE_PREFIX)).toBe(true);
+  });
+
+  it("argv mức namespaces + mở mạng: dãy unshare KHÔNG còn --net, các cờ khác nguyên, ghi chú nói mạng BẬT", () => {
+    const launch = buildIsolatedArgvLaunch(["my-agent", "run"], {
+      network: true,
+      mount: true,
+      filesystem: false,
+    }, { networkAllowed: true });
+    expect(launch.level).toBe("namespaces");
+    expect(launch.file).toBe("unshare");
+    expect(launch.args).not.toContain("--net");
+    expect(launch.args).toContain("--mount");
+    expect(launch.args).toContain("--kill-child");
+    expect(launch.args.slice(-2)).toEqual(["my-agent", "run"]);
+    expect(launch.note.startsWith(NETWORK_ALLOWED_NOTE_PREFIX)).toBe(true);
+    expect(launch.note).not.toContain("mạng tắt");
+  });
+
+  it("dòng lệnh mức namespaces + mở mạng: cũng bỏ --net", () => {
+    const launch = buildIsolatedLaunch("echo hi", {
+      network: true,
+      mount: true,
+      filesystem: false,
+    }, { networkAllowed: true });
+    expect(launch.level).toBe("namespaces");
+    expect(launch.args).not.toContain("--net");
+    expect(launch.args.slice(-3)).toEqual(["sh", "-c", "echo hi"]);
+  });
+
+  it("máy chỉ tách được mạng + mở mạng: mức thật lùi về none, chạy trực tiếp, ghi chú nói rõ", () => {
+    const launch = buildIsolatedArgvLaunch(["my-agent"], {
+      network: true,
+      mount: false,
+      filesystem: false,
+    }, { networkAllowed: true });
+    expect(launch.level).toBe("none");
+    expect(launch.file).toBe("my-agent");
+    expect(launch.args).toEqual([]);
+    expect(launch.note.startsWith(NETWORK_ALLOWED_NOTE_PREFIX)).toBe(true);
+  });
+
+  it("mức jail + mở mạng: giữ jail và --pid/--fork, bỏ --net, ghi chú mạng BẬT", () => {
+    const plan = planJail(TEST_ROOT, TEST_WORK, MERGED_USR_LAYOUT, ["null"], {
+      pidNamespace: true,
+      mountProc: false,
+    });
+    const launch = buildJailArgvLaunch(["my-agent"], plan, {
+      networkAllowed: true,
+    });
+    expect(launch.level).toBe("jail+pid");
+    expect(launch.args).not.toContain("--net");
+    expect(launch.args).toContain("--pid");
+    expect(launch.args).toContain("--fork");
+    expect(launch.note.startsWith(NETWORK_ALLOWED_NOTE_PREFIX)).toBe(true);
+    expect(launch.note).not.toContain("mạng tắt");
+  });
+
+  it("không mở mạng (mặc định): hành vi cũ nguyên vẹn — --net còn đó, ghi chú mạng tắt", () => {
+    const launch = buildIsolatedArgvLaunch(["my-agent"], {
+      network: true,
+      mount: true,
+      filesystem: false,
+    });
+    expect(launch.args).toContain("--net");
+    expect(launch.note).toContain("mạng tắt");
+    expect(launch.note.startsWith("⚠")).toBe(false);
+  });
+
+  it("UnshareIsolator.wrapArgv truyền networkAllowed từ bối cảnh xuống lệnh khởi chạy", async () => {
+    const { probe } = scriptedProbe(FULL_OK);
+    const isolator = new UnshareIsolator({
+      enabled: true,
+      filesystemEnabled: false,
+      probe,
+      jailProbe: async () => false,
+    });
+    const launch = await isolator.wrapArgv(["my-agent", "run"], {
+      workDir: "/data/sandbox/job-1",
+      networkAllowed: true,
+    });
+    expect(launch.level).toBe("namespaces");
+    expect(launch.args).not.toContain("--net");
+    expect(launch.note.startsWith(NETWORK_ALLOWED_NOTE_PREFIX)).toBe(true);
   });
 });

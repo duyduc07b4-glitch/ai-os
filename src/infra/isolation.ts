@@ -123,6 +123,47 @@ export interface IsolatedLaunch {
 export interface WrapContext {
   /** Thư mục riêng của việc (cổng môi trường đã tạo) — vùng ghi duy nhất của mức jail. */
   workDir?: string;
+  /**
+   * Chủ đã MỞ MẠNG cho lần chạy này (công tắc agentAllowNetwork cho
+   * việc agent — xem infra/agentWorker.ts): bộ bọc KHÔNG tạo network
+   * namespace rỗng nữa (bỏ cờ --net khỏi dãy unshare), việc dùng
+   * mạng của máy chủ; mount/PID/jail giữ nguyên. Mức "network" (chỉ
+   * tách được mạng) khi đó không còn gì để tách → lùi về "none".
+   * Ghi chú của lần chạy bị ghi đè phần "mạng tắt" thành sự thật
+   * "mạng BẬT theo cấu hình chủ" (xem NETWORK_ALLOWED_NOTE_PREFIX) —
+   * không lần chạy có mạng nào được ghi sổ như thể bị tắt mạng.
+   * Vắng mặt/false = hành vi cũ: mạng tắt ở mọi mức có namespace.
+   */
+  networkAllowed?: boolean;
+}
+
+/**
+ * Mở đầu ghi chú của một lần chạy được chủ MỞ MẠNG (agentAllowNetwork
+ * cho việc agent): viết nổi bật và nói thẳng lần chạy này dùng mạng
+ * của máy chủ theo quyết định của chủ — cùng kỷ luật "không cách ly
+ * trên giấy" với cảnh báo hạ cấp Docker: phần còn lại của ghi chú mô
+ * tả đúng các lớp cách ly khác (mount/PID/jail) vẫn đang áp.
+ */
+export const NETWORK_ALLOWED_NOTE_PREFIX =
+  "⚠ MẠNG BẬT theo cấu hình chủ (agentAllowNetwork=true) — lần chạy này dùng MẠNG CỦA MÁY CHỦ, KHÔNG bị nhốt trong network namespace rỗng như việc thường (chủ mở mạng cho việc agent để gọi API); các lớp cách ly còn lại trong ghi chú dưới đây vẫn áp nguyên.";
+
+/**
+ * Ghi đè ghi chú cách ly cho một lần chạy được mở mạng: tiền tố cảnh
+ * báo nổi bật + thay khẳng định "mạng tắt" mở đầu các câu mức
+ * jail/jail+pid/namespaces bằng sự thật "mạng bật" của lần chạy này.
+ * Ghi chú mức none/off không khẳng định gì về mạng nên chỉ thêm tiền
+ * tố.
+ */
+export function networkAllowedNote(note: string): string {
+  return `${NETWORK_ALLOWED_NOTE_PREFIX} ${note.replace(
+    "mạng tắt",
+    "mạng bật",
+  )}`;
+}
+
+/** Dãy cờ unshare đã BỎ lớp mạng (lần chạy được chủ mở mạng): mọi cờ khác giữ nguyên. */
+function withoutNetworkFlag(args: readonly string[]): string[] {
+  return args.filter((arg) => arg !== "--net");
 }
 
 /**
@@ -291,6 +332,13 @@ export interface LaunchOptions {
    * khả năng). Chỉ áp dụng khi mức dừng ở "namespaces".
    */
   filesystemNoteOverride?: FilesystemNoteKind;
+  /**
+   * Lần chạy này được chủ MỞ MẠNG (xem WrapContext.networkAllowed):
+   * hàm dựng lệnh bỏ cờ --net khỏi dãy unshare và ghi chú đi qua
+   * networkAllowedNote. Bộ bọc truyền xuống từ WrapContext; đường
+   * gọi cũ vắng mặt = mạng tắt như cũ.
+   */
+  networkAllowed?: boolean;
 }
 
 /**
@@ -305,24 +353,25 @@ function composeNote(
   options?: LaunchOptions,
 ): string {
   const base = isolationNote(level);
-  if (level !== "namespaces") {
-    return base;
-  }
-  if (options?.filesystemNoteOverride) {
-    return `${base}; ${filesystemNoteSuffix(options.filesystemNoteOverride)}`;
-  }
-  if (options?.filesystemIntent === "disabled") {
-    return `${base}; ${filesystemNoteSuffix("disabled")}`;
-  }
-  if (options?.filesystemIntent === "enabled") {
-    if (!capability.filesystem) {
-      return `${base}; ${filesystemNoteSuffix("infeasible")}`;
+  let composed = base;
+  if (level === "namespaces") {
+    if (options?.filesystemNoteOverride) {
+      composed = `${base}; ${filesystemNoteSuffix(options.filesystemNoteOverride)}`;
+    } else if (options?.filesystemIntent === "disabled") {
+      composed = `${base}; ${filesystemNoteSuffix("disabled")}`;
+    } else if (options?.filesystemIntent === "enabled") {
+      if (!capability.filesystem) {
+        composed = `${base}; ${filesystemNoteSuffix("infeasible")}`;
+      } else {
+        // Máy thừa khả năng mà vẫn không jail: chỉ có thể do thiếu kế
+        // hoạch gốc (không có thư mục việc cho lần bọc này).
+        composed = `${base}; ${filesystemNoteSuffix("no-workdir")}`;
+      }
     }
-    // Máy thừa khả năng mà vẫn không jail: chỉ có thể do thiếu kế
-    // hoạch gốc (không có thư mục việc cho lần bọc này).
-    return `${base}; ${filesystemNoteSuffix("no-workdir")}`;
   }
-  return base;
+  // Lần chạy được chủ mở mạng: ghi chú phải nói sự thật đó (thay
+  // khẳng định "mạng tắt" của câu mức) — xem networkAllowedNote.
+  return options?.networkAllowed ? networkAllowedNote(composed) : composed;
 }
 
 /**
@@ -590,25 +639,33 @@ function composeJailNote(
   plan: JailPlan,
   options?: LaunchOptions,
 ): { level: IsolationLevel; note: string } {
+  let composed: { level: IsolationLevel; note: string };
   if (plan.pidNamespace) {
-    return {
+    composed = {
       level: "jail+pid",
       note: `${isolationNote("jail+pid")}; ${procNoteSuffix(
         plan.mountProc ? "mounted" : "infeasible",
       )}`,
     };
+  } else {
+    const base = isolationNote("jail");
+    if (options?.pidIntent === "disabled") {
+      composed = { level: "jail", note: `${base}; ${pidNoteSuffix("disabled")}` };
+    } else if (options?.pidIntent === "enabled") {
+      composed = {
+        level: "jail",
+        note: `${base}; ${pidNoteSuffix("infeasible")}`,
+      };
+    } else {
+      composed = { level: "jail", note: base };
+    }
   }
-  const base = isolationNote("jail");
-  if (options?.pidIntent === "disabled") {
-    return { level: "jail", note: `${base}; ${pidNoteSuffix("disabled")}` };
-  }
-  if (options?.pidIntent === "enabled") {
-    return {
-      level: "jail",
-      note: `${base}; ${pidNoteSuffix("infeasible")}`,
-    };
-  }
-  return { level: "jail", note: base };
+  // Lần chạy được chủ mở mạng: mức jail giữ nguyên cấu trúc (gốc
+  // file + namespace tiến trình) nhưng ghi chú phải nói mạng BẬT —
+  // xem networkAllowedNote.
+  return options?.networkAllowed
+    ? { level: composed.level, note: networkAllowedNote(composed.note) }
+    : composed;
 }
 
 /**
@@ -623,10 +680,13 @@ export function buildJailLaunch(
   options?: LaunchOptions,
 ): IsolatedLaunch {
   const { level, note } = composeJailNote(plan, options);
+  const jailArgs = unshareJailArgs(plan.pidNamespace);
   return {
     file: "unshare",
     args: [
-      ...unshareJailArgs(plan.pidNamespace),
+      // Mở mạng theo cấu hình chủ: bỏ đúng cờ --net, jail (mount +
+      // chroot + PID) không phụ thuộc gì vào network namespace.
+      ...(options?.networkAllowed ? withoutNetworkFlag(jailArgs) : jailArgs),
       "sh",
       "-c",
       buildJailSetupScript(plan),
@@ -654,10 +714,11 @@ export function buildJailArgvLaunch(
   options?: LaunchOptions,
 ): IsolatedLaunch {
   const { level, note } = composeJailNote(plan, options);
+  const jailArgs = unshareJailArgs(plan.pidNamespace);
   return {
     file: "unshare",
     args: [
-      ...unshareJailArgs(plan.pidNamespace),
+      ...(options?.networkAllowed ? withoutNetworkFlag(jailArgs) : jailArgs),
       "sh",
       "-c",
       buildJailSetupScript(plan),
@@ -690,11 +751,31 @@ export function buildIsolatedLaunch(
   }
   const effectiveLevel: IsolationLevel =
     level === "jail" || level === "jail+pid" ? "namespaces" : level;
+  // Mở mạng theo cấu hình chủ mà máy chỉ tách được mạng: lớp cách
+  // ly duy nhất của mức "network" chính là mạng — mở mạng thì không
+  // còn lớp nào, mức thật của lần chạy là "none" (chỉ cổng môi
+  // trường), ghi chú mang tiền tố mạng BẬT. Không được ghi "network"
+  // cho một lần chạy dùng mạng máy chủ.
+  if (options?.networkAllowed && effectiveLevel === "network") {
+    return {
+      file: "sh",
+      args: ["-c", commandLine],
+      level: "none",
+      note: composeNote("none", capability, options),
+    };
+  }
   const note = composeNote(effectiveLevel, capability, options);
   if (effectiveLevel === "namespaces") {
     return {
       file: "unshare",
-      args: [...UNSHARE_FULL_ARGS, "sh", "-c", commandLine],
+      args: [
+        ...(options?.networkAllowed
+          ? withoutNetworkFlag(UNSHARE_FULL_ARGS)
+          : UNSHARE_FULL_ARGS),
+        "sh",
+        "-c",
+        commandLine,
+      ],
       level: effectiveLevel,
       note,
     };
@@ -755,11 +836,27 @@ export function buildIsolatedArgvLaunch(
   }
   const effectiveLevel: IsolationLevel =
     level === "jail" || level === "jail+pid" ? "namespaces" : level;
+  // Như đường dòng lệnh: mở mạng + máy chỉ tách được mạng → mức
+  // thật là "none", argv chạy trực tiếp, ghi chú nói rõ.
+  if (options?.networkAllowed && effectiveLevel === "network") {
+    const { file, args } = splitArgv(argv);
+    return {
+      file,
+      args,
+      level: "none",
+      note: composeNote("none", capability, options),
+    };
+  }
   const note = composeNote(effectiveLevel, capability, options);
   if (effectiveLevel === "namespaces") {
     return {
       file: "unshare",
-      args: [...UNSHARE_FULL_ARGS, ...argv],
+      args: [
+        ...(options?.networkAllowed
+          ? withoutNetworkFlag(UNSHARE_FULL_ARGS)
+          : UNSHARE_FULL_ARGS),
+        ...argv,
+      ],
       level: effectiveLevel,
       note,
     };
@@ -1124,6 +1221,7 @@ export class UnshareIsolator implements JobIsolator {
     return {
       filesystemIntent: this.filesystemEnabled ? "enabled" : "disabled",
       pidIntent: this.pidEnabled ? "enabled" : "disabled",
+      ...(context?.networkAllowed ? { networkAllowed: true } : {}),
       ...(plan ? { jailPlan: plan } : {}),
       ...(plan === null && capability.filesystem && context?.workDir
         ? { filesystemNoteOverride: "infeasible" as const }
@@ -1140,7 +1238,10 @@ export class UnshareIsolator implements JobIsolator {
         file: "sh",
         args: ["-c", commandLine],
         level: "off",
-        note: isolationNote("off"),
+        note:
+          context?.networkAllowed === true
+            ? networkAllowedNote(isolationNote("off"))
+            : isolationNote("off"),
       };
     }
     const capability = await this.resolveCapability();
@@ -1161,7 +1262,15 @@ export class UnshareIsolator implements JobIsolator {
       // "off" — worker spawn đúng chương trình gốc như khi chưa có
       // tầng cách ly, nhưng sổ sách vẫn ghi rõ là đã tắt.
       const { file, args } = splitArgv(argv);
-      return { file, args, level: "off", note: isolationNote("off") };
+      return {
+        file,
+        args,
+        level: "off",
+        note:
+          context?.networkAllowed === true
+            ? networkAllowedNote(isolationNote("off"))
+            : isolationNote("off"),
+      };
     }
     const capability = await this.resolveCapability();
     const plan = await this.resolveJailPlan(capability, context);

@@ -2,8 +2,19 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createJob, type Job } from "../domain/job.js";
-import type { IsolationLevel } from "../domain/ports.js";
-import { AgentWorker, type AgentWorkerConfig } from "./agentWorker.js";
+import type {
+  IsolationLevel,
+  SandboxBackend,
+  SandboxLaunch,
+  SandboxLaunchContext,
+} from "../domain/ports.js";
+import {
+  AgentWorker,
+  describeAgentCommand,
+  redactAgentArg,
+  resolveAgentArgs,
+  type AgentWorkerConfig,
+} from "./agentWorker.js";
 import {
   isolationNote,
   type IsolatedLaunch,
@@ -567,7 +578,8 @@ describe("AgentWorker — tầng cách ly mức hệ điều hành (bộ bọc g
       agentJobWithId("job-agent-ctx-1", "bối cảnh argv"),
     );
     expect(result.ok).toBe(true);
-    // Thư mục việc do cổng môi trường của workerWithIsolator cấp:
+    // Thư mục việc do cổng môi trường của workerWithIsolator cấp,
+    // kèm công tắc mạng của worker (mặc định false — cải tiến 22):
     expect(seenContexts).toEqual([
       {
         workDir: join(
@@ -575,6 +587,7 @@ describe("AgentWorker — tầng cách ly mức hệ điều hành (bộ bọc g
           "ai-os-agent-iso-test",
           "job-agent-ctx-1",
         ),
+        networkAllowed: false,
       },
     ]);
     expect(result.isolation?.level).toBe("jail");
@@ -617,5 +630,226 @@ describe("AgentWorker — sổ công sức (metrics) của lần chạy", () => 
     expect(result.metrics?.durationMs).toBeGreaterThanOrEqual(150);
     expect(result.metrics?.durationMs).toBeLessThan(2000);
     expect(result.signal).toBe("SIGTERM");
+  });
+});
+
+describe("resolveAgentArgs — hợp đồng prompt linh hoạt (cải tiến 22)", () => {
+  it("không có {prompt}: tham số nguyên vẹn, prompt đi qua stdin", () => {
+    const resolved = resolveAgentArgs(
+      { command: "my-agent", args: ["run", "--quiet"] },
+      "Nội dung prompt",
+    );
+    expect(resolved.args).toEqual(["run", "--quiet"]);
+    expect(resolved.promptViaStdin).toBe(true);
+  });
+
+  it("có {prompt}: thay prompt vào đúng vị trí, prompt không còn qua stdin", () => {
+    const resolved = resolveAgentArgs(
+      { command: "my-agent", args: ["ask", "{prompt}", "--json"] },
+      "Tóm tắt báo cáo",
+    );
+    expect(resolved.args).toEqual(["ask", "Tóm tắt báo cáo", "--json"]);
+    expect(resolved.promptViaStdin).toBe(false);
+  });
+
+  it("{prompt} nằm trong một tham số dài hơn và lặp lại: thay mọi chỗ", () => {
+    const resolved = resolveAgentArgs(
+      { command: "my-agent", args: ["--q={prompt}", "{prompt} và {prompt}"] },
+      "X",
+    );
+    expect(resolved.args).toEqual(["--q=X", "X và X"]);
+  });
+
+  it("prompt chứa ký tự đặc biệt vẫn là ĐÚNG MỘT phần tử mảng — không vỡ lệnh", () => {
+    const nasty = 'a"; rm -rf /; $(whoami) `id` | cat';
+    const resolved = resolveAgentArgs(
+      { command: "my-agent", args: ["{prompt}"] },
+      nasty,
+    );
+    expect(resolved.args).toEqual([nasty]);
+  });
+});
+
+describe("describeAgentCommand / redactAgentArg — che giấu bí mật khi ghi nhật ký", () => {
+  it("lệnh và tham số thường giữ nguyên, đọc được", () => {
+    expect(
+      describeAgentCommand("my-agent", ["run", "--model", "gpt-x", "hỏi đáp"]),
+    ).toBe("my-agent run --model gpt-x hỏi đáp");
+  });
+
+  it("giá trị khoá đã biết (truyền qua envPassthrough) bị thay bằng *** ở mọi nơi nó xuất hiện", () => {
+    const secret = "khoa-bi-mat-123456";
+    const described = describeAgentCommand(
+      "my-agent",
+      ["--header", `Authorization: Bearer ${secret}`, secret],
+      [secret],
+    );
+    expect(described).not.toContain(secret);
+    expect(described).toContain("***");
+  });
+
+  it("giá trị tự trông giống khoá (sk-...) bị che kể cả khi không khai trước", () => {
+    expect(redactAgentArg("sk-abcdefgh12345678", [])).toBe("***");
+  });
+
+  it("tham số đứng sau cờ bí mật (--api-key) bị che", () => {
+    expect(
+      describeAgentCommand("my-agent", ["--api-key", "gia-tri-nhay-cam"]),
+    ).toBe("my-agent --api-key ***");
+  });
+
+  it("gán TÊN=giá trị có tên giống bí mật bị che vế phải, giữ tên", () => {
+    expect(redactAgentArg("OPENAI_API_KEY=abc123", [])).toBe(
+      "OPENAI_API_KEY=***",
+    );
+    expect(redactAgentArg("MODEL=gpt-x", [])).toBe("MODEL=gpt-x");
+  });
+});
+
+describe("AgentWorker — {prompt} qua argv và envPassthrough, trọn đường spawn thật", () => {
+  it("mẫu {prompt}: prompt tới agent qua argv nguyên vẹn (ký tự đặc biệt không vỡ), stdin trống", async () => {
+    // Agent giả: in lại argv (từ phần tử sau script) + độ dài stdin.
+    const script =
+      "let d='';process.stdin.setEncoding('utf8');" +
+      "process.stdin.on('data',(c)=>{d+=c;});" +
+      "process.stdin.on('end',()=>{process.stdout.write(JSON.stringify({argv:process.argv.slice(1),stdinLen:d.length}));});";
+    const worker = new AgentWorker(
+      { command: "node", args: ["-e", script, "hỏi: {prompt}"] },
+      5000,
+      NO_LIMIT_OPTIONS,
+    );
+    const nasty = 'x"; rm -rf /; $(id)';
+    const result = await worker.run(agentJob(nasty));
+    expect(result.ok).toBe(true);
+    const seen = JSON.parse(result.output) as {
+      argv: string[];
+      stdinLen: number;
+    };
+    expect(seen.argv).toEqual([`hỏi: ${nasty}`]);
+    expect(seen.stdinLen).toBe(0);
+  });
+
+  it("envPassthrough: đúng biến được khai mới xuống được agent, biến bí mật khác vẫn bị gột", async () => {
+    const script =
+      "process.stdout.write(JSON.stringify({" +
+      "key: process.env.AIOS_AGENT_API_KEY ?? null," +
+      "fake: process.env.FAKE_API_KEY ?? null," +
+      "token: process.env.GITHUB_TOKEN ?? null}));";
+    const parentEnv: NodeJS.ProcessEnv = {
+      ...PARENT_ENV,
+      AIOS_AGENT_API_KEY: "khoa-gia-cho-test",
+    };
+    const worker = new AgentWorker(
+      {
+        command: "node",
+        args: ["-e", script],
+        envPassthrough: ["AIOS_AGENT_API_KEY"],
+      },
+      5000,
+      {
+        environment: new SandboxWorkerEnvironment(
+          join(tmpdir(), "ai-os-agent-worker-test"),
+          parentEnv,
+        ),
+        memoryLimitMb: 0,
+        parentEnv,
+      },
+    );
+    const result = await worker.run(agentJob("prompt bất kỳ"));
+    expect(result.ok).toBe(true);
+    const seen = JSON.parse(result.output) as {
+      key: string | null;
+      fake: string | null;
+      token: string | null;
+    };
+    expect(seen.key).toBe("khoa-gia-cho-test");
+    expect(seen.fake).toBeNull();
+    expect(seen.token).toBeNull();
+    // Khoá KHÔNG được rò vào mô tả lệnh ghi nhật ký.
+    expect(result.agentCommand).toBeDefined();
+    expect(result.agentCommand).not.toContain("khoa-gia-cho-test");
+  });
+
+  it("mọi kết quả mang agentCommand đã che giấu: giá trị khoá nằm trong tham số cũng bị che", async () => {
+    const parentEnv: NodeJS.ProcessEnv = {
+      ...PARENT_ENV,
+      AIOS_AGENT_API_KEY: "khoa-gia-cho-test",
+    };
+    const worker = new AgentWorker(
+      {
+        command: "node",
+        // Giá trị khoá nằm thẳng trong tham số (kịch bản chủ lỡ cấu
+        // hình vậy) — mô tả lệnh ghi nhật ký vẫn phải che nó. Đường
+        // cờ --api-key được kiểm chứng ở test đơn vị describeAgentCommand.
+        args: ["-e", "process.stdout.write('ok')", "khoa-gia-cho-test"],
+        envPassthrough: ["AIOS_AGENT_API_KEY"],
+      },
+      5000,
+      {
+        environment: new SandboxWorkerEnvironment(
+          join(tmpdir(), "ai-os-agent-worker-test"),
+          parentEnv,
+        ),
+        memoryLimitMb: 0,
+        parentEnv,
+      },
+    );
+    const result = await worker.run(agentJob("prompt bất kỳ"));
+    expect(result.ok).toBe(true);
+    expect(result.agentCommand).toContain("node");
+    expect(result.agentCommand).not.toContain("khoa-gia-cho-test");
+    expect(result.agentCommand).toContain("***");
+  });
+});
+
+describe("AgentWorker — công tắc mạng chỉ áp cho agent (qua bối cảnh backend)", () => {
+  function capturingBackend() {
+    const contexts: SandboxLaunchContext[] = [];
+    const backend: SandboxBackend = {
+      kind: "namespaces",
+      async prepareCommandLine(): Promise<SandboxLaunch> {
+        throw new Error("worker agent không dùng đường dòng lệnh");
+      },
+      async prepareArgv(
+        argv: readonly string[],
+        context: SandboxLaunchContext,
+      ): Promise<SandboxLaunch> {
+        contexts.push(context);
+        return {
+          file: argv[0] ?? "sh",
+          args: argv.slice(1),
+          level: "none",
+          note: isolationNote("none"),
+          killSignal: "SIGTERM",
+          forceKill: null,
+          sampleProcessTree: true,
+        };
+      },
+    };
+    return { backend, contexts };
+  }
+
+  it("allowNetwork=true trong tuỳ chọn worker → bối cảnh backend nhận allowNetwork=true", async () => {
+    const { backend, contexts } = capturingBackend();
+    const worker = new AgentWorker(ECHO_AGENT, 5000, {
+      ...NO_LIMIT_OPTIONS,
+      backend,
+      allowNetwork: true,
+    });
+    const result = await worker.run(agentJob("prompt qua backend"));
+    expect(result.ok).toBe(true);
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]?.allowNetwork).toBe(true);
+  });
+
+  it("mặc định (không đặt allowNetwork) → bối cảnh backend nhận allowNetwork=false", async () => {
+    const { backend, contexts } = capturingBackend();
+    const worker = new AgentWorker(ECHO_AGENT, 5000, {
+      ...NO_LIMIT_OPTIONS,
+      backend,
+    });
+    const result = await worker.run(agentJob("prompt qua backend"));
+    expect(result.ok).toBe(true);
+    expect(contexts[0]?.allowNetwork).toBe(false);
   });
 });
