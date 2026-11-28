@@ -289,7 +289,7 @@ npm run check   # lint + typecheck + dependency rules + 397 tests
 
 ## Status
 
-v0.2.0 — second release. The core runs and is verified end-to-end (see
+v0.3.0 — third release. The core runs and is verified end-to-end (see
 `KET-QUA-CHAY-THAT.md` for real recorded runs: safe jobs executed, a
 forbidden job blocked by the gate, STOP engaged and released, job
 priorities/retries, dependencies, recurring jobs, wall-clock schedules
@@ -307,11 +307,11 @@ namespace + filesystem ("jail") isolation for both workers,
 wall-clock scheduling (`--at` one-shot, `--daily` daily), and an
 authenticated web dashboard with controls (token login, session +
 CSRF, add/cancel/re-run/STOP actions — each journaled; the dashboard
-refuses to start without a token). New since v0.2.0: a PID namespace
+refuses to start without a token). New in v0.3.0: a PID namespace
 inside the jail (the "jail+pid" level above), and weekly/monthly
 wall-clock schedules (`--weekly <dow> <HH:MM>`, `--monthly <day>
 <HH:MM>` — months lacking the chosen day are skipped, never clamped).
-New since v0.2.0 (continued): a per-run **effort ledger** — every
+Also new in v0.3.0: a per-run **effort ledger** — every
 run-end journal event now carries a hash-protected metrics record
 (wall duration, exit code/signal, CPU time and peak memory sampled
 from `/proc`), aggregated by the new `stats` command and a Duration
@@ -357,6 +357,25 @@ namespace backend with a prominent warning in the isolation
 note (the journal records the level that actually ran). The
 port's shape is ready for a future remote microVM backend;
 none is implemented yet.
+Newest (real-AI wiring): agent jobs can now drive a **real AI
+endpoint** through the bundled `adapters/openai-agent.mjs` — a
+zero-dependency command that talks to any OpenAI-compatible chat
+endpoint, reading its API key **only** from an environment
+variable (never from config or the command line, and scrubbed
+from everything it prints). A configured agent arg containing
+`"{prompt}"` receives the prompt in argv (never through a shell);
+otherwise the prompt still goes over stdin. The new
+`agentWorker.envPassthrough` list is the single explicit
+exception to the environment gate's secret scrubbing, and the
+`agentAllowNetwork` switch (default **off**) is the only way an
+agent job gets network — shell jobs never do, and the journaled
+isolation note says loudly when the network was on. Every agent
+run journals its effective command with secret-looking values
+masked (`job.agent`): the configured agent command is
+third-party code, the sandbox is the only fence, and the
+journal now says exactly what ran. Verified end-to-end against
+a local OpenAI-compatible stub server; a run with a real API
+key remains the owner's one step (export the key, run).
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted

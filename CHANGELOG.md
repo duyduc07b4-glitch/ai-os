@@ -5,7 +5,23 @@ All notable changes to **ai-os** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] — 2026-11-29
+
+Third release. The calendar catches up with the clock (weekly and
+monthly wall-clock schedules), every run now leaves an effort record
+(duration, CPU, peak memory) that `stats` aggregates, jobs can work
+in private worktree copies of a source tree with an
+operator-invoked, hash-verified merge-back, the core is hardened
+against crashes and concurrent processes (data-directory lock,
+atomic fsynced writes, corrupt files that fail loudly instead of
+silently emptying state), the isolation layer becomes a pluggable
+sandbox-backend port with a Docker backend (real cgroup caps), and
+agent jobs gain real-AI wiring: a bundled OpenAI-compatible adapter
+whose API key lives only in an environment variable, behind a
+trust gate that journals exactly what ran. All 0.2.0 data
+directories keep working unchanged (new job/config fields load
+with safe defaults; the journal hash chain resumes across the
+upgrade).
 
 ### Added
 
@@ -322,6 +338,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   throws `JournalCorruptionError` naming the line; and a broken
   `config.json` aborts startup with the file name and the
   parser's position message instead of running on defaults.
+
+### Engineering
+
+- 397 automated tests passing, 3 skipped (up from 195 passing in
+  0.2.0). The 3 skipped tests are the real-Docker integration
+  tests, which skip on machines without Docker — the development
+  machine has no Docker, so the Docker backend is verified by
+  unit tests over its command builder, end-to-end worker tests
+  against a fake `docker` CLI, and live degradation runs, not by
+  real containers. The real-AI wiring is verified end-to-end
+  against a local OpenAI-compatible stub server, not with a real
+  API key.
 
 ## [0.2.0] — 2026-11-28
 
@@ -671,5 +699,6 @@ from-scratch operating system.
 - Platform: Node.js ≥ 18 on Linux/macOS. The memory cap relies on
   `ulimit -v`, so it is Unix-only.
 
+[0.3.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.3.0
 [0.2.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.2.0
 [0.1.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.1.0
