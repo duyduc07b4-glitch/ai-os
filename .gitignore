@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+*.log
+
+# Dữ liệu chạy của AI OS
+demo-data/
+.ai-os-data/
+*.tgz

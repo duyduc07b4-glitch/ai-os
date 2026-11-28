@@ -1,0 +1,504 @@
+# Changelog
+
+All notable changes to **ai-os** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- **Worktree directory isolation for jobs** (`add --worktree
+  <source-dir>`, modelled on Orca's per-agent git worktrees): a job
+  with a worktree source no longer runs in its empty private
+  directory — before each run, the worker-environment port copies
+  the source tree into a **private copy** under the OS data area
+  (`.worktrees/<job>-a<attempt>` inside the sandbox root) and the
+  worker runs with the copy as its working directory, so several
+  jobs can work the same source in parallel without stepping on
+  each other, and **the source tree is never written by the job**.
+  The copy composes with the existing isolation levels unchanged:
+  at the jail levels the copy (not the job directory) is the one
+  directory bound at `/work`. When a run ends — `done` **or**
+  `failed` — the kernel diffs the copy against the source and
+  stores a **change manifest** on the job record (`added` /
+  `modified` / `deleted` entries with the copy-side SHA-256 for
+  added/modified files, computed with the same streaming hasher
+  and 100 MB hash threshold as artifact inventory; files over the
+  threshold are compared by size only and flagged `oversized`),
+  logs it as a dedicated `job.worktree.diff` journal event, and
+  then **deletes the copy** — only the manifest is kept. The
+  manifest is shown by the existing `artifacts <jobId>` command
+  and summarised in `list`. **The OS never merges back**: the
+  operator reads the manifest and decides what to apply to the
+  source; automatic merge-back is deliberately left for a later
+  improvement. Every attempt gets a **fresh copy from the source**
+  (a stale copy at the same path is wiped first), so a retry never
+  inherits the previous attempt's changes. Safety fences: the
+  source path is validated at enqueue time (absolute path
+  required; `/`, `/home` itself, and the system roots `/etc`,
+  `/usr`, `/bin`, `/sbin`, `/lib*`, `/proc`, `/sys`, `/dev`,
+  `/boot`, `/root` are rejected by the domain) and again on disk
+  at preparation time (must exist and be a directory; the user's
+  home directory itself and any overlap in either direction with
+  the OS data directory are rejected); the copy is capped at
+  **200 MB** of regular-file content — a larger source fails the
+  job clearly *before* it runs, with the partial copy removed.
+  Preparation failures in general (missing source, oversize,
+  un-copyable entries such as fifos) now become a clear `failed`
+  result from both real workers instead of propagating out of the
+  kernel cycle. Old queue files load the new job fields
+  (`worktreeSource`, `worktreeChanges`) as `null` / `[]`. Two
+  shared infra helpers moved to their own modules (`jobDir.ts`,
+  `fileHash.ts`) to keep the dependency graph acyclic. Test count
+  270 → 303, including copy/diff unit tests, guard rejections,
+  fresh-copy-on-retry, two jobs editing the same file of one
+  source with the source left intact, a failed job still getting
+  its manifest, oversize failing before the run, journal hash
+  chain verification after a real worktree run, and an end-to-end
+  smoke run of the built CLI at the jail+pid isolation level.
+
+- **Per-run effort ledger** — every run-end journal event
+  (`job.done` / `job.failed` / `job.timeout`) now carries a
+  hash-protected `metrics` record: wall-clock duration of the run,
+  exit code, killing signal, CPU time and peak memory. Workers
+  measure duration with a monotonic clock around the child process
+  (a timed-out job records the **real duration until it was killed**
+  on its existing `job.timeout` event) and sample CPU time (user +
+  system, accumulated across the job's whole process tree) and peak
+  total RSS from `/proc` on Linux (`infra/processSampler.ts`, ~25 ms
+  sampling). Honest limits, by design: sampling is not kernel
+  accounting — a grandchild that is born and dies inside one sampling
+  interval can be missed, and whatever cannot be measured (mock
+  workers, no readable `/proc`, non-Linux) is recorded as `null`,
+  never invented; when a worker reports no measurement at all, the
+  kernel falls back to `finishedAt − startedAt` for duration and
+  leaves CPU/memory `null`. The metrics are part of the journal's
+  hash-chain content (entries without metrics keep the exact legacy
+  canonical form, so pre-existing journals still verify intact;
+  tampering with a recorded number breaks the chain at that entry).
+  New **`stats` command** aggregates the ledger from the journal —
+  per job: run count, done/failed/timeout split, total/average/last
+  duration, total CPU, peak memory; plus system totals, failure
+  rate, and a separate count of unmeasured legacy runs — and the web
+  dashboard gains a **Duration** column (last run · total · run
+  count, same label style as the Schedule column). Test count
+  242 → 270, including sampler parsing/tree-accounting tests, real
+  `sleep` duration bounds, timeout-duration recording, hash-chain
+  tamper detection on metrics, and CLI/dashboard aggregation.
+
+- **Weekly and monthly wall-clock schedules** (`--weekly <dow>
+  <HH:MM>`, `--monthly <day> <HH:MM>`) alongside the existing `--at`
+  one-shot and `--daily`: a weekly job runs on the chosen weekday
+  (`mon`…`sun`, or `0`–`6` with **0 = Sunday**) and a monthly job on
+  the chosen day-of-month (1–31), both at the given local wall-clock
+  time in the process timezone, re-scheduled after each `done` run
+  through the same mechanism, journal event
+  (`job.rescheduled.wallclock`) and strictly-after rule as `--daily`.
+  **A month that does not have the chosen day is skipped entirely** —
+  a day-31 job never runs in February; it is not clamped to the
+  month's last day and gets no catch-up run. Both new schedules are
+  computed by the same timezone/DST-aware wall-clock engine
+  (`nextWeeklyOccurrence` / `nextMonthlyOccurrence` in
+  `domain/wallclock.ts`), are stored on the job like `dailyAt`
+  (old queue files load the new fields as `null`), conflict with
+  every other schedule kind at creation time, and are shown in
+  `list` and in a new **Schedule** column on the web dashboard.
+  Test count 221 → 242, including week/month boundary cases, the
+  February skip for days 29/30/31 (leap and non-leap), a DST change
+  falling inside the scheduled week, and rejection of malformed
+  weekday/day/time input.
+
+- **PID namespace inside the jail — the "jail+pid" isolation level**
+  (both workers; new config switch `workerPidIsolation`, on by
+  default, independent of the network and filesystem switches):
+  where the jail level is reachable and the machine can create one,
+  the job additionally runs in its **own PID namespace**
+  (`unshare --pid --fork`) — it is PID 1 in that namespace, so it
+  can neither see host processes nor send signals to them (at the
+  plain jail level the job still shares the host PID namespace and
+  can signal same-user processes). The jail setup script also
+  mounts a **fresh `/proc`** of that namespace into the jail root
+  where the platform allows mounting proc, so `ps`/`/proc` inside
+  the jail show only the job's own processes. The two
+  sub-capabilities are probed separately (two-stage harmless probe,
+  cached) because they genuinely come apart: the reference machine
+  creates PID namespaces but its platform refuses proc mounts
+  inside user namespaces (locked-down container `/proc`; plain,
+  `subset=pid` and `hidepid` mounts are all denied), so there the
+  applied level is jail+pid *without* `/proc` — and the recorded
+  isolation note says exactly that, distinguishing all four cases
+  (proc mounted / proc refused / PID disabled by config / PID
+  infeasible on this machine). Timeout discipline is unchanged and
+  regression-tested behind the new wrap for both workers: unshare
+  still blocks SIGTERM, workers still kill with SIGKILL, and
+  `--kill-child` plus the kernel's namespace teardown take the
+  whole job tree down (a 30 s sleeper is still cut at its 1 s cap).
+  Live-verified end to end: a shell job reports `PID=1` and cannot
+  `kill -0` a host bait process, an agent job likewise reports
+  PID 1, and the control run with `workerPidIsolation: false`
+  sees the bait (`BAIT-VISIBLE`) from the same jail — the PID
+  namespace is what hides it. Test count 195 → 221, including
+  real-unshare integration tests that skip themselves on machines
+  without the capability.
+
+### Fixed
+
+- The jail setup script's `chroot` trampoline used a hard-coded
+  exit code 39 for its `cd /work` step, which could collide with a
+  sequential mount-step code on hosts with all five `/dev` nodes
+  bound (making that failure code ambiguous). The trampoline now
+  uses exit code 99, outside the sequential range — surfaced by
+  the new proc-mount step's uniqueness test.
+
+## [0.2.0] — 2026-11-28
+
+Second release. The two workers gain real OS-level isolation —
+namespaces for both, plus a bind-mount + chroot filesystem root
+(the "jail" level) — jobs gain wall-clock schedules (`--at` /
+`--daily`), and the web dashboard turns from a read-only page into
+an authenticated control surface. All 0.1.0 data directories keep
+working unchanged (queue files written by 0.1.0 load with the new
+schedule fields normalized to `null`; the journal hash chain resumes
+across the upgrade).
+
+### Added
+
+- **Wall-clock schedules: `add --at <ISO time>` and `add --daily <HH:MM>`** —
+  jobs can now be pinned to the clock, not only to intervals:
+  - `--at` runs the job **exactly once** at the given moment; a moment
+    already in the past counts as due and runs at the first cycle.
+  - `--daily` runs the job **every day at a local wall-clock time**,
+    interpreted in the **process timezone** (`TZ` if set, otherwise the
+    system zone, resolved once at startup). After each `done` run the
+    kernel re-schedules it to tomorrow at the same wall time and logs a
+    dedicated `job.rescheduled.wallclock` event; a daily job that fails
+    with retries exhausted stops at `failed` and is **not** rescheduled
+    (same rule as `--every`, same `job.reschedule.skipped` event).
+  - The three schedule kinds (`--every`, `--at`, `--daily`) are
+    **mutually exclusive** — combining them is rejected at enqueue with
+    a clear conflict error. All schedules share the existing due-time
+    mechanism (`nextRunAt`), so wall-clock jobs compose with
+    dependencies (`--after`), per-job timeouts and retries unchanged,
+    and STOP still wins over an overdue job.
+  - New job fields `runAt` / `dailyAt` ride the normal queue/journal
+    lifecycle; queue files written by older versions load with both
+    fields normalized to `null`.
+  - Honest limits: no weekly/monthly or full cron-expression
+    schedules yet; if the machine sleeps past a due moment, the job
+    runs once at the first cycle after wake — missed daily occurrences
+    during sleep are not replayed one by one.
+
+- **Filesystem isolation for both workers — the "jail" level** — the
+  isolation layer gains its strongest level on top of namespaces:
+  inside the job's mount namespace, a setup script builds a **private
+  filesystem root** with bind mounts and `chroot`s into it:
+  - the job's own directory, bind-mounted at `/work`, is the **only
+    writable area**; system directories the command needs (`/usr`,
+    `/etc`, … per the host's real layout) are bind-mounted and
+    **remounted read-only**; merged-usr symlinks (`/bin -> usr/bin`,
+    …) are recreated inside the root; `/dev` receives only individual
+    safe device nodes (null, zero, full, random, urandom);
+  - everything else on the host filesystem — the user's real home,
+    the OS data directory — **does not exist** in the new root, so
+    absolute paths outside the allowed area are simply unreachable.
+  - Capability is **auto-detected separately** (a probe builds a
+    throwaway root and runs `true` inside it, result cached); where a
+    jail cannot be built, jobs degrade cleanly to the namespaces
+    level and the recorded note says why (not feasible on this
+    machine / switched off / no job directory).
+  - **Separate config switch** `\"workerFilesystemIsolation\"`
+    (default `true`), independent of `\"workerIsolation\"`: turning
+    it off keeps network/mount namespaces but skips the filesystem
+    root, and the journal note says so.
+  - Applies to **both workers**: the shell worker wraps its command
+    line, the agent worker its argv — in both cases the target runs
+    via a `cd /work` trampoline inside the chroot with `HOME=/work`,
+    argv elements passed through `"$@"` uninterpreted, and the
+    SIGKILL kill discipline for launches behind `unshare` unchanged.
+  - Honest limits: still **not a full container** — no PID namespace
+    (the jail mounts no `/proc`), no cgroups (resource caps remain
+    `ulimit`-based), and the chroot is a *path* fence resting on the
+    mount namespace rather than a separate kernel security boundary;
+    the per-job jail tree under `<data>/sandbox/.jail/` is kept after
+    the run (empty directories and symlinks only).
+
+- **OS-level isolation layer for the shell worker** — on top of the
+  worker environment gate, a shell job's command can now run inside
+  Linux namespaces created with `unshare` (util-linux), with **no root
+  required** (user namespace + `--map-root-user`):
+  - an **empty network namespace** — the job has no network interfaces
+    at all (loopback is down), so it cannot reach the network, not even
+    the host itself; this is an OS-level block, unlike the policy
+    gate's pattern list;
+  - a **private mount namespace** (`--propagation private`), so a
+    job's mount changes cannot leak back to the host.
+  - Capability is **auto-detected** by a harmless probe
+    (`unshare ... true`, result cached): full namespaces → network-only
+    → unavailable, degrading one step at a time.
+  - The isolation level **actually applied** is recorded on every run:
+    in the job's output (`[cách ly: ...]`), in the worker result, and
+    in the journal as a dedicated **`job.isolation`** event — including
+    when isolation is unavailable or switched off, so no job is ever
+    silently "isolated" only on paper.
+  - **Config switch** `"workerIsolation"` in `config.json` (default
+    `true` = on when available). Setting it to `false` runs shell jobs
+    through the environment gate only, and the record says so.
+  - **Fallback is by design:** on machines where unprivileged user
+    namespaces are unavailable (missing `unshare`, kernel/AppArmor
+    restrictions), shell jobs run exactly as before through the
+    environment gate.
+  - Honest limits (at the time of that step): this is **not a full
+    container**. There is no pivot_root/chroot and no bind-mount
+    setup, so the mount namespace separates the mount *table* but
+    does **not** hide the host filesystem — a job can still
+    read/write absolute paths. *(Superseded by the jail level above,
+    which adds exactly that bind-mount + chroot filesystem root.)*
+
+- **The agent worker now runs through the same namespace isolation
+  layer** — it spawns by argv (no shell), so the isolator gained an
+  argv-shaped wrap (`JobIsolator.wrapArgv`): the configured agent
+  argv stays byte-for-byte intact as the tail of the launch, never
+  re-joined into a shell string. When a memory limit is also set,
+  the composition order is `unshare` → the `ulimit` shell wrapper →
+  `exec` → the agent, so the limit applies *inside* the namespace to
+  the agent process itself, the prompt still arrives via stdin, and
+  the agent's isolation level is recorded in its result and in the
+  journal (`job.isolation`) exactly like shell jobs — including on
+  failure and on timeout. Both real workers now share one isolator
+  instance (and one cached capability probe) in the composition root.
+
+### Changed
+
+- **Authenticated web dashboard with controls** — the dashboard is no
+  longer read-only, and because it can now write, it refuses to run
+  unauthenticated:
+  - **Token required**: the token comes from the
+    `AI_OS_DASHBOARD_TOKEN` environment variable or the
+    `dashboardToken` field of the data dir's `config.json` (env wins).
+    With no token configured, `ai-os dashboard` exits with a clear
+    refusal — there is no open mode. Tokens are compared in constant
+    time over their SHA-256 digests (`timingSafeEqual`), and the token
+    is never written to the journal, the queue, or any error message.
+  - **Sessions + CSRF**: login (form at `/login`, first-open
+    `/?token=…`, or `Authorization: Bearer …` for reads) creates a
+    session — an `HttpOnly; SameSite=Strict` cookie holding a random
+    session id, never the token itself. Every state-changing POST
+    additionally requires the session's own CSRF token; missing/wrong
+    CSRF is a 403, and Bearer alone cannot write.
+  - **Controls**: add a shell job (through the exact same kernel +
+    policy gate as the CLI — a forbidden command is blocked exactly
+    as before), cancel a queued job (new kernel `cancelJob`: queued →
+    blocked with a recorded reason), re-run a failed job (new kernel
+    `requeueJob`: failed → queued with the attempt count *preserved*,
+    so the retry rules are not reset), and engage STOP. Each action
+    logs its own journal event (`dashboard.job.add`,
+    `dashboard.job.cancel`, `dashboard.job.retry`, `dashboard.stop`).
+  - Still **localhost-only** (127.0.0.1): for remote viewing use an
+    SSH tunnel; there is no HTTPS yet. Honest limits: a single shared
+    token (no per-user accounts or roles), sessions live in the
+    dashboard process memory (a restart logs everyone out), and the
+    status page still auto-refreshes every 10 s.
+
+### Fixed
+
+- **Kill discipline fix, found by live verification:** `unshare`
+  *blocks* SIGTERM while waiting for its child, so a wrapped
+  process tree ignored the workers' timeout/output-cap kills and
+  ran to its natural end (a 1-second-timeout job took the full 30
+  seconds). When a launch really runs behind `unshare` (levels
+  `namespaces`/`network`), both workers now kill with **SIGKILL**;
+  `--kill-child` then takes the job down with `unshare`
+  immediately (verified: the same job is cut at ~1.2 s). All other
+  launches keep the previous SIGTERM behavior. The latent flaw
+  existed in the shell worker too and is fixed there the same way
+  (execFile `killSignal`).
+- **Jail plans now use absolute paths** — with a *relative* data
+  directory (`--data ./data`; the default `.ai-os-data` is relative
+  too), a job at the jail level failed before it started: the
+  root-setup script runs with the job's own directory as its working
+  directory, so the plan's relative mount points resolved against the
+  wrong base (`mount: …: mount point does not exist`, exit 31) and an
+  ordinary `echo` job ended `failed`. The isolator now resolves the
+  job directory to an absolute path before planning the jail, and a
+  regression test pins the behavior. Found by the v0.2.0
+  installed-package smoke test — the earlier live proofs all used
+  absolute temp directories, which is why it slipped through.
+
+### Known limitations (honest list)
+
+- **The policy gate is a denylist, not a sandbox.** It reliably blocks
+  known-dangerous patterns, but it cannot judge unfamiliar jobs — those
+  still need the owner's judgment.
+- **Isolation is strong, but not a full container.** Namespaces + the
+  jail level cut the network and hide the host filesystem, yet there is
+  still no PID namespace (the jail mounts no `/proc`), no cgroups
+  (resource caps remain `ulimit`-based), and the chroot is a *path*
+  fence resting on the mount namespace rather than a separate kernel
+  security boundary. The per-job jail tree under
+  `<data>/sandbox/.jail/` is kept after the run — no automatic cleanup
+  yet.
+- **Single machine, single queue, single data directory.** No
+  multi-host distribution, no concurrent kernels on one data directory.
+- **The hash chain detects tampering; it does not prevent it.** There
+  are no digital signatures and no external anchoring, and journal
+  entries written before the chain existed stay unprotected.
+- **Schedules: intervals, one-shot and daily only.** No weekly/monthly
+  or full cron-expression schedules yet; if the machine sleeps past a
+  due moment, the job runs once at the first cycle after wake — missed
+  occurrences are not replayed one by one.
+- **The agent worker needs an external agent CLI** configured by the
+  owner; ai-os ships no built-in model or provider integration.
+- **The dashboard has a single shared token** — no per-user accounts or
+  roles; sessions live in the dashboard process memory (a restart logs
+  everyone out); it is localhost-only with no HTTPS (use an SSH tunnel
+  for remote access).
+- **Artifacts over 100 MB are listed without a SHA-256 hash.**
+- Platform: Node.js ≥ 18 on Linux/macOS. The memory cap relies on
+  `ulimit -v`, so it is Unix-only; namespace and jail isolation need
+  Linux with unprivileged user namespaces and degrade cleanly — with
+  the applied level recorded — where they are unavailable.
+
+### Engineering
+
+- 195 automated tests, all passing (up from 92 in 0.1.0). New since
+  0.1.0: isolation tests for both workers (capability detection,
+  launch wrapping for command lines and for argv — including the
+  unshare-around-ulimit composition —, per-job isolation recording,
+  the SIGKILL kill discipline, jail mount plans and the fallback
+  paths — all driven by fake probes/runners, independent of the test
+  machine), wall-clock scheduling tests (fake clock; timezone/DST and
+  month/year boundaries; backward-compatible loading of pre-0.2.0
+  queue files), and dashboard tests (token auth on every route,
+  session cookies, CSRF enforcement, control actions against a real
+  kernel over real HTTP).
+
+## [0.1.0] — 2026-11-28
+
+First release. ai-os is an operating layer for self-driving agent teams:
+a small runtime that schedules, supervises and logs agent workers the way
+an operating system manages programs — inside a hard safety fence set by
+the human owner. It runs on top of an existing OS; it is not a
+from-scratch operating system.
+
+### Job queue & scheduling
+
+- **Persistent job queue with exactly five states** — `queued`, `running`,
+  `done`, `failed`, `blocked`. Illegal state transitions throw. The queue
+  is stored as JSON written via temp-file + rename, so a crash mid-write
+  never corrupts it, and the queue survives restarts intact.
+- **Job priorities** — higher-priority jobs run first; ties break by age
+  (oldest first), so ordering is stable and predictable.
+- **Retries for failed jobs** — a per-job retry budget (`--retries`):
+  a failed job returns to `queued` while attempts remain (journaled as
+  `job.retry`) and stays `failed` once the budget is exhausted.
+- **Job dependencies** — `add --after <jobId>` (repeatable): a job runs
+  only when *every* dependency is `done`. If a dependency ends `failed`
+  or `blocked`, the dependent job is marked `blocked` with the reason
+  recorded — no job ever waits forever on a dead dependency.
+- **Recurring jobs** — `add --every <interval>` (`60s`, `5m`, `1h`, …):
+  a recurring job that finishes `done` re-queues itself with
+  next run = completion time + interval. A recurring job that exhausts
+  its retries stops at `failed` and is *not* rescheduled.
+
+### Workers
+
+- **Shell worker** — runs a job's command in a supervised child process
+  (`sh -c` via `execFile`) with a timeout kill and capped output. A
+  failing or crashing worker never takes the kernel down with it.
+- **Agent worker** — jobs of kind `agent` carry a *prompt* instead of a
+  command. The prompt is passed over stdin to an external agent command
+  configured by the owner in `config.json` (`"agentWorker": { "command",
+  "args" }`); no AI provider is hard-coded and ai-os embeds no model of
+  its own. Output is capped (64 KB), timeouts apply, and retries work
+  exactly as for shell jobs.
+- **Worker environment gate** (applies to shell *and* agent workers) —
+  every job runs tightened:
+  - a **private working directory** per job under the data directory
+    (`sandbox/<jobId>/`), so relative-path writes stay in the job's box;
+  - a **scrubbed environment** — only `PATH`, `LANG`, `TZ`, `USER` pass
+    through from the parent; `HOME` points at the job's own directory,
+    so parent secrets in environment variables never leak into a job;
+  - a **configurable memory cap** (`workerMemoryLimitMb`, enforced with
+    `ulimit -v`) that kills a job which exceeds it.
+
+### Safety fence
+
+- **Policy gate, checked before any job runs** — a configurable
+  forbidden-pattern list (default includes `rm -rf`, `sudo`, `shutdown`,
+  `mkfs`, `curl`, `wget`, …) matched against shell commands *and* agent
+  prompts; a per-cycle job cap and a per-cycle budget cap (over-cap jobs
+  are **deferred** to a later cycle, never dropped). Every gate decision
+  is written to the journal.
+- **Emergency STOP file** — while a `STOP` file exists in the data
+  directory the kernel takes no new work, in both one-shot and daemon
+  mode. STOP outranks everything and is released with `ai-os resume`.
+
+### Memory & integrity
+
+- **Append-only JSONL journal** — every intake, run, block, deferral
+  and halt is recorded; entries are never edited or deleted.
+- **Hash-chained journal** — each entry carries a SHA-256 hash of the
+  previous entry's hash plus its own content, chained from a genesis
+  constant. The chain resumes correctly across restarts and across
+  processes appending to the same journal.
+- **`ai-os verify`** — walks the whole journal and reports either
+  "intact" or the exact position, event and reason of the first break
+  (exit code 1 on a break). Entries written before the hash chain
+  existed are reported separately as an *unprotected segment* instead of
+  raising a false alarm.
+
+### Daemon mode & reporting
+
+- **`ai-os serve`** — continuous heartbeat loop (`--interval`,
+  `--max-cycles`) that picks up jobs enqueued *while it is running*,
+  honours the per-cycle caps, and stops cleanly on STOP or at the cycle
+  cap; the exit reason is journaled and printed.
+- **`ai-os status` / `ai-os list`** — queue counts by state, per-job
+  block reasons and outputs, active policy parameters, latest journal
+  events.
+- **Read-only web dashboard** — `ai-os dashboard --port <n>` serves a
+  single self-refreshing (10 s) page on `127.0.0.1`: job counts, recent
+  jobs, recent journal events, gate state and the latest hash-chain
+  verification result. It accepts no input of any kind.
+- **Job artifacts** — when a job finishes, the files in its private
+  directory are inventoried (name, path, size, SHA-256, mtime).
+  `ai-os artifacts <jobId>` lists them so a dependent job — or the
+  owner — can pick up the exact outputs. Files over 100 MB are listed
+  with a "too large" note and no hash.
+
+### Engineering
+
+- Three-layer architecture (ui → domain → infra) enforced by ESLint,
+  strict TypeScript and dependency-cruiser as part of `npm run check`.
+- 92 automated tests, all passing; real end-to-end runs recorded in
+  `KET-QUA-CHAY-THAT.md`.
+
+### Known limitations (honest list)
+
+- **The policy gate is a denylist, not a sandbox.** It reliably blocks
+  known-dangerous patterns, but it cannot judge unfamiliar jobs — those
+  still need the owner's judgment.
+- **The worker environment gate is tightening, not isolation.** Jobs
+  run with the ai-os process's own privileges: they can still write to
+  absolute paths outside their private directory and can still reach
+  the network. True OS-level isolation (containers / namespaces /
+  chroot) is on the roadmap, not in this release.
+- **Single machine, single queue, single data directory.** No
+  multi-host distribution, no concurrent kernels on one data directory.
+- **The hash chain detects tampering; it does not prevent it.** There
+  are no digital signatures and no external anchoring, and journal
+  entries written before the chain existed stay unprotected.
+- **Recurring jobs are interval-based only** (`--every`). There is no
+  calendar/cron-style scheduling yet.
+- **The agent worker needs an external agent CLI** configured by the
+  owner; ai-os ships no built-in model or provider integration.
+- **The dashboard is localhost-only and has no authentication** — it is
+  a local status page, not a hosted service.
+- **Artifacts over 100 MB are listed without a SHA-256 hash.**
+- Platform: Node.js ≥ 18 on Linux/macOS. The memory cap relies on
+  `ulimit -v`, so it is Unix-only.
+
+[0.2.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.2.0
+[0.1.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.1.0

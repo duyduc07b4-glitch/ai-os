@@ -1,0 +1,232 @@
+# ai-os — an operating layer for self-driving agent teams
+
+**ai-os** is a small runtime that manages a team of AI workers the way an
+operating system manages programs: a scheduler with a heartbeat, a
+persistent job queue, supervised workers, an append-only memory, and a
+hard safety fence the system can never cross on its own.
+
+It is **not** a from-scratch operating system. It is an *autonomy layer*
+that runs on top of the OS you already have — built for one job: letting
+agents work continuously **inside boundaries set by their human owner**.
+
+## The six organs
+
+| # | Organ | What it does |
+|---|-------|--------------|
+| 1 | **Kernel / heartbeat** | Wakes up each cycle, claims work from the queue, runs it, logs everything, sleeps. Stops early when the STOP switch is on. |
+| 2 | **Worker manager** | Each job runs in a supervised child process: max runtime (killed on timeout), capped output, exactly one job with a fixed command and limits. A failing worker never crashes the kernel. |
+| 3 | **Persistent job queue** | Every job lives in a durable queue with exactly five states — `queued → running → done / failed`, or `queued → blocked`. Illegal transitions throw. Restart the OS and the queue is intact. |
+| 4 | **Memory** | An append-only JSONL journal (the black box: what ran, what was blocked, when) plus the queue itself as current state. Nothing is ever edited or deleted from the journal. |
+| 5 | **Policy gate** | The fence, checked *before* any job runs: a forbidden-pattern list (e.g. `rm -rf`, `sudo`, `curl`), a per-cycle job cap, a per-cycle budget cap (over-cap jobs are deferred, not dropped), and an emergency STOP file that halts intake immediately. Every gate decision is journaled. |
+| 6 | **Reporting** | `ai-os status` prints the STOP state, queue counts by status, the active policy parameters, per-job block reasons/outputs, and the latest journal events. `ai-os stats` prints the per-job **effort ledger** aggregated from the journal: runs, total/average/last duration, failure and timeout counts, CPU time and peak memory per job plus system totals. An authenticated web dashboard (`ai-os dashboard`) shows the same state in a browser (including a Duration column per job) and — after login — controls it (add/cancel/re-run jobs, engage STOP; every action journaled), and `ai-os verify` checks the journal's hash chain. |
+
+## The autonomy fence
+
+Autonomy is only ever granted *inside* the fence:
+
+- **No self-replication.** The OS runs on the owner's machine, for the
+  owner. It does not copy itself elsewhere or create accounts.
+- **No spending.** No organ of the OS holds money or calls paid services.
+  The policy "budget" is a per-cycle cap on abstract job cost, not cash.
+- **Anything outside the fence waits for the owner.** Unfamiliar jobs,
+  anything touching accounts, money, or legal status is recorded and
+  held — never decided by the OS.
+- **The owner can always stop everything.** The `STOP` file outranks
+  every other organ and works even mid-run.
+- **Everything is logged.** Intake, runs, blocks, deferrals, halts — all
+  of it lands in the append-only journal.
+
+Honest limitation: the policy gate is a *denylist*, not a sandbox. It
+reliably blocks known-dangerous patterns, but unfamiliar jobs still need
+a human's judgment. Shell workers do run in a *tightened* environment —
+a private working directory per job under the data dir, a scrubbed
+environment (only PATH/LANG/TZ/USER pass through, HOME points at the
+job's own directory, no parent secrets leak in), and a configurable
+virtual-memory cap (`workerMemoryLimitMb`, enforced with `ulimit -v`).
+On top of that tightening, both real workers now have an **OS-level
+isolation layer** (on by default, `workerIsolation` in `config.json`):
+when the machine supports unprivileged `unshare`, the job runs in its
+own user namespace with an **empty network namespace (no network at
+all)** and a private mount namespace, and the isolation level actually
+applied is recorded in the job result and the journal
+(`job.isolation`). The shell worker is wrapped by command line, the
+agent worker by argv (its configured command line stays intact, and
+with a memory cap the order is `unshare` → the `ulimit` wrapper →
+`exec` → the agent). Where namespaces are unavailable the job falls
+back to the environment gate alone — and the record says so.
+On top of the namespaces, the layer's strongest level — **jail** (its
+own switch, `workerFilesystemIsolation`, also on by default) — builds
+the job a **private filesystem root** inside its mount namespace
+(bind mounts + `chroot`): the job's directory at `/work` is the only
+writable area, system directories are mounted read-only, and host
+paths outside the allowed area (the user's real home, the OS data
+directory) do not exist in the new root. Jail capability is probed
+separately; where it cannot be built, jobs degrade to the namespaces
+level and the recorded note says why.
+Above jail sits **jail+pid** (its own switch, `workerPidIsolation`,
+also on by default): the job additionally gets its **own PID
+namespace** (`unshare --pid --fork`) — it is PID 1 in its own process
+namespace, so it can neither see nor signal host processes (at the
+plain jail level it still shares the host PID namespace). The jail
+setup also mounts a **fresh `/proc`** of that very namespace into the
+root *where the platform allows mounting proc* — then `ps` and
+`/proc` inside the jail show only the job's own processes. The two
+sub-capabilities are probed separately because they genuinely come
+apart: the machine ai-os runs on creates PID namespaces fine but its
+platform refuses proc mounts inside user namespaces (a locked-down
+container `/proc`), so there the applied level is jail+pid *without*
+`/proc` — and the recorded note says exactly that instead of claiming
+one. This is still not a full container: there is no cgroup
+(resource caps remain `ulimit`-based, and a PID namespace does not
+stop a job from fork-bombing inside its own namespace beyond the
+memory cap and the system's process limits).
+
+## Quick start (the demo)
+
+```bash
+npm install
+npm run build
+
+# enqueue work (data lives in ./.ai-os-data by default)
+node dist/main.js add --title "Check the time" --kind shell --cmd "date"
+node dist/main.js add --title "Disk usage"     --kind shell --cmd "df -h ."
+node dist/main.js add --title "Must be blocked" --kind shell --cmd "rm -rf /tmp/x"
+
+node dist/main.js run --cycles 1     # heartbeat: 2 jobs run, 1 is blocked
+node dist/main.js serve --interval 5 --max-cycles 10
+                                     # daemon mode: heartbeat loops, picking
+                                     # up jobs enqueued mid-run; ends at the
+                                     # cycle cap or the moment STOP engages
+node dist/main.js status             # queue + policy gate + journal
+
+node dist/main.js stop               # engage the emergency STOP file
+node dist/main.js run --cycles 1     # kernel halts, takes no new work
+node dist/main.js resume             # release STOP
+```
+
+Or run the scripted end-to-end demo, which records its full real output
+into `KET-QUA-CHAY-THAT.md`:
+
+```bash
+bash demo.sh
+```
+
+Policy is configurable via `<data-dir>/config.json` (forbidden patterns,
+per-cycle caps, worker timeout, cycle delay) — see
+`src/domain/policy.ts` for the defaults.
+
+**Agent workers:** jobs of kind `agent` carry a prompt instead of
+a shell command. Configure an external agent command in the same
+`config.json` — `"agentWorker": { "command": "<cmd>", "args": ["..."] }`
+(any agent CLI; nothing is hard-coded) — and the OS passes the prompt to
+it over stdin, collecting capped output under the same timeout, policy
+gate, and retry rules as every other job:
+
+```bash
+node dist/main.js add --title "Ask the agent" --kind agent --prompt "Summarize today's factory status"
+```
+
+**Worktree jobs:** `add --worktree <source-dir>` makes a job work
+on a **private copy** of a directory instead of in its empty
+private directory (the git-worktree pattern, as in Orca: one copy
+per job, so parallel jobs on the same source never collide). The
+source is never written by the job. When a run ends — done or
+failed — the OS records a **change manifest** against the source
+(added / modified / deleted files with SHA-256; read it with
+`artifacts <jobId>`) and deletes the copy; every retry starts from
+a fresh copy. The OS **never merges back automatically** — the
+manifest is the merge candidate, and applying it to the source is
+the operator's decision. Copies are capped at 200 MB of file
+content (a larger source fails the job clearly before it runs),
+and system directories, the OS data directory itself and the
+user's home directory are rejected as sources:
+
+```bash
+node dist/main.js add --title "Refactor the docs" --kind shell \
+  --cmd "sed -i 's/old/new/' README.md" --worktree ~/projects/my-app
+node dist/main.js run --cycles 1
+node dist/main.js artifacts <jobId>   # the change manifest: what the copy changed
+```
+
+## CLI reference
+
+```text
+ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data)
+```
+
+| Command | What it does |
+|---------|--------------|
+| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges back automatically). |
+| `add --title <t> --kind agent --prompt <p>` | Enqueue an agent job (same options); the prompt goes over stdin to the configured external agent command. |
+| `list` | List all jobs and their states (done jobs include their artifact count). |
+| `artifacts <jobId>` | List a done job's output files: name, full path, size, SHA-256, mtime. Files over 100 MB are listed without a hash. For a **worktree job**, also prints the change manifest of the latest run against its source directory (added / modified / deleted with the copy-side SHA-256; files over the hash threshold are compared by size only) — printed even when the job failed, because the manifest is the basis for the operator's merge-or-discard decision. |
+| `run [--cycles <n>]` | Run n heartbeat cycles (default 1). |
+| `serve [--interval <s>] [--max-cycles <n>]` | Daemon mode: heartbeat loops, picking up jobs enqueued mid-run; ends at the cycle cap (default 0 = unlimited) or the moment STOP engages. |
+| `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. |
+| `stats` | Effort ledger aggregated from the journal (not the live queue): per job — run count, done/failed/timeout split, total + average + last-run duration, total CPU time and peak memory; plus system totals and the failure rate. Every finished run is recorded in its journal end event (`job.done` / `job.failed` / `job.timeout`) as a hash-protected `metrics` record: wall duration (monotonic clock in the worker; a timed-out job records the real time until it was killed), exit code, killing signal, and CPU time + peak RSS of the job's process tree sampled from `/proc` on Linux. Whatever cannot be measured (mock workers, no `/proc`) is recorded as `null` and shown as `—`, never invented; runs from journals written before this feature are counted but reported as unmeasured. |
+| `dashboard [--port <n>]` | Authenticated web dashboard at `http://127.0.0.1:<port>` (default 8420), auto-refreshing every 10 s. **Requires a token** — env `AI_OS_DASHBOARD_TOKEN` or the `dashboardToken` field in `<data>/config.json`; with no token it refuses to start. After login (form at `/login`) you can add shell jobs, cancel queued jobs, re-run failed jobs and engage STOP; every POST needs the session CSRF token and logs its own `dashboard.*` journal event. Localhost only — use an SSH tunnel for remote access, there is no HTTPS yet. |
+| `verify` | Verify the journal's hash chain: reports "intact" or the first broken entry (exit 1 on a break). |
+| `stop` / `resume` | Engage / release the emergency STOP file. |
+| `help` | Print usage. |
+
+## Architecture
+
+Three layers, enforced by machines rather than conventions
+(ESLint + dependency-cruiser + strict TypeScript, all part of
+`npm run check`):
+
+```
+src/ui/       CLI — talks only to the domain
+src/domain/   Pure logic: jobs, policy, kernel, reporting, ports
+src/infra/    Port implementations: JSON/JSONL files, child processes
+src/main.ts   The single composition root
+```
+
+```bash
+npm run check   # lint + typecheck + dependency rules + 303 tests
+```
+
+## Status
+
+v0.2.0 — second release. The core runs and is verified end-to-end (see
+`KET-QUA-CHAY-THAT.md` for real recorded runs: safe jobs executed, a
+forbidden job blocked by the gate, STOP engaged and released, job
+priorities/retries, dependencies, recurring jobs, wall-clock schedules
+(one-shot, daily, weekly and monthly), an agent job executed
+by a configured external agent command, the tightened worker
+environment, namespace + jail isolation proven live, the
+authenticated dashboard exercised over real HTTP, and job artifacts).
+Shipped in this release: the
+persistent 5-state queue with priorities, retries, dependencies and
+recurring jobs; shell and agent workers behind the environment gate
+(per-job directory, scrubbed environment, memory cap); the policy gate
+with STOP; the hash-chained journal with `verify`; daemon mode
+(`serve`); the web dashboard; and job artifacts. New in v0.2.0:
+namespace + filesystem ("jail") isolation for both workers,
+wall-clock scheduling (`--at` one-shot, `--daily` daily), and an
+authenticated web dashboard with controls (token login, session +
+CSRF, add/cancel/re-run/STOP actions — each journaled; the dashboard
+refuses to start without a token). New since v0.2.0: a PID namespace
+inside the jail (the "jail+pid" level above), and weekly/monthly
+wall-clock schedules (`--weekly <dow> <HH:MM>`, `--monthly <day>
+<HH:MM>` — months lacking the chosen day are skipped, never clamped).
+New since v0.2.0 (continued): a per-run **effort ledger** — every
+run-end journal event now carries a hash-protected metrics record
+(wall duration, exit code/signal, CPU time and peak memory sampled
+from `/proc`), aggregated by the new `stats` command and a Duration
+column on the dashboard. Also new: **worktree directory isolation**
+(`--worktree <dir>`) — each run of a worktree job works in a fresh
+private copy of a source directory (the source is never written),
+and the run's change manifest against the source is recorded on
+the job for the operator's merge-or-discard decision; the copy is
+deleted afterwards and nothing is ever merged back automatically.
+Still on the roadmap:
+full cron-expression schedules, multiple queues,
+and the remaining pieces of full-container worker isolation (cgroups
+and a dedicated restricted OS user for workers).
+
+Design document (Vietnamese): [`KIEN-TRUC.md`](KIEN-TRUC.md).
+
+## License
+
+MIT © 2026 Nguyen Duy Duc
