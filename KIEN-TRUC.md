@@ -134,6 +134,49 @@ chuyển sang `failed`, chu kỳ vẫn đi tiếp.
   trong namespace. Giới hạn còn lại: vẫn không có cgroup, và PID
   namespace không ngăn fork-bomb *trong chính namespace của việc*
   ngoài trần bộ nhớ ulimit + giới hạn tiến trình của hệ thống.
+- **Tầng backend sandbox cắm-thay-được (`src/infra/sandbox.ts`, cổng
+  `SandboxBackend` ở `src/domain/ports.ts`):** cả hai worker không
+  còn gọi thẳng tầng cách ly nữa mà xin *một lần chạy trong hộp* từ
+  backend được chọn bằng `workerSandbox` trong config. Hợp đồng
+  cổng: worker truyền lệnh THÔ + bối cảnh (thư mục việc, id việc +
+  lần thử, trần bộ nhớ, env đã gột); backend trả lần chạy đã dựng
+  (chương trình + tham số khởi chạy, mức + ghi chú cách ly thực tế,
+  tín hiệu giết, dãy kết liễu hộp, và cờ có lấy mẫu cây tiến trình
+  cho sổ công sức hay không) và *tự thi hành trần bộ nhớ bên trong
+  lần chạy*. Hai cài đặt: (1) backend **namespaces** (mặc định) bọc
+  đúng tầng unshare ở các mục trên — không viết lại logic cách ly
+  đã kiểm chứng, chỉ thêm phần hợp đồng quanh nó (nhúng `ulimit`,
+  suy tín hiệu giết từ mức); (2) backend **docker**: mỗi lần chạy
+  là một *container dùng-một-lần* (`docker run --rm`) — mạng tắt
+  ở mức container (`--network none`), thư mục việc gắn tại `/work`
+  là vùng ghi duy nhất được chia sẻ với máy chủ, `--user` theo
+  uid/gid của tiến trình OS (việc trong hộp không phải root), và
+  trần bộ nhớ + CPU là **trần cgroup thật** (`--memory` +
+  `--memory-swap` khoá swap bằng đúng trần + `--cpus`) — bịt đúng
+  lỗ hổng "không có cgroup" mà các mức namespace vẫn ghi nhận.
+  Ảnh nền do `workerDockerImage` chỉ định (mặc định
+  `alpine:latest`, phải có sẵn trên máy — OS không tự kéo ảnh;
+  việc agent chạy *chính lệnh agent đã cấu hình bên trong ảnh*,
+  nên ảnh phải chứa lệnh đó). Kỷ luật giết khác hẳn namespace:
+  giết tiến trình CLI docker *không* dừng được container, nên lần
+  chạy khai dãy kết liễu hộp theo tên duy nhất
+  `ai-os-<id việc>-a<lần thử>` (`docker kill` + `docker rm -f`)
+  và worker chạy dãy đó trước khi trả kết quả của một lần chạy bị
+  giết vì quá trần. Số đo CPU/bộ nhớ qua /proc của máy chủ không
+  thấy cây tiến trình trong hộp (chỉ thấy CLI khách mỏng) nên lần
+  chạy Docker khai `sampleProcessTree=false` — sổ công sức để hai
+  số đó là *null*, thời lượng tường vẫn đo thật; không ghi số của
+  CLI thay cho số của việc. Hạ cấp theo đúng tiền lệ của tầng
+  namespace: chọn docker mà máy không có Docker (dò bằng
+  `docker info`, kết quả dò được nhớ) thì lần chạy hạ xuống
+  backend namespace và ghi chú mở đầu bằng cảnh báo *nổi bật* —
+  mức ghi vào nhật ký là mức thật. Giới hạn nói thẳng: container
+  dùng *chung nhân* với máy chủ (không phải máy ảo), và daemon
+  Docker tự nó chạy bằng root — hộp giảm bề mặt tấn công của việc,
+  không đổi đặc quyền của daemon. Hình dạng cổng đã để sẵn cho
+  backend microVM từ xa (kiểu E2B/Daytona: lần chạy có tay cầm
+  khởi chạy nội bộ + dãy kết liễu hộp) nhưng *chưa cài đặt* —
+  khi nào có nhu cầu thật và tài khoản riêng của chủ mới làm.
 - **Cách ly thư mục kiểu worktree (`add --worktree <thư-mục-nguồn>`,
   học mẫu Orca):** việc có thư mục nguồn không chạy trong thư mục
   riêng trống như việc thường. Ngay trước mỗi lần chạy, cổng môi
@@ -446,7 +489,12 @@ chính OS) hiểu nhầm:
   kèm gốc file riêng (mức jail) khi máy dựng được: khi đó đường dẫn
   tuyệt đối ngoài thư mục việc không còn tồn tại với việc. Dù vậy
   jail vẫn chưa phải container đầy đủ (không PID namespace, không
-  cgroup) nên không gọi nó là hộp cát hoàn chỉnh.
+  cgroup) nên không gọi nó là hộp cát hoàn chỉnh. Khi chủ chọn
+  backend Docker (`workerSandbox: "docker"`), việc chạy trong
+  container dùng-một-lần có cgroup thật — lớp hộp mạnh hơn hẳn
+  danh sách cấm và tầng namespace, đúng hướng "an toàn bằng hộp
+  chứa, không bằng vá danh sách cấm"; microVM mỗi việc là bước
+  tiếp theo đã để sẵn cổng, chưa cài đặt.
 - **Chủ luôn dừng được ngay.** File STOP là quyền lực tối hậu, hoạt động
   độc lập với mọi cơ quan khác, kể cả khi nhân đang chạy.
 - **Mọi hành động đều ghi log.** Không có hành động "ngoài sổ": nhận
@@ -502,22 +550,30 @@ ràng thay vì ghi đè lẫn nhau, khoá cũ hồi tự thu hồi), ghi file
 trạng thái nguyên tử kèm fsync, và chịu file hỏng không mất dữ
 liệu âm thầm (hàng đợi hỏng → cách ly + lỗi rõ ràng; nhật ký cụt
 dòng cuối → cảnh báo riêng khác hẳn gãy chuỗi băm; config hỏng cú
-pháp → dừng khởi động) — chi tiết ở cơ quan 4. Số test hiện tại:
-**341**, `npm run check` xanh.
+pháp → dừng khởi động) — chi tiết ở cơ quan 4; và **tầng backend
+sandbox cắm-thay-được** cho cả hai worker (cổng `SandboxBackend`:
+backend namespace bọc tầng unshare ở trên, backend **Docker**
+chạy mỗi việc trong một container dùng-một-lần — mạng tắt, thư
+mục việc tại /work, không-root trong hộp, trần bộ nhớ/CPU bằng
+cgroup thật, giết hộp theo tên khi quá trần, tự hạ xuống
+namespace kèm cảnh báo nổi bật khi máy không có Docker — chi
+tiết ở cơ quan 2). Số test hiện tại:
+**361** (cộng 3 test tích hợp Docker thật tự skip khi máy không
+có Docker), `npm run check` xanh.
 
 **Còn thiếu (nói thẳng, chưa làm):**
 
-- **Container đầy đủ cho worker** — cả hai worker đã có cách ly
-  *mạng + bảng mount + hệ thống file* (mức jail: bind mount +
-  chroot) và *tiến trình* (mức jail+pid: PID namespace riêng;
-  /proc mới gắn vào gốc khi nền tảng cho mount proc — nền tảng
-  chặn, như máy chạy ai-os hiện tại, thì jail không có /proc và
-  ghi chú nói rõ). Vẫn thiếu: cgroup để trần CPU/bộ nhớ theo cơ
-  chế nhân (hiện vẫn là `ulimit` — PID namespace cũng không thay
-  được cgroup cho fork-bomb trong namespace của việc), và một tài
-  khoản người dùng quyền hạn chế riêng cho worker trên máy chủ.
-  Cây gốc jail của mỗi việc hiện được giữ lại sau khi chạy (rất
-  nhẹ) — chưa có bước dọn tự động.
+- **Cách ly mạnh hơn nữa cho worker** — backend Docker đã bịt
+  phần cgroup (trần CPU/bộ nhớ theo cơ chế nhân) khi được chọn,
+  nhưng backend *namespace* vẫn chưa có cgroup (trần vẫn là
+  `ulimit` — PID namespace cũng không thay được cgroup cho
+  fork-bomb trong namespace của việc), và container vẫn dùng
+  chung nhân với máy chủ: **backend microVM** (mỗi việc một máy
+  ảo nhỏ dùng-một-lần, kiểu E2B/Daytona) mới chỉ có hình dạng
+  cổng để sẵn, *chưa cài đặt*. Cũng còn thiếu một tài khoản
+  người dùng quyền hạn chế riêng cho worker trên máy chủ ở
+  backend namespace. Cây gốc jail của mỗi việc hiện được giữ
+  lại sau khi chạy (rất nhẹ) — chưa có bước dọn tự động.
 - **Xác thực bảng web còn tối thiểu** — đã có token bắt buộc, phiên +
   CSRF và điều khiển được (thêm/huỷ/chạy lại việc, bấm STOP), nhưng
   mới là *một token chung*: chưa phân tài khoản/quyền theo người dùng,

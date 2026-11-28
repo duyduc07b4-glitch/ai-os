@@ -9,6 +9,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Pluggable sandbox backends, with a Docker backend**
+  (`workerSandbox` in `config.json`: `"namespaces"` default, or
+  `"docker"`; see the new `SandboxBackend` port in
+  `src/domain/ports.ts` and `src/infra/sandbox.ts`). Both workers
+  now ask a backend for a ready-made run in a box instead of
+  calling the isolation layer directly: the worker passes the
+  raw command/argv plus the run context (job directory, job id +
+  attempt, memory cap, scrubbed env), and the backend returns
+  the launch (file/args, actual isolation level + note, kill
+  signal, box-kill sequence, whether the child process tree may
+  be sampled for the effort ledger) and enforces the memory cap
+  inside the run it builds. The **namespace backend** wraps the
+  existing unshare isolation layer unchanged (it only adds the
+  contract around it: embedding the `ulimit` cap and deriving
+  the kill signal from the level). The **Docker backend** runs
+  each job in a single-use container (`docker run --rm`):
+  network off (`--network none`), the job directory mounted at
+  `/work` as the only host-shared writable area, `--user` set
+  to the OS process's uid/gid (jobs are not root in the box),
+  and memory/CPU caps as **real cgroup limits** (`--memory`,
+  `--memory-swap` pinned to the same value, `--cpus` from the
+  new `workerDockerCpus`) — closing the recorded "no cgroups"
+  gap of the namespace levels when Docker is selected. The
+  image comes from the new `workerDockerImage` (default
+  `alpine:latest`) and must already exist on the machine —
+  ai-os never pulls images; agent jobs run the configured agent
+  command inside the image, so the image must contain it. A
+  timed-out run's container is **killed by name**
+  (`docker kill` + `docker rm -f` on the unique
+  `ai-os-<jobId>-a<attempt>` name), because killing the `docker`
+  CLI does not stop a container. Docker runs record CPU/peak
+  memory as null in the effort ledger (the host `/proc` sampler
+  only sees the thin CLI client, not the job in the box) while
+  wall duration is still measured. Selecting Docker on a
+  machine without it **degrades to the namespace backend** with
+  a prominent warning at the head of the isolation note — the
+  journal records the level that actually ran, following the
+  existing degradation precedent. The port's shape (a launch
+  handle plus a box-kill sequence) is declared ready for a
+  future remote microVM backend (E2B/Daytona style); none is
+  implemented. Honest verification note: the development
+  machine has **no Docker**, so the Docker backend is covered
+  by unit tests over the pure command builder plus end-to-end
+  worker tests against a fake `docker` CLI on PATH (run/kill
+  semantics emulated), and real-container integration tests
+  exist but **skip** where Docker or the image is absent.
+  Test count 341 → 361 passed (+3 real-Docker integration tests
+  skipped on machines without Docker).
+
 - **Operator-invoked worktree merge-back** (`apply-worktree
   <jobId> [--dry-run]`): the merge command the worktree feature
   deliberately left open. The change manifest now also records

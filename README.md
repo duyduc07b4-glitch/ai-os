@@ -81,6 +81,34 @@ one. This is still not a full container: there is no cgroup
 stop a job from fork-bombing inside its own namespace beyond the
 memory cap and the system's process limits).
 
+Both workers now run through a **pluggable sandbox backend**
+(`workerSandbox` in `config.json`). The default `"namespaces"`
+backend is the layer above, unchanged. The `"docker"` backend
+runs each job in a **single-use container** (`docker run --rm`):
+network off at container level (`--network none`), the job's
+directory mounted at `/work` as the only host-shared writable
+area, the job running as the OS process's own uid (not root),
+and memory/CPU caps enforced by **real cgroups** (`--memory`,
+`--memory-swap`, `--cpus`) — closing the no-cgroup gap of the
+namespace levels when Docker is selected. The image is chosen
+with `workerDockerImage` (default `alpine:latest`; it must
+already exist on the machine — ai-os never pulls images, and an
+agent job runs the configured agent command *inside* the image,
+so the image must contain it). A timed-out job's container is
+killed **by name** (`docker kill` + `docker rm -f`), because
+killing the `docker` CLI does not stop a container. Honest
+limits: a container shares the host kernel (it is not a VM),
+the Docker daemon itself runs as root, and because the host
+`/proc` sampler cannot see inside a container, Docker runs
+record CPU/peak-memory as null in the effort ledger rather than
+crediting the thin CLI client's numbers to the job. If Docker
+is selected but unavailable, runs **degrade to the namespace
+backend** and the isolation note says so prominently — the
+journal always records the level that actually ran. The
+backend port's shape (a launch handle plus a box-kill sequence)
+is ready for a future remote microVM backend (E2B/Daytona
+style); none is implemented.
+
 ## Quick start (the demo)
 
 ```bash
@@ -198,7 +226,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 313 tests
+npm run check   # lint + typecheck + dependency rules + 361 tests
 ```
 
 ## Status
@@ -259,10 +287,22 @@ anywhere else in the journal is a hard error, and a
 syntactically broken `config.json` aborts startup naming the
 file and the error position instead of silently running on
 defaults.
+Newest (sandbox backends): both workers now run through a
+**pluggable sandbox backend port** — the namespace layer became
+one implementation of it (wrapped, not rewritten), and a
+**Docker backend** (`workerSandbox: "docker"`) adds single-use
+containers with network off, the job directory mounted at
+`/work`, a non-root in-container user, and real **cgroup**
+memory/CPU caps; timed-out containers are killed by name, and
+selecting Docker on a machine without it degrades to the
+namespace backend with a prominent warning in the isolation
+note (the journal records the level that actually ran). The
+port's shape is ready for a future remote microVM backend;
+none is implemented yet.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
-and the remaining pieces of full-container worker isolation (cgroups
-and a dedicated restricted OS user for workers).
+a remote microVM sandbox backend, and a dedicated restricted
+OS user for workers on the namespace backend.
 
 Design document (Vietnamese): [`KIEN-TRUC.md`](KIEN-TRUC.md).
 
