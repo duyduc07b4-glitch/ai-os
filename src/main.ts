@@ -21,6 +21,10 @@ import { FileJournal } from "./infra/fileJournal.js";
 import { FileStopSignal } from "./infra/fileStopSignal.js";
 import { UnshareIsolator } from "./infra/isolation.js";
 import { MockWorker } from "./infra/mockWorker.js";
+import {
+  DockerSandboxBackend,
+  NamespaceSandboxBackend,
+} from "./infra/sandbox.js";
 import { sleep } from "./infra/scheduler.js";
 import { Sha256Hasher } from "./infra/sha256Hasher.js";
 import { ShellWorker } from "./infra/shellWorker.js";
@@ -96,8 +100,36 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
             : [],
         }
       : null;
+  const policy: PolicyConfig = { ...defaultPolicyConfig, ...policyOverrides };
+  // Các trường backend sandbox phải đúng dạng — giá trị lạ trong
+  // config.json (gõ nhầm tên backend, ảnh rỗng, trần CPU âm) là lỗi
+  // cấu hình phải dừng ngay kèm thông điệp rõ ràng, không được âm
+  // thầm chạy với backend khác ý chủ (cùng kỷ luật "file cấu hình
+  // hỏng thì không chạy mặc định" của readConfigFile).
+  if (policy.workerSandbox !== "namespaces" && policy.workerSandbox !== "docker") {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "workerSandbox" phải là "namespaces" hoặc "docker" — giá trị hiện tại: ${JSON.stringify(policy.workerSandbox)}. Sửa file rồi chạy lại.`,
+    );
+  }
+  if (
+    typeof policy.workerDockerImage !== "string" ||
+    policy.workerDockerImage.length === 0
+  ) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "workerDockerImage" phải là một chuỗi khác rỗng (tên ảnh Docker) — giá trị hiện tại: ${JSON.stringify(policy.workerDockerImage)}. Sửa file rồi chạy lại.`,
+    );
+  }
+  if (
+    typeof policy.workerDockerCpus !== "number" ||
+    !Number.isFinite(policy.workerDockerCpus) ||
+    policy.workerDockerCpus < 0
+  ) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "workerDockerCpus" phải là một số >= 0 (số CPU tối đa cho hộp Docker; 0 = không đặt trần) — giá trị hiện tại: ${JSON.stringify(policy.workerDockerCpus)}. Sửa file rồi chạy lại.`,
+    );
+  }
   return {
-    policy: { ...defaultPolicyConfig, ...policyOverrides },
+    policy,
     agentWorker: agentConfig,
     dashboardToken,
   };
@@ -165,6 +197,25 @@ const workerIsolator = new UnshareIsolator({
   pidEnabled: config.workerPidIsolation,
 });
 
+// BACKEND SANDBOX (cổng SandboxBackend của domain): cả hai worker
+// chạy qua MỘT backend được chọn bằng config.workerSandbox.
+// "namespaces" (mặc định) = backend namespace bọc đúng bộ bọc
+// unshare ở trên — hành vi như cũ. "docker" = mỗi lần chạy một hộp
+// Docker dùng-một-lần (ảnh config.workerDockerImage, trần CPU
+// config.workerDockerCpus, trần bộ nhớ lấy từ workerMemoryLimitMb
+// thành trần cgroup); máy không có Docker thì backend tự hạ xuống
+// backend namespace này và ghi chú của từng lần chạy nói nổi bật
+// chuyện hạ cấp — mức ghi vào nhật ký luôn là mức thật.
+const namespaceBackend = new NamespaceSandboxBackend(workerIsolator);
+const sandboxBackend =
+  config.workerSandbox === "docker"
+    ? new DockerSandboxBackend({
+        image: config.workerDockerImage,
+        cpus: config.workerDockerCpus,
+        fallback: namespaceBackend,
+      })
+    : namespaceBackend;
+
 const kernel = new Kernel({
   store,
   journal,
@@ -185,24 +236,24 @@ const kernel = new Kernel({
   worktreeApplier: new FileWorktreeApplier(join(dataDir, "sandbox")),
   workers: {
     // Worker shell chạy qua cổng môi trường trên, giới hạn bộ nhớ từ
-    // cấu hình, và tầng cách ly namespace dùng chung ở trên.
+    // cấu hình, và backend sandbox dùng chung ở trên.
     shell: new ShellWorker(config.workerTimeoutMs, {
       environment: workerEnvironment,
       memoryLimitMb: config.workerMemoryLimitMb,
-      isolator: workerIsolator,
+      backend: sandboxBackend,
     }),
     mock: new MockWorker(),
     // Worker agent chỉ được lắp khi config.json có mục "agentWorker" —
     // chưa cấu hình thì việc loại agent failed kèm lý do rõ ràng từ nhân.
     // Agent cũng chạy qua CÙNG cổng môi trường + cùng giới hạn bộ nhớ
     // (thi hành bằng vỏ bọc ulimit + exec — xem infra/agentWorker.ts)
-    // và CÙNG tầng cách ly namespace (bọc theo mảng tham số).
+    // và CÙNG backend sandbox (bọc theo mảng tham số).
     ...(loaded.agentWorker
       ? {
           agent: new AgentWorker(loaded.agentWorker, config.workerTimeoutMs, {
             environment: workerEnvironment,
             memoryLimitMb: config.workerMemoryLimitMb,
-            isolator: workerIsolator,
+            backend: sandboxBackend,
           }),
         }
       : {}),
