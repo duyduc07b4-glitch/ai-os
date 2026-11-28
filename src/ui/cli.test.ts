@@ -1,0 +1,310 @@
+// Test giao diện dòng lệnh — tập trung vào lệnh `stats` (sổ công sức).
+// Kho giả định nghĩa ngay trong test (lớp ui không import infra, đúng
+// cổng của khung); nhật ký được nạp sẵn các sự kiện kết thúc lần chạy
+// có số đo để kiểm chứng tổng hợp đầu-cuối qua đúng đường CLI.
+import type { Job } from "../domain/job.js";
+import { Kernel } from "../domain/kernel.js";
+import type {
+  Clock,
+  Hasher,
+  IdGen,
+  Journal,
+  JournalEntry,
+  JobStore,
+  Sleeper,
+  StopSignal,
+  WorkerRunner,
+} from "../domain/ports.js";
+import { defaultPolicyConfig } from "../domain/policy.js";
+import { runCli, type CliDeps } from "./cli.js";
+
+class MemStore implements JobStore {
+  private jobs: Job[] = [];
+  async load(): Promise<Job[]> {
+    return structuredClone(this.jobs);
+  }
+  async save(jobs: Job[]): Promise<void> {
+    this.jobs = structuredClone(jobs);
+  }
+}
+
+class MemJournal implements Journal {
+  entries: JournalEntry[] = [];
+  async append(entry: JournalEntry): Promise<void> {
+    this.entries.push(entry);
+  }
+  async recent(limit: number): Promise<JournalEntry[]> {
+    return this.entries.slice(-limit);
+  }
+  async all(): Promise<JournalEntry[]> {
+    return [...this.entries];
+  }
+}
+
+const fixedClock: Clock = { nowIso: () => "2026-11-28T00:00:00.000Z" };
+const noSleep: Sleeper = { sleep: async () => {} };
+
+function makeDeps(journal: MemJournal): CliDeps {
+  let counter = 0;
+  const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+  const stop: StopSignal = { isStopped: async () => false };
+  const workers: Partial<Record<Job["kind"], WorkerRunner>> = {};
+  const kernel = new Kernel({
+    store: new MemStore(),
+    journal,
+    stopSignal: stop,
+    workers,
+    clock: fixedClock,
+    idGen,
+    sleeper: noSleep,
+    config: defaultPolicyConfig,
+  });
+  const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+  return {
+    kernel,
+    journal,
+    hasher,
+    config: defaultPolicyConfig,
+    isStopped: async () => false,
+    engageStop: async () => {},
+    releaseStop: async () => {},
+    dashboardToken: null,
+  };
+}
+
+function collect(): { out: (text: string) => void; text: () => string } {
+  const parts: string[] = [];
+  return {
+    out: (text: string) => {
+      parts.push(text);
+    },
+    text: () => parts.join(""),
+  };
+}
+
+describe("CLI — lệnh stats (sổ công sức)", () => {
+  it("tổng hợp đúng từ nhật ký mẫu: theo việc + toàn hệ thống + tỉ lệ lỗi", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const jobA = await deps.kernel.enqueue({
+      title: "Việc A",
+      kind: "mock",
+      commandLine: "echo a",
+    });
+    const jobB = await deps.kernel.enqueue({
+      title: "Việc B",
+      kind: "mock",
+      commandLine: "echo b",
+    });
+    // Nạp tay các sự kiện kết thúc lần chạy có số đo (đúng dạng nhân ghi):
+    journal.entries.push(
+      {
+        at: "2026-11-28T01:00:00.000Z",
+        event: "job.done",
+        jobId: jobA.id,
+        message: "Hoàn thành (mã thoát 0).",
+        metrics: {
+          durationMs: 1000,
+          exitCode: 0,
+          signal: null,
+          cpuMs: 200,
+          peakMemoryBytes: 10_485_760,
+        },
+      },
+      {
+        at: "2026-11-28T01:01:00.000Z",
+        event: "job.done",
+        jobId: jobA.id,
+        message: "Hoàn thành (mã thoát 0).",
+        metrics: {
+          durationMs: 3000,
+          exitCode: 0,
+          signal: null,
+          cpuMs: 400,
+          peakMemoryBytes: 20_971_520,
+        },
+      },
+      {
+        at: "2026-11-28T01:02:00.000Z",
+        event: "job.timeout",
+        jobId: jobB.id,
+        message: "Quá thời gian cho phép.",
+        metrics: {
+          durationMs: 500,
+          exitCode: null,
+          signal: "SIGTERM",
+          cpuMs: 100,
+          peakMemoryBytes: 5_242_880,
+        },
+      },
+      // Một lần chạy thuộc nhật ký cũ (không số đo) của việc A:
+      {
+        at: "2026-11-20T01:00:00.000Z",
+        event: "job.failed",
+        jobId: jobA.id,
+        message: "Thất bại (mã thoát 1).",
+      },
+    );
+
+    const sink = collect();
+    const code = await runCli(["stats"], deps, sink.out);
+    expect(code).toBe(0);
+    const text = sink.text();
+    // Việc A: 3 lần chạy (2 done + 1 failed cũ), tổng 4s, trung bình 2s, gần nhất 3s.
+    expect(text).toContain(
+      "Việc A — 3 lần chạy (xong 2, lỗi 1, quá giờ 0), tổng thời lượng 4s, trung bình 2s, lần gần nhất 3s, CPU 600ms, bộ nhớ đỉnh 20.0MB",
+    );
+    // Việc B: 1 lần timeout 500ms.
+    expect(text).toContain(
+      "Việc B — 1 lần chạy (xong 0, lỗi 0, quá giờ 1), tổng thời lượng 500ms, trung bình 500ms, lần gần nhất 500ms, CPU 100ms, bộ nhớ đỉnh 5.0MB",
+    );
+    // Toàn hệ thống: 4 lần chạy, tỉ lệ lỗi (1 failed + 1 timeout)/4 = 50%.
+    expect(text).toContain(
+      "TOÀN HỆ THỐNG: 4 lần chạy (xong 2, lỗi 1, quá giờ 1), tỉ lệ lỗi 50.0%, tổng thời lượng 4.5s, trung bình 1.5s, CPU 700ms, bộ nhớ đỉnh 20.0MB",
+    );
+    expect(text).toContain("1 lần chạy thuộc nhật ký cũ");
+  });
+
+  it("nhật ký chưa có lần chạy nào: báo rỗng rõ ràng, mã thoát 0", async () => {
+    const deps = makeDeps(new MemJournal());
+    const sink = collect();
+    const code = await runCli(["stats"], deps, sink.out);
+    expect(code).toBe(0);
+    expect(sink.text()).toContain("chưa có lần chạy nào");
+    expect(sink.text()).toContain("TOÀN HỆ THỐNG: 0 lần chạy");
+  });
+});
+
+describe("CLI — việc worktree (--worktree + artifacts)", () => {
+  /** Deps có kho lộ ra ngoài để test gieo hồ sơ việc đã chạy xong. */
+  function makeExposedDeps(): { deps: CliDeps; store: MemStore } {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const stop: StopSignal = { isStopped: async () => false };
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers: {},
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: defaultPolicyConfig,
+    });
+    const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+    return {
+      store,
+      deps: {
+        kernel,
+        journal,
+        hasher,
+        config: defaultPolicyConfig,
+        isStopped: async () => false,
+        engageStop: async () => {},
+        releaseStop: async () => {},
+        dashboardToken: null,
+      },
+    };
+  }
+
+  it("add --worktree <đường tương đối>: hồ sơ lưu đường TUYỆT ĐỐI đã phân giải, list hiện nguồn worktree", async () => {
+    const { deps } = makeExposedDeps();
+    const sink = collect();
+    const code = await runCli(
+      [
+        "add",
+        "--title",
+        "Việc WT",
+        "--kind",
+        "shell",
+        "--cmd",
+        "echo hi",
+        "--worktree",
+        "du-an-mau",
+      ],
+      deps,
+      sink.out,
+    );
+    expect(code).toBe(0);
+    const expected = `${process.cwd()}/du-an-mau`.replace(/\\/g, "/");
+    const jobs = await deps.kernel.listJobs();
+    expect(jobs[0]?.worktreeSource).toBe(expected);
+
+    const listSink = collect();
+    await runCli(["list"], deps, listSink.out);
+    expect(listSink.text()).toContain(`worktree: ${expected}`);
+  });
+
+  it("add --worktree /etc: bị từ chối ngay, mã thoát 1, lý do rõ", async () => {
+    const { deps } = makeExposedDeps();
+    const sink = collect();
+    const code = await runCli(
+      [
+        "add",
+        "--title",
+        "Việc WT cấm",
+        "--kind",
+        "shell",
+        "--cmd",
+        "echo hi",
+        "--worktree",
+        "/etc",
+      ],
+      deps,
+      sink.out,
+    );
+    expect(code).toBe(1);
+    expect(sink.text()).toContain("bị cấm");
+    expect(await deps.kernel.listJobs()).toEqual([]);
+  });
+
+  it("artifacts của việc worktree đã chạy: in bảng kê thay đổi kèm băm + ghi chú không tự gộp", async () => {
+    const { deps, store } = makeExposedDeps();
+    const job = await deps.kernel.enqueue({
+      title: "Việc WT đã chạy",
+      kind: "mock",
+      commandLine: "mock-lam",
+      worktreeSource: "/home/ban/du-an",
+    });
+    const jobs = await store.load();
+    const first = jobs[0];
+    if (!first) {
+      throw new Error("Test phải có đúng việc vừa nạp trong kho.");
+    }
+    const seeded: Job = {
+      ...first,
+      status: "done" as const,
+      startedAt: "2026-11-28T01:00:00.000Z",
+      finishedAt: "2026-11-28T01:00:01.000Z",
+      worktreeChanges: [
+        {
+          path: "moi.txt",
+          kind: "added" as const,
+          sizeBytes: 3,
+          sha256: "a".repeat(64),
+          oversized: false,
+        },
+        {
+          path: "data.txt",
+          kind: "deleted" as const,
+          sizeBytes: 12,
+          sha256: null,
+          oversized: false,
+        },
+      ],
+    };
+    await store.save([seeded]);
+
+    const sink = collect();
+    const code = await runCli(["artifacts", job.id], deps, sink.out);
+    expect(code).toBe(0);
+    const text = sink.text();
+    expect(text).toContain("Bảng kê thay đổi worktree");
+    expect(text).toContain("[thêm] moi.txt");
+    expect(text).toContain(`sha256 (ở bản sao): ${"a".repeat(64)}`);
+    expect(text).toContain("[xoá] data.txt");
+    expect(text).toContain("không tự gộp về thư mục nguồn");
+  });
+});

@@ -1,0 +1,808 @@
+// Lớp ui: giao diện dòng lệnh của AI OS.
+// Ui chỉ nói chuyện với domain (nhân + cổng + bộ dựng báo cáo) —
+// không chạm thẳng vào infra; điểm lắp ráp (main.ts) nối dây.
+import { resolve } from "node:path";
+import { formatTimeoutSeconds, type JobKind } from "../domain/job.js";
+import { verifyChain } from "../domain/journalChain.js";
+import {
+  formatWeekday,
+  parseDailyTime,
+  parseWeekday,
+} from "../domain/wallclock.js";
+import type { Kernel } from "../domain/kernel.js";
+import type { Hasher, Journal } from "../domain/ports.js";
+import type { PolicyConfig } from "../domain/policy.js";
+import { buildStatusReport } from "../domain/report.js";
+import {
+  computeRunStats,
+  formatBytes,
+  formatDurationMs,
+} from "../domain/stats.js";
+import { startDashboardServer } from "./dashboard.js";
+
+export interface CliDeps {
+  kernel: Kernel;
+  journal: Journal;
+  hasher: Hasher;
+  config: PolicyConfig;
+  isStopped(): Promise<boolean>;
+  engageStop(): Promise<void>;
+  releaseStop(): Promise<void>;
+  /**
+   * Token xác thực của bảng điều khiển web, điểm lắp ráp đã phân giải
+   * sẵn (biến môi trường AI_OS_DASHBOARD_TOKEN thắng trường
+   * "dashboardToken" trong file cấu hình). null = chưa cấu hình ở đâu
+   * cả — lệnh dashboard từ chối khởi động, không chạy mở.
+   */
+  dashboardToken: string | null;
+}
+
+const HELP = `AI OS v0.2 — hệ điều hành cho đội agent tự hành
+
+Cách dùng: ai-os [--data <thư-mục>] <lệnh> [tuỳ chọn]
+
+Lệnh:
+  add --title "<tên>" --kind shell|mock --cmd "<dòng lệnh>" [--cost <n>]
+      [--priority <n>] [--retries <n>] [--timeout <giây>]
+      [--after <jobId>]... [--every <khoảng> | --at <thời điểm> | --daily <HH:MM>
+      | --weekly <thứ> <HH:MM> | --monthly <ngày> <HH:MM>]
+      [--worktree <thư-mục-nguồn>]
+                                  Thêm một việc vào hàng đợi (priority càng
+                                  lớn càng chạy trước; retries = số lần thử
+                                  lại tối đa khi thất bại; --timeout <giây> =
+                                  trần thời gian RIÊNG của việc: worker bị
+                                  giết đúng ở trần này thay cho trần mặc
+                                  định của OS, việc failed với lý do rõ
+                                  "quá thời gian cho phép <n> giây" và sự
+                                  kiện nhật ký riêng job.timeout, vẫn được
+                                  thử lại như failed thường; không đặt thì
+                                  dùng trần mặc định của OS; --after <jobId> có
+                                  thể lặp lại: việc chỉ chạy khi MỌI việc
+                                  phụ thuộc đã done — phụ thuộc nào failed/
+                                  blocked thì việc này bị blocked kèm lý do;
+                                  --every <khoảng> dạng 60s|5m|1h biến việc
+                                  thành ĐỊNH KỲ: chạy xong (done) thì tự xếp
+                                  lại hàng đợi, lần chạy kế tiếp = lúc hoàn
+                                  thành + khoảng; chưa tới hẹn thì ở yên
+                                  queued; failed hết lượt thử lại thì dừng
+                                  hẳn ở failed, không xếp lịch lại.
+                                  CÁC KIỂU LỊCH loại trừ nhau — một việc chỉ
+                                  mang một kiểu: --at <thời điểm ISO> hẹn
+                                  chạy MỘT LẦN vào mốc giờ tường đó (ví dụ
+                                  2026-11-29T09:00:00+09:00; không ghi múi
+                                  giờ thì hiểu theo giờ địa phương của tiến
+                                  trình; mốc ở QUÁ KHỨ = tới hẹn ngay, chạy
+                                  ở chu kỳ đầu tiên; chạy xong là done hẳn);
+                                  --daily <HH:MM> hẹn chạy HẰNG NGÀY vào
+                                  giờ tường đó theo múi giờ của tiến trình
+                                  (biến TZ nếu có, không thì giờ hệ thống):
+                                  chạy xong thì tự xếp lịch sang ngày mai
+                                  cùng giờ (sự kiện job.rescheduled.wallclock);
+                                  failed hết lượt thử lại thì dừng hẳn như
+                                  --every. --weekly <thứ> <HH:MM> hẹn chạy
+                                  HẰNG TUẦN vào thứ đó: <thứ> viết dạng chữ
+                                  mon|tue|wed|thu|fri|sat|sun hoặc dạng số
+                                  0–6 với 0 = Chủ nhật, 1 = Thứ hai, …,
+                                  6 = Thứ bảy; chạy xong thì tự xếp lịch
+                                  sang tuần sau cùng thứ + giờ (cùng sự
+                                  kiện job.rescheduled.wallclock).
+                                  --monthly <ngày> <HH:MM> hẹn chạy HẰNG
+                                  THÁNG vào ngày đó (1–31): tháng nào
+                                  KHÔNG có ngày hẹn (ví dụ ngày 31 ở tháng
+                                  2) thì BỎ QUA tháng đó — không chạy bù,
+                                  không kẹp về ngày cuối tháng; chạy xong
+                                  thì tự xếp lịch sang lần ngày hẹn kế
+                                  tiếp (cùng sự kiện trên))
+                                  --worktree <thư-mục-nguồn> biến việc thành
+                                  việc WORKTREE (kiểu git worktree): mỗi lần
+                                  chạy, OS sao chép thư mục nguồn thành một
+                                  BẢN SAO RIÊNG và worker làm việc trong
+                                  bản sao đó — thư mục nguồn KHÔNG bao giờ
+                                  bị ghi, nhiều việc cùng một nguồn chạy
+                                  song song không dẫm nhau. Lần chạy kết
+                                  thúc (done hay failed) OS tính BẢNG KÊ
+                                  THAY ĐỔI của bản sao so với nguồn (thêm/
+                                  sửa/xoá + SHA-256), lưu vào hồ sơ việc
+                                  (xem bằng lệnh artifacts) rồi DỌN bản
+                                  sao; mỗi lần thử lại là một bản sao SẠCH
+                                  từ nguồn. OS KHÔNG tự gộp về nguồn —
+                                  chủ xem bảng kê rồi tự quyết. Nguồn quá
+                                  200MB, không tồn tại, hoặc là thư mục hệ
+                                  thống/thư mục dữ liệu của OS/thư mục nhà
+                                  thì việc bị từ chối rõ ràng
+  add --title "<tên>" --kind agent --prompt "<prompt>" [các tuỳ chọn như trên]
+                                  Việc agent: prompt được truyền qua stdin cho
+                                  lệnh agent ngoài đã cấu hình trong config.json
+                                  (mục "agentWorker": { "command", "args" })
+  list                            Liệt kê mọi việc và trạng thái (việc done
+                                  kèm số lượng sản phẩm đầu ra đã kiểm kê)
+  artifacts <jobId>               Liệt kê SẢN PHẨM ĐẦU RA của một việc done:
+                                  tên file, đường dẫn đầy đủ, kích thước, mã
+                                  băm SHA-256, thời điểm sửa — để việc phụ
+                                  thuộc hoặc người dùng lấy đường dẫn dùng
+                                  tiếp. File quá lớn (> 100MB) chỉ được liệt
+                                  kê kèm ghi chú "quá lớn", không có mã băm.
+                                  Với việc WORKTREE, lệnh này in thêm BẢNG
+                                  KÊ THAY ĐỔI của bản sao so với thư mục
+                                  nguồn ở lần chạy gần nhất (thêm/sửa/xoá
+                                  + SHA-256 của tệp thêm/sửa) — kể cả khi
+                                  việc failed, vì bảng kê là căn cứ để chủ
+                                  quyết gộp hay bỏ
+  run [--cycles <n>]              Chạy heartbeat n chu kỳ (mặc định 1)
+  serve [--interval <giây>] [--max-cycles <n>]
+                                  Chạy nền: heartbeat lặp liên tục, mỗi chu
+                                  kỳ nhận cả việc mới nạp vào trong lúc chạy.
+                                  Nghỉ <interval> giây giữa các chu kỳ (mặc
+                                  định 5); dừng khi đủ <max-cycles> chu kỳ
+                                  (mặc định 0 = không giới hạn) hoặc khi công
+                                  tắc STOP bật — STOP luôn thắng tuyệt đối
+  status [--journal <n>]          Báo cáo: hàng đợi + cổng chính sách + nhật ký gần nhất
+  stats                           SỔ CÔNG SỨC tổng hợp từ nhật ký: theo từng
+                                  việc — số lần chạy, tổng/trung bình thời
+                                  lượng, lần chạy gần nhất, số lần lỗi và
+                                  timeout, tổng CPU và đỉnh bộ nhớ (hai số
+                                  này chỉ có ở lần chạy đo được qua /proc
+                                  trên Linux, không đo được thì hiện "—"
+                                  chứ không bịa 0); kèm tổng toàn hệ thống
+                                  và tỉ lệ lỗi. Lần chạy thuộc nhật ký cũ
+                                  (chưa có số đo) vẫn được đếm vào số lần
+                                  chạy và được báo riêng là "chưa có số đo"
+  dashboard [--port <n>]          Mở bảng ĐIỀU KHIỂN web tại
+                                  http://127.0.0.1:<port> (mặc định 8420): số
+                                  việc theo trạng thái, việc gần nhất, nhật ký,
+                                  cổng an toàn, kiểm chứng chuỗi băm — và, sau
+                                  khi đăng nhập, ĐIỀU KHIỂN được: thêm việc
+                                  shell, huỷ việc đang chờ, chạy lại việc đã
+                                  lỗi, bấm công tắc STOP (mọi hành động đều
+                                  ghi nhật ký riêng dashboard.*). BẮT BUỘC có
+                                  token xác thực: biến môi trường
+                                  AI_OS_DASHBOARD_TOKEN hoặc trường
+                                  "dashboardToken" trong <data>/config.json —
+                                  thiếu token thì từ chối khởi động, không
+                                  chạy mở. Đăng nhập tại /login (hoặc mở
+                                  /?token=<token> lần đầu); mọi POST ghi đều
+                                  cần mã CSRF của phiên. Máy chủ chỉ nghe
+                                  trên 127.0.0.1 — xem từ xa thì dùng đường
+                                  hầm SSH (ssh -L), đừng mở ra mạng
+  verify                          Kiểm chứng toàn vẹn nhật ký bằng chuỗi băm:
+                                  báo "nguyên vẹn" hoặc chỉ rõ mục đầu tiên
+                                  bị sửa/gãy chuỗi (mã thoát 1 nếu gãy)
+  stop                            Bật công tắc dừng khẩn cấp (file STOP)
+  resume                          Tắt công tắc dừng, OS hoạt động lại
+  help                            Hiện trợ giúp này
+`;
+
+export async function runCli(
+  argv: string[],
+  deps: CliDeps,
+  out: (text: string) => void = (text) => {
+    process.stdout.write(text);
+  },
+): Promise<number> {
+  const [command, ...rest] = argv;
+  switch (command) {
+    case "add":
+      return cmdAdd(rest, deps, out);
+    case "list":
+      return cmdList(deps, out);
+    case "artifacts":
+      return cmdArtifacts(rest, deps, out);
+    case "run":
+      return cmdRun(rest, deps, out);
+    case "serve":
+      return cmdServe(rest, deps, out);
+    case "status":
+      return cmdStatus(rest, deps, out);
+    case "stats":
+      return cmdStats(deps, out);
+    case "dashboard":
+      return cmdDashboard(rest, deps, out);
+    case "verify":
+      return cmdVerify(deps, out);
+    case "stop":
+      await deps.engageStop();
+      out("Đã bật công tắc STOP — OS sẽ không nhận thêm việc nào.\n");
+      return 0;
+    case "resume":
+      await deps.releaseStop();
+      out("Đã tắt công tắc STOP — OS hoạt động lại.\n");
+      return 0;
+    case "help":
+    case undefined:
+      out(HELP);
+      return 0;
+    default:
+      out(`Không rõ lệnh: ${command}\n\n${HELP}`);
+      return 1;
+  }
+}
+
+function flagValue(args: string[], name: string): string | null {
+  const idx = args.indexOf(name);
+  if (idx < 0) {
+    return null;
+  }
+  return args[idx + 1] ?? null;
+}
+
+/**
+ * Đọc khoảng lặp "--every 60s|5m|1h" thành mili-giây.
+ * Trả NaN nếu sai dạng — nơi gọi chịu trách nhiệm báo lỗi rõ ràng.
+ */
+function parseEveryMs(raw: string): number {
+  const match = /^(\d+(?:\.\d+)?)(s|m|h)$/.exec(raw.trim());
+  if (!match) {
+    return Number.NaN;
+  }
+  const unitMs =
+    match[2] === "s" ? 1_000 : match[2] === "m" ? 60_000 : 3_600_000;
+  return Math.round(Number(match[1]) * unitMs);
+}
+
+/** Viết khoảng lặp (mili-giây) gọn lại dạng 2s|5m|1h để hiển thị. */
+function formatEvery(ms: number): string {
+  if (ms % 3_600_000 === 0) {
+    return `${ms / 3_600_000}h`;
+  }
+  if (ms % 60_000 === 0) {
+    return `${ms / 60_000}m`;
+  }
+  if (ms % 1_000 === 0) {
+    return `${ms / 1_000}s`;
+  }
+  return `${ms}ms`;
+}
+
+/**
+ * Hai giá trị đi liền sau một cờ (vd --weekly mon 09:00); null khi cờ
+ * không xuất hiện. Thiếu giá trị thì phần thiếu là chuỗi rỗng — khâu
+ * kiểm tra hợp lệ phía sau sẽ báo lỗi rõ ràng thay vì nuốt mất.
+ */
+function flagPair(args: string[], name: string): [string, string] | null {
+  const idx = args.indexOf(name);
+  if (idx < 0) {
+    return null;
+  }
+  return [args[idx + 1] ?? "", args[idx + 2] ?? ""];
+}
+
+/** Mọi giá trị của một cờ lặp lại được (vd --after xuất hiện nhiều lần). */
+function flagValues(args: string[], name: string): string[] {
+  const values: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === name && args[i + 1] !== undefined) {
+      values.push(args[i + 1] as string);
+    }
+  }
+  return values;
+}
+
+async function cmdAdd(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const title = flagValue(args, "--title");
+  const kindRaw = flagValue(args, "--kind") ?? "shell";
+  // Việc agent mang prompt: nhận qua --prompt (hoặc --cmd như các loại khác).
+  const commandLine = flagValue(args, "--cmd") ?? flagValue(args, "--prompt");
+  const costRaw = flagValue(args, "--cost");
+  if (!title || !commandLine) {
+    out(
+      'Thiếu tham số: cần --title và --cmd (việc agent: --prompt). Xem "ai-os help".\n',
+    );
+    return 1;
+  }
+  if (kindRaw !== "shell" && kindRaw !== "mock" && kindRaw !== "agent") {
+    out(`Loại việc không hợp lệ: ${kindRaw} (chỉ shell|mock|agent).\n`);
+    return 1;
+  }
+  const kind: JobKind = kindRaw;
+  const cost = costRaw ? Number(costRaw) : undefined;
+  const priorityRaw = flagValue(args, "--priority");
+  const priority = priorityRaw ? Number(priorityRaw) : undefined;
+  const retriesRaw = flagValue(args, "--retries");
+  const retries = retriesRaw ? Number(retriesRaw) : undefined;
+  const timeoutRaw = flagValue(args, "--timeout");
+  let timeoutMs: number | undefined;
+  if (timeoutRaw !== null) {
+    const timeoutSec = Number(timeoutRaw);
+    timeoutMs = Math.round(timeoutSec * 1000);
+    if (!Number.isFinite(timeoutSec) || timeoutSec <= 0 || timeoutMs < 1) {
+      out(
+        `--timeout không hợp lệ: ${timeoutRaw} (cần số giây > 0, ví dụ 30 hoặc 0.5).\n`,
+      );
+      return 1;
+    }
+  }
+  const after = flagValues(args, "--after");
+  const everyRaw = flagValue(args, "--every");
+  let everyMs: number | undefined;
+  if (everyRaw !== null) {
+    everyMs = parseEveryMs(everyRaw);
+    if (!Number.isFinite(everyMs) || everyMs <= 0) {
+      out(
+        `--every không hợp lệ: ${everyRaw} (cần dạng 60s, 5m, 1h — số kèm đơn vị s/m/h và lớn hơn 0).\n`,
+      );
+      return 1;
+    }
+  }
+  const atRaw = flagValue(args, "--at");
+  let runAt: string | undefined;
+  if (atRaw !== null) {
+    const atMs = Date.parse(atRaw);
+    if (!Number.isFinite(atMs)) {
+      out(
+        `--at không hợp lệ: ${atRaw} (cần một thời điểm ISO đọc được, ví dụ 2026-11-29T09:00:00+09:00).\n`,
+      );
+      return 1;
+    }
+    runAt = new Date(atMs).toISOString();
+  }
+  const dailyRaw = flagValue(args, "--daily");
+  let dailyAt: string | undefined;
+  if (dailyRaw !== null) {
+    if (parseDailyTime(dailyRaw) === null) {
+      out(
+        `--daily không hợp lệ: ${dailyRaw} (cần dạng HH:MM đúng hai chữ số, 00:00–23:59).\n`,
+      );
+      return 1;
+    }
+    dailyAt = dailyRaw.trim();
+  }
+  const weeklyPair = flagPair(args, "--weekly");
+  let weeklyDay: number | undefined;
+  let weeklyAt: string | undefined;
+  if (weeklyPair !== null) {
+    const [dayRaw, timeRaw] = weeklyPair;
+    const parsedDay = parseWeekday(dayRaw);
+    if (parsedDay === null) {
+      out(
+        `--weekly không hợp lệ: thứ "${dayRaw}" (cần mon|tue|wed|thu|fri|sat|sun hoặc số 0–6, 0 = Chủ nhật).\n`,
+      );
+      return 1;
+    }
+    if (parseDailyTime(timeRaw) === null) {
+      out(
+        `--weekly không hợp lệ: giờ "${timeRaw}" (cần dạng HH:MM đúng hai chữ số, 00:00–23:59; cách dùng: --weekly <thứ> <HH:MM>).\n`,
+      );
+      return 1;
+    }
+    weeklyDay = parsedDay;
+    weeklyAt = timeRaw.trim();
+  }
+  const monthlyPair = flagPair(args, "--monthly");
+  let monthlyDay: number | undefined;
+  let monthlyAt: string | undefined;
+  if (monthlyPair !== null) {
+    const [dayRaw, timeRaw] = monthlyPair;
+    const parsedDay = Number(dayRaw);
+    if (!Number.isInteger(parsedDay) || parsedDay < 1 || parsedDay > 31) {
+      out(
+        `--monthly không hợp lệ: ngày "${dayRaw}" (cần số nguyên 1–31).\n`,
+      );
+      return 1;
+    }
+    if (parseDailyTime(timeRaw) === null) {
+      out(
+        `--monthly không hợp lệ: giờ "${timeRaw}" (cần dạng HH:MM đúng hai chữ số, 00:00–23:59; cách dùng: --monthly <ngày> <HH:MM>).\n`,
+      );
+      return 1;
+    }
+    monthlyDay = parsedDay;
+    monthlyAt = timeRaw.trim();
+  }
+  const worktreeRaw = flagValue(args, "--worktree");
+  // Đường nguồn worktree được phân giải thành TUYỆT ĐỐI ngay tại CLI
+  // (theo thư mục làm việc của người gọi): hồ sơ việc chỉ lưu đường
+  // tuyệt đối đã chuẩn hoá, để bản sao/bảng kê về sau không lệ thuộc
+  // vào thư mục chạy của bất kỳ tiến trình nào khác.
+  const worktreeSource =
+    worktreeRaw !== null ? resolve(worktreeRaw) : undefined;
+  // Một việc chỉ mang MỘT kiểu lịch: chặn xung đột ngay tại CLI cho dễ
+  // hiểu (createJob ở domain cũng chặn lại lần nữa cho mọi đường nạp).
+  const scheduleFlags = [
+    everyRaw !== null ? "--every" : null,
+    atRaw !== null ? "--at" : null,
+    dailyRaw !== null ? "--daily" : null,
+    weeklyPair !== null ? "--weekly" : null,
+    monthlyPair !== null ? "--monthly" : null,
+  ].filter((flag) => flag !== null);
+  if (scheduleFlags.length > 1) {
+    out(
+      `Xung đột lịch: một việc chỉ được mang một kiểu lịch, đang nhận ${scheduleFlags.join(" + ")} — bỏ bớt, giữ lại một.\n`,
+    );
+    return 1;
+  }
+  try {
+    const job = await deps.kernel.enqueue({
+      title,
+      kind,
+      commandLine,
+      cost: Number.isFinite(cost) ? cost : undefined,
+      priority: Number.isFinite(priority) ? priority : undefined,
+      maxRetries: Number.isFinite(retries) ? retries : undefined,
+      timeoutMs,
+      dependsOn: after.length > 0 ? after : undefined,
+      everyMs,
+      runAt,
+      dailyAt,
+      weeklyDay,
+      weeklyAt,
+      monthlyDay,
+      monthlyAt,
+      worktreeSource,
+    });
+    out(`Đã thêm việc ${job.id} [${job.status}] ${job.title}\n`);
+    return 0;
+  } catch (err) {
+    out(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+async function cmdVerify(
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const entries = await deps.journal.all();
+  if (entries.length === 0) {
+    out("Nhật ký trống — chưa có mục nào để kiểm chứng.\n");
+    return 0;
+  }
+  const report = verifyChain(entries, deps.hasher);
+  if (!report.ok && report.brokenAt !== null) {
+    const broken = entries[report.brokenAt - 1];
+    out(
+      `NHẬT KÝ BỊ GÃY CHUỖI tại mục thứ ${report.brokenAt}/${report.total}` +
+        (broken
+          ? ` (sự kiện "${broken.event}", lúc ${broken.at})`
+          : "") +
+        `.\nLý do: ${report.reason ?? ""}\n` +
+        `Trước điểm gãy: ${report.protectedCount} mục có băm đã khớp, ${report.unprotectedCount} mục cũ chưa có băm.\n`,
+    );
+    return 1;
+  }
+  out(
+    `Nhật ký NGUYÊN VẸN: tổng ${report.total} mục — ${report.protectedCount} mục có băm đều khớp chuỗi` +
+      (report.unprotectedCount > 0
+        ? `; ${report.unprotectedCount} mục đầu chưa có băm (nhật ký cũ, đoạn chưa được bảo vệ).`
+        : ".") +
+      "\n",
+  );
+  return 0;
+}
+
+async function cmdList(
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const jobs = await deps.kernel.listJobs();
+  if (jobs.length === 0) {
+    out("Hàng đợi trống.\n");
+    return 0;
+  }
+  for (const job of jobs) {
+    const extra =
+      job.status === "blocked" ? ` — ${job.blockedReason ?? ""}` : "";
+    const deps =
+      job.dependsOn.length > 0
+        ? `, phụ thuộc: ${job.dependsOn.join(", ")}`
+        : "";
+    const tmo =
+      job.timeoutMs !== null
+        ? `, trần thời gian riêng: ${formatTimeoutSeconds(job.timeoutMs)}`
+        : "";
+    const recur =
+      job.everyMs !== null
+        ? `, lặp mỗi ${formatEvery(job.everyMs)}, chạy tiếp: ${job.nextRunAt ?? "—"}`
+        : "";
+    const wall =
+      job.runAt !== null
+        ? `, lịch tường một lần: ${job.runAt}`
+        : job.dailyAt !== null
+          ? `, lịch tường hằng ngày ${job.dailyAt}, chạy tiếp: ${job.nextRunAt ?? "—"}`
+          : job.weeklyDay !== null && job.weeklyAt !== null
+            ? `, lịch tường hằng tuần ${formatWeekday(job.weeklyDay)} ${job.weeklyAt}, chạy tiếp: ${job.nextRunAt ?? "—"}`
+            : job.monthlyDay !== null && job.monthlyAt !== null
+              ? `, lịch tường hằng tháng ngày ${job.monthlyDay} ${job.monthlyAt}, chạy tiếp: ${job.nextRunAt ?? "—"}`
+              : "";
+    const wt =
+      job.worktreeSource !== null
+        ? `, worktree: ${job.worktreeSource}` +
+          (job.startedAt !== null
+            ? `, thay đổi lần chạy gần nhất: +${job.worktreeChanges.filter((c) => c.kind === "added").length} ~${job.worktreeChanges.filter((c) => c.kind === "modified").length} -${job.worktreeChanges.filter((c) => c.kind === "deleted").length}`
+            : "")
+        : "";
+    const arts =
+      job.status === "done" ? `, ${job.artifacts.length} sản phẩm đầu ra` : "";
+    out(
+      `${job.id}  [${job.status}]  (${job.kind}, cost ${job.cost}, ưu tiên ${job.priority}, đã thử lại ${job.attempts}/${job.maxRetries}${deps}${tmo}${recur}${wall}${wt}${arts})  ${job.title} :: ${job.commandLine}${extra}\n`,
+    );
+  }
+  return 0;
+}
+
+async function cmdArtifacts(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const jobId = args[0];
+  if (!jobId) {
+    out('Thiếu tham số: cần <jobId>. Cách dùng: ai-os artifacts <jobId>.\n');
+    return 1;
+  }
+  const jobs = await deps.kernel.listJobs();
+  const job = jobs.find((candidate) => candidate.id === jobId);
+  if (!job) {
+    out(`Không tìm thấy việc ${jobId} trong hàng đợi.\n`);
+    return 1;
+  }
+  out(
+    `Sản phẩm đầu ra của việc ${job.id} — "${job.title}" [${job.status}]:\n`,
+  );
+  if (job.status !== "done") {
+    out(
+      "Việc chưa ở trạng thái done — OS chỉ kiểm kê sản phẩm khi việc chạy xong (done).\n",
+    );
+  } else if (job.artifacts.length === 0) {
+    out("(việc không để lại file nào trong thư mục riêng của nó)\n");
+  } else {
+    for (const artifact of job.artifacts) {
+      out(`- ${artifact.name} — ${artifact.sizeBytes} byte\n`);
+      out(`  đường dẫn: ${artifact.path}\n`);
+      out(
+        artifact.oversized
+          ? "  sha256: (quá lớn — chỉ kiểm kê, không băm)\n"
+          : `  sha256: ${artifact.sha256 ?? ""}\n`,
+      );
+      out(`  sửa lúc: ${artifact.modifiedAt}\n`);
+    }
+  }
+  if (job.worktreeSource !== null) {
+    // Bảng kê worktree của lần chạy gần nhất — in cả khi việc failed
+    // (bảng kê chính là căn cứ để chủ quyết gộp hay bỏ), khác sản
+    // phẩm đầu ra ở trên vốn chỉ có khi done.
+    out(
+      `\nBảng kê thay đổi worktree (nguồn: ${job.worktreeSource}) — lần chạy gần nhất:\n`,
+    );
+    if (job.startedAt === null && job.worktreeChanges.length === 0) {
+      out("(việc chưa chạy lần nào — chưa có bảng kê)\n");
+    } else if (job.worktreeChanges.length === 0) {
+      out("(không có thay đổi nào so với nguồn được ghi nhận — không có gì để gộp)\n");
+    } else {
+      for (const change of job.worktreeChanges) {
+        const label =
+          change.kind === "added"
+            ? "thêm"
+            : change.kind === "modified"
+              ? "sửa"
+              : "xoá";
+        out(
+          `- [${label}] ${change.path}` +
+            (change.sizeBytes !== null ? ` — ${change.sizeBytes} byte` : "") +
+            "\n",
+        );
+        if (change.kind !== "deleted") {
+          out(
+            change.oversized
+              ? "  sha256: (quá lớn — chỉ so bằng kích thước)\n"
+              : change.sha256 !== null
+                ? `  sha256 (ở bản sao): ${change.sha256}\n`
+                : "  sha256: (liên kết mềm — không băm nội dung)\n",
+          );
+        }
+      }
+      out(
+        "OS không tự gộp về thư mục nguồn — xem bảng kê rồi tự quyết gộp hay bỏ.\n",
+      );
+    }
+  }
+  return 0;
+}
+
+async function cmdRun(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const cyclesRaw = flagValue(args, "--cycles");
+  const cycles = cyclesRaw ? Math.max(1, Number(cyclesRaw) || 1) : 1;
+  const summaries = await deps.kernel.runHeartbeat(cycles);
+  for (const s of summaries) {
+    out(
+      s.halted
+        ? `Chu kỳ ${s.cycle}: DỪNG bởi công tắc STOP.\n`
+        : `Chu kỳ ${s.cycle}: chạy ${s.ran}, chặn ${s.blocked}, lỗi ${s.failed}, hoãn ${s.deferred}.\n`,
+    );
+  }
+  return 0;
+}
+
+async function cmdServe(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const intervalRaw = flagValue(args, "--interval");
+  const intervalSec = intervalRaw ? Number(intervalRaw) : 5;
+  if (!Number.isFinite(intervalSec) || intervalSec < 0) {
+    out(`--interval không hợp lệ: ${intervalRaw} (cần số giây ≥ 0).\n`);
+    return 1;
+  }
+  const maxCyclesRaw = flagValue(args, "--max-cycles");
+  const maxCycles = maxCyclesRaw ? Number(maxCyclesRaw) : 0;
+  if (!Number.isInteger(maxCycles) || maxCycles < 0) {
+    out(
+      `--max-cycles không hợp lệ: ${maxCyclesRaw} (cần số nguyên ≥ 0; 0 = không giới hạn).\n`,
+    );
+    return 1;
+  }
+  out(
+    `Chạy nền: nghỉ ${intervalSec}s giữa các chu kỳ, ` +
+      (maxCycles === 0
+        ? "không giới hạn số chu kỳ — dừng bằng lệnh stop (file STOP).\n"
+        : `tối đa ${maxCycles} chu kỳ.\n`),
+  );
+  const summary = await deps.kernel.serve({
+    intervalMs: Math.round(intervalSec * 1000),
+    maxCycles,
+    onCycle: (s) => {
+      out(
+        s.halted
+          ? `Chu kỳ ${s.cycle}: DỪNG bởi công tắc STOP.\n`
+          : `Chu kỳ ${s.cycle}: chạy ${s.ran}, chặn ${s.blocked}, lỗi ${s.failed}, hoãn ${s.deferred}.\n`,
+      );
+    },
+  });
+  const totals = `tổng chạy ${summary.ran}, chặn ${summary.blocked}, lỗi ${summary.failed}, hoãn ${summary.deferred}`;
+  out(
+    summary.endReason === "stop"
+      ? `Serve kết thúc: công tắc STOP đã dừng vòng lặp sau ${summary.cyclesRun} chu kỳ — ${totals}.\n`
+      : `Serve kết thúc: đủ ${summary.cyclesRun} chu kỳ (max-cycles) — ${totals}.\n`,
+  );
+  return 0;
+}
+
+const DEFAULT_DASHBOARD_PORT = 8420;
+
+async function cmdDashboard(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const portRaw = flagValue(args, "--port");
+  const port = portRaw ? Number(portRaw) : DEFAULT_DASHBOARD_PORT;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    out(`--port không hợp lệ: ${portRaw} (cần số nguyên 1–65535).\n`);
+    return 1;
+  }
+  // Bảng điều khiển có quyền ghi (thêm/huỷ/chạy lại việc, bấm STOP) nên
+  // KHÔNG chạy khi chưa có token xác thực — từ chối rõ ràng thay vì mở
+  // một máy chủ ai cũng ra lệnh được.
+  if (!deps.dashboardToken) {
+    out(
+      "Bảng điều khiển cần token xác thực — chưa cấu hình ở đâu cả nên KHÔNG khởi động.\n" +
+        "Cách đặt: biến môi trường AI_OS_DASHBOARD_TOKEN=<token> khi chạy lệnh dashboard,\n" +
+        'hoặc thêm trường "dashboardToken": "<token>" vào file config.json trong thư mục dữ liệu.\n',
+    );
+    return 1;
+  }
+  try {
+    const handle = await startDashboardServer(
+      { ...deps, authToken: deps.dashboardToken },
+      port,
+    );
+    out(
+      `Bảng điều khiển web (có xác thực): http://127.0.0.1:${handle.port}/\n` +
+        "Đăng nhập tại /login bằng token đã cấu hình. Trang tự làm mới mỗi 10 giây. Nhấn Ctrl+C để tắt máy chủ.\n",
+    );
+    // Tiến trình sống tiếp nhờ máy chủ đang nghe cổng (main.ts không gọi
+    // process.exit) — trả về mã 0 ở đây không tắt dashboard.
+    return 0;
+  } catch (err) {
+    out(
+      `Không mở được bảng trạng thái ở cổng ${port}: ${
+        err instanceof Error ? err.message : String(err)
+      }\n`,
+    );
+    return 1;
+  }
+}
+
+/**
+ * Lệnh `stats` — in sổ công sức tổng hợp từ TOÀN BỘ nhật ký (bộ tổng
+ * hợp ở domain/stats.ts). Là một lệnh riêng thay vì nhồi vào `list` vì
+ * hai nguồn dữ liệu khác nhau: `list` đọc hàng đợi HIỆN TẠI (việc đang
+ * ở trạng thái nào), còn `stats` đọc LỊCH SỬ trong nhật ký — gồm cả
+ * việc đã chạy xong từ lâu, việc định kỳ đã qua nhiều vòng, và lần chạy
+ * thử lại; đó mới là nơi "việc nào tốn bao nhiêu" sống.
+ */
+async function cmdStats(
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const entries = await deps.journal.all();
+  const jobs = await deps.kernel.listJobs();
+  const report = computeRunStats(entries, jobs);
+  const lines: string[] = [];
+  lines.push("=== AI OS — SỔ CÔNG SỨC (tổng hợp từ nhật ký) ===");
+  if (report.jobs.length === 0) {
+    lines.push("(chưa có lần chạy nào được ghi trong nhật ký)");
+  }
+  for (const stats of report.jobs) {
+    lines.push(
+      `${stats.jobId}  ${stats.title} — ${stats.runs} lần chạy ` +
+        `(xong ${stats.done}, lỗi ${stats.failed}, quá giờ ${stats.timeouts}), ` +
+        `tổng thời lượng ${formatDurationMs(stats.totalDurationMs)}, ` +
+        `trung bình ${formatDurationMs(stats.avgDurationMs)}, ` +
+        `lần gần nhất ${formatDurationMs(stats.lastDurationMs)}, ` +
+        `CPU ${formatDurationMs(stats.totalCpuMs)}, bộ nhớ đỉnh ${formatBytes(stats.peakMemoryBytes)}`,
+    );
+  }
+  const t = report.totals;
+  lines.push(
+    `TOÀN HỆ THỐNG: ${t.runs} lần chạy (xong ${t.done}, lỗi ${t.failed}, quá giờ ${t.timeouts}), ` +
+      `tỉ lệ lỗi ${(t.failureRate * 100).toFixed(1)}%, ` +
+      `tổng thời lượng ${formatDurationMs(t.totalDurationMs)}, ` +
+      `trung bình ${formatDurationMs(t.avgDurationMs)}, ` +
+      `CPU ${formatDurationMs(t.totalCpuMs)}, bộ nhớ đỉnh ${formatBytes(t.peakMemoryBytes)}` +
+      (t.unmeasuredRuns > 0
+        ? `; ${t.unmeasuredRuns} lần chạy thuộc nhật ký cũ — chưa có số đo, chỉ đếm số lần.`
+        : "."),
+  );
+  out(`${lines.join("\n")}\n`);
+  return 0;
+}
+
+async function cmdStatus(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const journalRaw = flagValue(args, "--journal");
+  const journalLimit = journalRaw ? Math.max(1, Number(journalRaw) || 10) : 10;
+  const jobs = await deps.kernel.listJobs();
+  const entries = await deps.journal.recent(journalLimit);
+  const report = buildStatusReport(
+    jobs,
+    entries,
+    await deps.isStopped(),
+    deps.config,
+  );
+
+  const lines: string[] = [];
+  lines.push("=== AI OS — BÁO CÁO TRẠNG THÁI ===");
+  lines.push(
+    `Công tắc STOP: ${report.stopped ? "ĐANG BẬT (OS không nhận việc)" : "tắt (OS sẵn sàng)"}`,
+  );
+  lines.push(
+    `Hàng đợi: tổng ${report.total} việc — queued ${report.counts.queued}, running ${report.counts.running}, done ${report.counts.done}, failed ${report.counts.failed}, blocked ${report.counts.blocked}`,
+  );
+  lines.push(
+    `Cổng chính sách: tối đa ${report.policy.maxJobsPerCycle} việc/chu kỳ, ngân sách ${report.policy.budgetPerCycle}/chu kỳ, worker tối đa ${report.policy.workerTimeoutMs}ms, ${report.policy.forbiddenCount} mẫu lệnh cấm.`,
+  );
+  lines.push("");
+  lines.push("--- Việc trong hàng đợi ---");
+  if (report.jobs.length === 0) {
+    lines.push("(trống)");
+  }
+  for (const job of report.jobs) {
+    lines.push(`[${job.status}] ${job.title} :: ${job.commandLine}`);
+    if (job.status === "blocked") {
+      lines.push(`    lý do chặn: ${job.blockedReason ?? ""}`);
+    }
+    if (job.output) {
+      const firstLine = job.output.split("\n")[0] ?? "";
+      lines.push(`    đầu ra: ${firstLine.slice(0, 120)}`);
+    }
+  }
+  lines.push("");
+  lines.push(`--- Nhật ký gần nhất (${report.recentJournal.length} sự kiện) ---`);
+  for (const entry of report.recentJournal) {
+    lines.push(`${entry.at}  ${entry.event}  ${entry.message}`);
+  }
+  out(`${lines.join("\n")}\n`);
+  return 0;
+}
