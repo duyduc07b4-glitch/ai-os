@@ -44,7 +44,13 @@ function extractDataDir(argv: string[]): { dataDir: string; rest: string[] } {
 
 /** Hình dạng file config.json: các trường cổng chính sách + mục agentWorker + token dashboard. */
 interface OsConfigFile extends Partial<PolicyConfig> {
-  agentWorker?: { command?: unknown; args?: unknown };
+  agentWorker?: {
+    command?: unknown;
+    args?: unknown;
+    envPassthrough?: unknown;
+  };
+  /** Công tắc mạng RIÊNG cho việc agent (mặc định false) — xem LoadedConfig.agentAllowNetwork. */
+  agentAllowNetwork?: unknown;
   dashboardToken?: unknown;
 }
 
@@ -52,6 +58,14 @@ interface LoadedConfig {
   policy: PolicyConfig;
   /** Cấu hình lệnh agent ngoài; null = chưa cấu hình (việc agent sẽ failed rõ lý do). */
   agentWorker: AgentWorkerConfig | null;
+  /**
+   * Công tắc MẠNG riêng cho việc agent (trường "agentAllowNetwork"
+   * trong config.json, mặc định false): true = hộp của việc agent
+   * được dùng mạng (để agent gọi API) — ghi chú cách ly của từng
+   * lần chạy nói nổi bật chuyện này; việc shell không bao giờ được
+   * hưởng. Chỉ có tác dụng khi agentWorker đã cấu hình.
+   */
+  agentAllowNetwork: boolean;
   /**
    * Token xác thực của bảng điều khiển web lấy từ trường "dashboardToken"
    * trong config.json; null = file không có. Biến môi trường
@@ -71,6 +85,7 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
     return {
       policy: defaultPolicyConfig,
       agentWorker: null,
+      agentAllowNetwork: false,
       dashboardToken: null,
     };
   }
@@ -83,12 +98,49 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
     );
   }
   const parsed = parsedRaw as OsConfigFile;
-  const { agentWorker, dashboardToken: rawDashboardToken, ...policyOverrides } =
-    parsed;
+  const {
+    agentWorker,
+    agentAllowNetwork: rawAgentAllowNetwork,
+    dashboardToken: rawDashboardToken,
+    ...policyOverrides
+  } = parsed;
   const dashboardToken =
     typeof rawDashboardToken === "string" && rawDashboardToken.length > 0
       ? rawDashboardToken
       : null;
+  // Công tắc mạng cho việc agent phải là boolean tường minh — giá
+  // trị lạ (chuỗi "true", số 1...) là lỗi cấu hình dừng ngay, vì
+  // đây là công tắc AN TOÀN: hiểu nhầm mặc định của nó là mở một
+  // hàng rào mà chủ không hề quyết.
+  if (
+    rawAgentAllowNetwork !== undefined &&
+    typeof rawAgentAllowNetwork !== "boolean"
+  ) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "agentAllowNetwork" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(rawAgentAllowNetwork)}. Sửa file rồi chạy lại.`,
+    );
+  }
+  const agentAllowNetwork = rawAgentAllowNetwork === true;
+  // envPassthrough của agentWorker: danh sách TÊN biến môi trường
+  // chủ cho phép truyền xuống việc agent. Tên biến sai dạng (rỗng,
+  // chứa ký tự lạ) là lỗi cấu hình dừng ngay — một tên biến gõ sai
+  // sẽ âm thầm không truyền được khoá và agent lỗi khó hiểu.
+  let envPassthrough: string[] = [];
+  if (agentWorker && agentWorker.envPassthrough !== undefined) {
+    if (
+      !Array.isArray(agentWorker.envPassthrough) ||
+      agentWorker.envPassthrough.some(
+        (name) =>
+          typeof name !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name),
+      )
+    ) {
+      throw new ConfigFileError(
+        `File cấu hình ${configPath}: trường "agentWorker.envPassthrough" phải là một mảng tên biến môi trường hợp lệ (chữ/số/gạch dưới, không bắt đầu bằng số) — giá trị hiện tại: ${JSON.stringify(agentWorker.envPassthrough)}. Sửa file rồi chạy lại.`,
+      );
+    }
+    envPassthrough = agentWorker.envPassthrough as string[];
+  }
   const agentConfig: AgentWorkerConfig | null =
     agentWorker && typeof agentWorker.command === "string"
       ? {
@@ -98,6 +150,7 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
                 (arg): arg is string => typeof arg === "string",
               )
             : [],
+          ...(envPassthrough.length > 0 ? { envPassthrough } : {}),
         }
       : null;
   const policy: PolicyConfig = { ...defaultPolicyConfig, ...policyOverrides };
@@ -131,6 +184,7 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
   return {
     policy,
     agentWorker: agentConfig,
+    agentAllowNetwork,
     dashboardToken,
   };
 }
@@ -254,6 +308,9 @@ const kernel = new Kernel({
             environment: workerEnvironment,
             memoryLimitMb: config.workerMemoryLimitMb,
             backend: sandboxBackend,
+            // Công tắc mạng RIÊNG của việc agent (mặc định tắt) —
+            // chỉ worker này nhận, worker shell không có.
+            allowNetwork: loaded.agentAllowNetwork,
           }),
         }
       : {}),
