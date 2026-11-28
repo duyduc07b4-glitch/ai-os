@@ -132,11 +132,23 @@ private directory (the git-worktree pattern, as in Orca: one copy
 per job, so parallel jobs on the same source never collide). The
 source is never written by the job. When a run ends — done or
 failed — the OS records a **change manifest** against the source
-(added / modified / deleted files with SHA-256; read it with
-`artifacts <jobId>`) and deletes the copy; every retry starts from
-a fresh copy. The OS **never merges back automatically** — the
-manifest is the merge candidate, and applying it to the source is
-the operator's decision. Copies are capped at 200 MB of file
+(added / modified / deleted files with SHA-256 on both sides;
+read it with `artifacts <jobId>`), snapshots the content of the
+added/modified files into the job's snapshot store, and deletes
+the copy; every retry starts from a fresh copy. The OS **never
+merges on its own** — merging is the operator's explicit
+`apply-worktree <jobId>` command. Before writing anything, the
+merge **verifies the source is still exactly as the job left
+it**: every modified/deleted file must still hash to the
+source-side hash recorded in the manifest, every added file must
+still be absent, and the snapshotted content must still match
+the copy-side hash. Any mismatch is a conflict and **nothing is
+applied** (all-or-nothing); `--dry-run` prints the verified plan
+without touching the source. Files over the 100 MB hash
+threshold carry no snapshot, so they are reported as not
+mergeable instead of being merged blind. A successful merge is
+marked on the job record (a second merge is refused) and logged
+as `job.worktree.applied`. Copies are capped at 200 MB of file
 content (a larger source fails the job clearly before it runs),
 and system directories, the OS data directory itself and the
 user's home directory are rejected as sources:
@@ -145,7 +157,9 @@ user's home directory are rejected as sources:
 node dist/main.js add --title "Refactor the docs" --kind shell \
   --cmd "sed -i 's/old/new/' README.md" --worktree ~/projects/my-app
 node dist/main.js run --cycles 1
-node dist/main.js artifacts <jobId>   # the change manifest: what the copy changed
+node dist/main.js artifacts <jobId>            # the change manifest: what the copy changed
+node dist/main.js apply-worktree <jobId> --dry-run   # verified merge plan, source untouched
+node dist/main.js apply-worktree <jobId>             # merge it back into the source
 ```
 
 ## CLI reference
@@ -156,10 +170,11 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 
 | Command | What it does |
 |---------|--------------|
-| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges back automatically). |
+| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges on its own — see `apply-worktree`). |
 | `add --title <t> --kind agent --prompt <p>` | Enqueue an agent job (same options); the prompt goes over stdin to the configured external agent command. |
 | `list` | List all jobs and their states (done jobs include their artifact count). |
 | `artifacts <jobId>` | List a done job's output files: name, full path, size, SHA-256, mtime. Files over 100 MB are listed without a hash. For a **worktree job**, also prints the change manifest of the latest run against its source directory (added / modified / deleted with the copy-side SHA-256; files over the hash threshold are compared by size only) — printed even when the job failed, because the manifest is the basis for the operator's merge-or-discard decision. |
+| `apply-worktree <jobId> [--dry-run]` | Merge a worktree job's latest change manifest back into its source directory — operator-invoked only, the OS never merges on its own. First **verifies the source is untouched since the run**: modified/deleted files must still match the source-side SHA-256 recorded in the manifest (symlinks: the recorded target), added files must still be absent, and the content to write (snapshotted when the manifest was computed) must still match the copy-side hash. Any conflict or unverifiable entry **aborts the whole merge — nothing is written** — and is listed with its reason. Files over the 100 MB hash threshold have no content snapshot and are reported as not mergeable. Manifests recorded before this feature lack source-side hashes and are refused by default. On success the job record is marked as applied (a second merge is refused) and a `job.worktree.applied` journal event records the counts. `--dry-run` prints the verified plan only. |
 | `run [--cycles <n>]` | Run n heartbeat cycles (default 1). |
 | `serve [--interval <s>] [--max-cycles <n>]` | Daemon mode: heartbeat loops, picking up jobs enqueued mid-run; ends at the cycle cap (default 0 = unlimited) or the moment STOP engages. |
 | `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. |
@@ -183,7 +198,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 303 tests
+npm run check   # lint + typecheck + dependency rules + 313 tests
 ```
 
 ## Status
@@ -220,6 +235,13 @@ private copy of a source directory (the source is never written),
 and the run's change manifest against the source is recorded on
 the job for the operator's merge-or-discard decision; the copy is
 deleted afterwards and nothing is ever merged back automatically.
+Newest: the operator-invoked **merge-back command**
+(`apply-worktree <jobId> [--dry-run]`) — it applies the manifest
+to the source only after verifying the source still matches the
+source-side hashes recorded in the manifest (any conflict aborts
+the whole merge, nothing is written), writes the content that was
+snapshotted when the manifest was computed, marks the job as
+applied, and logs `job.worktree.applied`.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 and the remaining pieces of full-container worker isolation (cgroups

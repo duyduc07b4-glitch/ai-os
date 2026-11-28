@@ -150,10 +150,27 @@ chuyển sang `failed`, chu kỳ vẫn đi tiếp.
   phía bản sao, cùng bộ băm đọc-theo-luồng và cùng ngưỡng băm
   100MB như kiểm kê sản phẩm; file quá ngưỡng chỉ so bằng kích
   thước), lưu vào hồ sơ việc, ghi sự kiện riêng
-  `job.worktree.diff`, rồi **dọn bản sao** — chỉ giữ bảng kê. OS
-  **không bao giờ tự gộp về nguồn**: bảng kê là "kết quả để gộp"
-  cho người vận hành xem (lệnh `artifacts <jobId>`) rồi tự quyết;
-  gộp tự động để ngỏ cho cải tiến sau. Mỗi lần thử một bản sao
+  `job.worktree.diff`, **chụp nội dung** các tệp thêm/sửa vào khu
+  bản chụp của việc (`<gốc hộp cát>/.worktree-snapshots/<tên
+  việc>/` — chỉ tệp không vượt ngưỡng băm 100MB; tệp quá ngưỡng
+  không có nội dung để chụp), rồi **dọn bản sao** — giữ bảng kê +
+  bản chụp. Bảng kê còn ghi căn cứ PHÍA NGUỒN tại thời điểm tính
+  kê (băm nội dung nguồn của tệp sửa/xoá, đích liên kết phía
+  nguồn) làm mốc kiểm chứng cho lệnh gộp. OS **không bao giờ tự
+  gộp về nguồn**: gộp chỉ xảy ra khi người vận hành gọi đích danh
+  lệnh `apply-worktree <jobId>` (cổng `WorktreeApplier`, cài đặt
+  `FileWorktreeApplier` cùng file) — trước khi ghi, bộ gộp kiểm
+  chứng nguồn còn nguyên trạng (mỗi tệp sửa/xoá khớp băm/đích
+  phía nguồn trong bảng kê; tệp thêm chưa xuất hiện ở nguồn; nội
+  dung bản chụp khớp băm phía bản sao; đường dẫn không tràn khỏi
+  cây nguồn, không xuyên thư mục cha là liên kết mềm); một dòng
+  lệch là dừng toàn bộ, **không gộp gì cả** (all-or-nothing, sự
+  kiện `job.worktree.apply.refused`); bảng kê của bản cũ thiếu
+  băm phía nguồn thì bị từ chối mặc định vì không kiểm chứng
+  được. Gộp thành công được đánh dấu vào hồ sơ việc
+  (`worktreeAppliedAt` — gộp lần hai bị từ chối) và ghi sự kiện
+  `job.worktree.applied` kèm số tệp đã gộp; `--dry-run` chỉ in
+  kế hoạch đã kiểm chứng. Mỗi lần thử một bản sao
   **sạch từ nguồn** (bản sao cũ cùng tên bị xoá trước khi chép
   lại) — lần thử lại không mang rác lần trước. Hàng rào nguồn:
   domain chặn từ cổng nạp (đường dẫn phải tuyệt đối; cấm `/`,
@@ -430,10 +447,13 @@ chạy làm trong một bản sao riêng của thư mục nguồn — nguồn kh
 bao giờ bị ghi; bảng kê thay đổi thêm/sửa/xoá kèm SHA-256 được
 tính khi lần chạy kết thúc kể cả khi failed, lưu vào hồ sơ việc +
 sự kiện `job.worktree.diff`, xem bằng lệnh `artifacts`; bản sao
-bị dọn sau khi tính kê, mỗi lần thử lại là một bản sao sạch; trần
+bị dọn sau khi tính kê, nội dung tệp thêm/sửa được chụp lại cho
+lệnh gộp; mỗi lần thử lại là một bản sao sạch; trần
 bản sao 200MB và hàng rào cấm nguồn hệ thống/thư mục dữ liệu OS/
-thư mục nhà; OS không tự gộp về nguồn). Số test hiện tại:
-**303**, `npm run check` xanh.
+thư mục nhà; OS không tự gộp về nguồn — gộp bằng lệnh
+`apply-worktree` của chủ, có kiểm chứng xung đột all-or-nothing
+trước khi ghi). Số test hiện tại:
+**313**, `npm run check` xanh.
 
 **Còn thiếu (nói thẳng, chưa làm):**
 
@@ -461,8 +481,13 @@ thư mục nhà; OS không tự gộp về nguồn). Số test hiện tại:
   = đã tới hẹn) — các lần hẹn bị bỏ lỡ trong lúc máy ngủ không được
   chạy bù từng lần.
 - **Nhiều hàng đợi** — hiện mọi việc chung một hàng đợi duy nhất.
-- **Gộp worktree về nguồn** — việc worktree mới dừng ở bảng kê
-  thay đổi cho người vận hành tự quyết; chưa có lệnh gộp (áp bảng
-  kê về thư mục nguồn) — cố ý để sau, vì gộp là thao tác ghi vào
-  thư mục thật của người dùng và cần một thiết kế duyệt riêng,
-  không làm vội cùng lúc với cơ chế bản sao.
+- **Giới hạn của lệnh gộp worktree** — lệnh `apply-worktree` đã
+  có (xem mục worktree ở cơ quan 2), nhưng cố ý còn hẹp: gộp là
+  **all-or-nothing theo cả bảng kê** — chưa có gộp chọn lọc từng
+  tệp; tệp **quá ngưỡng băm 100MB không gộp được** (không băm,
+  không bản chụp nội dung — lệnh báo rõ thay vì gộp mù); thư mục
+  ở nguồn bị rỗng sau khi xoá tệp theo kê **không được dọn**
+  theo (bảng kê là bảng kê tệp, không phải bảng kê thư mục);
+  và việc gộp dựa trên kiểm chứng băm tại thời điểm gọi lệnh —
+  không có khoá (lock) chống một tiến trình khác sửa nguồn đúng
+  giữa lúc đang ghi.

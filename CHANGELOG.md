@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Operator-invoked worktree merge-back** (`apply-worktree
+  <jobId> [--dry-run]`): the merge command the worktree feature
+  deliberately left open. The change manifest now also records
+  the **source-side** SHA-256 (and symlink target) of every
+  modified/deleted entry at diff time, and the kernel snapshots
+  the **content** of added/modified files into the job's snapshot
+  store (`.worktree-snapshots/<job>` under the sandbox root)
+  before the copy is deleted — content is captured only for
+  files under the existing 100 MB hash threshold; oversized
+  files have no snapshot and are reported as **not mergeable**
+  rather than merged blind. `apply-worktree` first builds a
+  verified plan: every modified/deleted entry must still match
+  its recorded source-side hash (deleted oversized files are
+  verified by size only), every added entry must still be absent
+  from the source, paths must resolve inside the source tree
+  without crossing a symlinked parent, and the snapshot content
+  must still match the recorded copy-side hash. **Any conflict
+  or unverifiable entry aborts the whole merge — nothing is
+  written** (all-or-nothing) — and is listed with its reason;
+  manifests written before this feature lack source-side hashes
+  and are refused by default. The apply step re-verifies from
+  scratch before writing (deletions first, then writes, so
+  file↔symlink type changes at one path work), creates missing
+  parent directories, and never writes through a symlink. A
+  successful merge is marked on the job record
+  (`worktreeAppliedAt` — a second merge is refused) and logged
+  as `job.worktree.applied` with the write/symlink/delete
+  counts; a refused merge logs `job.worktree.apply.refused`.
+  `--dry-run` prints the verified plan and touches nothing.
+  Old queue files load the new fields (`worktreeAppliedAt`, and
+  the new per-change source-side fields) as `null`. Test count
+  303 → 313, including a full round trip (run → snapshot →
+  dry-run → merge → source matches, hash-verified), conflict
+  aborts leaving the source byte-identical, double-merge
+  refusal, oversized entries reported unmergeable, legacy
+  manifests refused, path-escape refusal, and journal hash-chain
+  verification after a real merge.
+
 - **Worktree directory isolation for jobs** (`add --worktree
   <source-dir>`, modelled on Orca's per-agent git worktrees): a job
   with a worktree source no longer runs in its empty private
@@ -30,10 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   logs it as a dedicated `job.worktree.diff` journal event, and
   then **deletes the copy** — only the manifest is kept. The
   manifest is shown by the existing `artifacts <jobId>` command
-  and summarised in `list`. **The OS never merges back**: the
-  operator reads the manifest and decides what to apply to the
-  source; automatic merge-back is deliberately left for a later
-  improvement. Every attempt gets a **fresh copy from the source**
+  and summarised in `list`. **The OS never merges back on its
+  own**: the operator reads the manifest and decides; the
+  operator-invoked merge command itself arrived as the next
+  improvement (see the `apply-worktree` entry above). Every attempt gets a **fresh copy from the source**
   (a stale copy at the same path is wiped first), so a retry never
   inherits the previous attempt's changes. Safety fences: the
   source path is validated at enqueue time (absolute path
