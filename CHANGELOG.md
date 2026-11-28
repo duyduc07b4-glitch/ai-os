@@ -9,6 +9,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Real-AI wiring for agent jobs, with a trust gate** (see the
+  rewritten "Agent workers" section in the README). (1) *Flexible
+  prompt contract*: a configured agent arg containing the
+  placeholder `"{prompt}"` receives the job's prompt inside the
+  argv array (never through a shell; stdin is then closed empty);
+  without a placeholder the prompt still goes over stdin — old
+  configs behave exactly as before. (2) *Bundled HTTP adapter*
+  `adapters/openai-agent.mjs` (plain Node, no dependencies): an
+  agent command that talks to any OpenAI-compatible chat endpoint.
+  Its API key is read **only** from an environment variable (named
+  by `--key-env`, default `AIOS_AGENT_API_KEY`) — never from
+  `config.json` or the command line — and every message it prints
+  is scrubbed of the key value. (3) *Selected env passthrough*:
+  `agentWorker.envPassthrough` lists env var names the owner
+  allows from the OS process env into agent jobs — the single
+  explicit exception to the environment gate's secret scrubbing,
+  agent jobs only. (4) *Per-agent network switch*
+  `"agentAllowNetwork"` (default `false`): when on, only agent
+  jobs run with network (namespace backend drops the empty
+  network namespace, Docker backend drops `--network none`) and
+  the isolation note journaled for the run states loudly that the
+  network was ON by owner configuration; shell jobs never get
+  this switch. (5) *Trust gate*: every agent run's result now
+  carries the effective command + arguments with secret-looking
+  values masked, and the kernel journals it as a `job.agent`
+  event — the configured agent command is third-party code, the
+  sandbox is the only fence, and the journal now says exactly
+  what ran. Docker launches also pass secret-named env vars to
+  `docker run` by name only (`-e NAME`), so key values no longer
+  appear on the docker command line. Invalid values for the new
+  config fields (non-boolean `agentAllowNetwork`, malformed
+  `envPassthrough` names) are config errors that stop startup
+  with a clear message, per the existing corrupt-config
+  discipline. Verified end-to-end with the built binary against
+  a local fake OpenAI-compatible server (network on: reply
+  becomes the job output, request recorded with the key in the
+  Authorization header, metrics + `job.agent` journaled; network
+  off: the connection fails inside the empty network namespace
+  and the job fails cleanly) and with a fake CLI agent over both
+  the stdin and `{prompt}` paths; a live-key run remains the
+  owner's one step (export the key, run).
+
 - **Pluggable sandbox backends, with a Docker backend**
   (`workerSandbox` in `config.json`: `"namespaces"` default, or
   `"docker"`; see the new `SandboxBackend` port in

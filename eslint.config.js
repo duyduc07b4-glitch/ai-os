@@ -73,4 +73,19 @@ export default tseslint.config(
     files: ["src/infra/scheduler.ts"],
     rules: { "no-restricted-syntax": "off" },
   },
+  {
+    // Bộ chuyển adapters/ là các script Node ĐỘC LẬP đóng vai lệnh
+    // agent bên ngoài (không phải mã của OS) — chúng chạy bằng Node
+    // thuần nên cần globals của Node mà cấu hình mặc định không khai.
+    files: ["adapters/**/*.mjs"],
+    languageOptions: {
+      globals: {
+        process: "readonly",
+        console: "readonly",
+        fetch: "readonly",
+        AbortSignal: "readonly",
+        URL: "readonly",
+      },
+    },
+  },
 );

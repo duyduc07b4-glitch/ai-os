@@ -146,12 +146,70 @@ per-cycle caps, worker timeout, cycle delay) — see
 **Agent workers:** jobs of kind `agent` carry a prompt instead of
 a shell command. Configure an external agent command in the same
 `config.json` — `"agentWorker": { "command": "<cmd>", "args": ["..."] }`
-(any agent CLI; nothing is hard-coded) — and the OS passes the prompt to
-it over stdin, collecting capped output under the same timeout, policy
-gate, and retry rules as every other job:
+(any agent CLI; nothing is hard-coded) — and the OS runs it under the
+same timeout, policy gate, retry rules and sandbox as every other
+job, collecting capped output:
 
 ```bash
 node dist/main.js add --title "Ask the agent" --kind agent --prompt "Summarize today's factory status"
+```
+
+There are two ways to plug a **real AI** into that command slot:
+
+1. **An agent CLI you already have** (Claude Code, Codex, OpenCode…).
+   How the prompt reaches it depends on the CLI, so the argument
+   contract is flexible: if any configured arg contains the
+   placeholder `"{prompt}"`, the job's prompt is substituted into the
+   argv array at that spot (never through a shell — special
+   characters in the prompt cannot break or inject into the command)
+   and stdin is closed empty; with no placeholder, the args stay
+   untouched and the prompt is delivered over stdin as before.
+2. **The bundled HTTP adapter** (`adapters/openai-agent.mjs`, plain
+   Node, no dependencies) for any OpenAI-compatible chat endpoint —
+   no CLI needed. Point `agentWorker` at it (see the sample config
+   below); it reads the prompt from stdin (or from the `{prompt}`
+   argument), POSTs to the endpoint, and prints the model's reply.
+
+> **Trust warning.** The agent command is *third-party code running
+> inside the sandbox* — the sandbox is the only fence around it.
+> Only configure an agent command you trust. Every agent run is
+> journaled with the exact command and effective arguments that ran
+> (the `job.agent` journal event), with secret-looking values masked.
+> Prefer running on Linux, where the namespace isolation layer
+> (including network isolation) is available.
+
+**API keys** are read *only* from environment variables — never
+from `config.json`, never from the command line. List the variable
+names you allow into agent jobs under `agentWorker.envPassthrough`;
+the OS process's values for exactly those names are passed into the
+agent's (otherwise scrubbed) environment, and their values are
+masked out of the journal. **Networking** for agent jobs is a
+separate opt-in switch, `"agentAllowNetwork": true` (default
+`false`): sandboxes are network-off by default, so an API-calling
+agent needs this switch — when on, *only* agent jobs get network
+(the namespace backend drops the empty network namespace, the
+Docker backend drops `--network none`) and the isolation note in
+the journal states loudly that the network was ON by owner
+configuration. Shell jobs never get this switch. Running with a
+real key is then one step — export the key in the shell that starts
+ai-os:
+
+```bash
+export AIOS_AGENT_API_KEY=<your key>   # your shell only; never in config.json
+node dist/main.js run --cycles 1
+```
+
+Sample `config.json` for the adapter path:
+
+```json
+{
+  "agentAllowNetwork": true,
+  "agentWorker": {
+    "command": "node",
+    "args": ["adapters/openai-agent.mjs", "--url", "https://api.openai.com/v1/chat/completions", "--model", "<model>"],
+    "envPassthrough": ["AIOS_AGENT_API_KEY"]
+  }
+}
 ```
 
 **Worktree jobs:** `add --worktree <source-dir>` makes a job work
@@ -199,7 +257,7 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 | Command | What it does |
 |---------|--------------|
 | `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges on its own — see `apply-worktree`). |
-| `add --title <t> --kind agent --prompt <p>` | Enqueue an agent job (same options); the prompt goes over stdin to the configured external agent command. |
+| `add --title <t> --kind agent --prompt <p>` | Enqueue an agent job (same options); the prompt goes over stdin to the configured external agent command — or into its argv at the `"{prompt}"` placeholder if the configured args contain one. |
 | `list` | List all jobs and their states (done jobs include their artifact count). |
 | `artifacts <jobId>` | List a done job's output files: name, full path, size, SHA-256, mtime. Files over 100 MB are listed without a hash. For a **worktree job**, also prints the change manifest of the latest run against its source directory (added / modified / deleted with the copy-side SHA-256; files over the hash threshold are compared by size only) — printed even when the job failed, because the manifest is the basis for the operator's merge-or-discard decision. |
 | `apply-worktree <jobId> [--dry-run]` | Merge a worktree job's latest change manifest back into its source directory — operator-invoked only, the OS never merges on its own. First **verifies the source is untouched since the run**: modified/deleted files must still match the source-side SHA-256 recorded in the manifest (symlinks: the recorded target), added files must still be absent, and the content to write (snapshotted when the manifest was computed) must still match the copy-side hash. Any conflict or unverifiable entry **aborts the whole merge — nothing is written** — and is listed with its reason. Files over the 100 MB hash threshold have no content snapshot and are reported as not mergeable. Manifests recorded before this feature lack source-side hashes and are refused by default. On success the job record is marked as applied (a second merge is refused) and a `job.worktree.applied` journal event records the counts. `--dry-run` prints the verified plan only. |
@@ -226,7 +284,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 361 tests
+npm run check   # lint + typecheck + dependency rules + 397 tests
 ```
 
 ## Status

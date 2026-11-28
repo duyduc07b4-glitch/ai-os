@@ -56,6 +56,19 @@ chuyển sang `failed`, chu kỳ vẫn đi tiếp.
   thước và trần thời gian như worker shell; mã thoát khác 0 thì việc
   `failed` và nhân áp cơ chế thử lại như thường. `mockAgentWorker.ts`
   là bản giả ghi lại mọi prompt đã nhận để test kiểm chứng.
+  **Cắm AI thật (cải tiến 22):** hợp đồng prompt linh hoạt — tham số
+  cấu hình chứa `"{prompt}"` thì prompt được thay vào mảng argv (không
+  qua shell) thay cho stdin; bộ chuyển đóng gói sẵn
+  `adapters/openai-agent.mjs` (Node thuần) gọi endpoint chat tương
+  thích OpenAI, đọc khoá API *chỉ* từ biến môi trường (tên biến do
+  `agentWorker.envPassthrough` khai — ngoại lệ tường minh duy nhất
+  của cổng gột biến, chỉ cho việc agent); công tắc mạng riêng
+  `agentAllowNetwork` (mặc định tắt) cho hộp agent dùng mạng khi chủ
+  bật, ghi chú cách ly nói nổi bật "MẠNG BẬT theo cấu hình chủ", việc
+  shell không được hưởng; và chốt tin cậy — mọi lần chạy agent được
+  ghi sự kiện `job.agent` với lệnh + tham số hiệu lực đã che giấu giá
+  trị giống bí mật, vì lệnh agent là mã bên thứ ba và hộp cát là hàng
+  rào duy nhất quanh nó.
 - **Trần thời gian riêng từng việc:** ngoài trần mặc định của OS, mỗi
   việc có thể mang trần riêng (`add --timeout <giây>`). Worker bị giết
   đúng ở trần của việc đó; việc chuyển `failed` với lý do ghi rõ "quá
@@ -557,8 +570,17 @@ chạy mỗi việc trong một container dùng-một-lần — mạng tắt, th
 mục việc tại /work, không-root trong hộp, trần bộ nhớ/CPU bằng
 cgroup thật, giết hộp theo tên khi quá trần, tự hạ xuống
 namespace kèm cảnh báo nổi bật khi máy không có Docker — chi
-tiết ở cơ quan 2). Số test hiện tại:
-**361** (cộng 3 test tích hợp Docker thật tự skip khi máy không
+tiết ở cơ quan 2); và **cắm AI thật cho việc agent** (cải tiến
+22: hợp đồng prompt `{prompt}` qua argv hoặc stdin, bộ chuyển
+API HTTP đóng gói sẵn `adapters/openai-agent.mjs` cho endpoint
+tương thích OpenAI với khoá chỉ đọc từ biến môi trường qua
+`envPassthrough`, công tắc mạng riêng `agentAllowNetwork` cho
+hộp agent kèm ghi chú nhật ký nói rõ khi mạng BẬT, và sự kiện
+`job.agent` ghi lệnh agent đã chạy với bí mật đã che giấu — chi
+tiết ở cơ quan 2; kiểm chứng trọn đường bằng bản build thật với
+máy chủ API giả lập cục bộ và CLI agent giả ở cả hai đường
+prompt, chạy bằng khoá thật là bước một lệnh của chủ). Số test hiện tại:
+**397** (cộng 3 test tích hợp Docker thật tự skip khi máy không
 có Docker), `npm run check` xanh.
 
 **Còn thiếu (nói thẳng, chưa làm):**
