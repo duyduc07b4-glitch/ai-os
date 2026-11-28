@@ -2,10 +2,11 @@
 // File tồn tại = OS dừng nhận việc ngay từ chu kỳ kế tiếp (và việc đang
 // chạy dở không bị giết giữa chừng — nhân chỉ ngừng nhận việc mới).
 // Xoá file = OS hoạt động lại. Đơn giản đến mức chủ nào cũng kiểm chứng được.
-import { access, rm, writeFile } from "node:fs/promises";
-import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+// Lúc bật, file được ghi qua bộ ghi nguyên tử (infra/atomicWrite.ts)
+// như mọi file trạng thái khác — không có chuyện STOP nằm dở dang.
+import { access, rm } from "node:fs/promises";
 import type { StopSignal } from "../domain/ports.js";
+import { writeFileAtomic } from "./atomicWrite.js";
 
 export class FileStopSignal implements StopSignal {
   constructor(private readonly stopPath: string) {}
@@ -20,8 +21,7 @@ export class FileStopSignal implements StopSignal {
   }
 
   async engage(atIso: string): Promise<void> {
-    await mkdir(dirname(this.stopPath), { recursive: true });
-    await writeFile(this.stopPath, `STOP engaged at ${atIso}\n`, "utf8");
+    await writeFileAtomic(this.stopPath, `STOP engaged at ${atIso}\n`);
   }
 
   async release(): Promise<void> {
