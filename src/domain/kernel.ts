@@ -24,6 +24,8 @@ import type {
   StopSignal,
   WorkerResult,
   WorkerRunner,
+  WorktreeApplier,
+  WorktreeApplyEntry,
   WorktreeInventory,
 } from "./ports.js";
 import { evaluateJob, planCycle, type PolicyConfig } from "./policy.js";
@@ -57,6 +59,15 @@ export interface KernelDeps {
    * lắp bộ này cùng gốc hộp cát với cổng môi trường.
    */
   worktreeInventory?: WorktreeInventory;
+  /**
+   * Bộ GỘP WORKTREE VỀ NGUỒN (tuỳ chọn): khi được lắp, chủ gọi được
+   * lệnh gộp (Kernel.applyWorktree — qua CLI là `apply-worktree`) để
+   * đưa bảng kê của lần chạy gần nhất về thư mục nguồn, sau kiểm
+   * chứng xung đột all-or-nothing. Nhân KHÔNG BAO GIỜ tự gọi bộ này
+   * trong chu kỳ chạy — gộp là quyết định của chủ, không phải của
+   * nhịp heartbeat. Không lắp thì lệnh gộp từ chối rõ ràng.
+   */
+  worktreeApplier?: WorktreeApplier;
   clock: Clock;
   idGen: IdGen;
   sleeper: Sleeper;
@@ -134,6 +145,24 @@ export interface EnqueueInput {
    * đường dẫn + gốc cấm do createJob kiểm (domain/job.ts).
    */
   worktreeSource?: string;
+}
+
+/** Kết quả một lần gọi gộp worktree (Kernel.applyWorktree) — nguyên liệu để CLI in kế hoạch/kết quả. */
+export interface WorktreeApplyOutcome {
+  /** Hồ sơ việc sau khi gộp (đã có worktreeAppliedAt khi applied = true); khi chưa gộp là hồ sơ như lúc gọi. */
+  job: Job;
+  /** true = lần gọi này chỉ xem kế hoạch (--dry-run), không đụng vào nguồn. */
+  dryRun: boolean;
+  /** Kế hoạch kiểm chứng từng dòng bảng kê (sẵn sàng / xung đột / không gộp được + lý do). */
+  entries: WorktreeApplyEntry[];
+  /** true = đã thật sự ghi về nguồn. */
+  applied: boolean;
+  /** Số tệp thường đã ghi về nguồn (0 khi chưa gộp). */
+  written: number;
+  /** Số liên kết mềm đã tạo ở nguồn (0 khi chưa gộp). */
+  symlinks: number;
+  /** Số mục đã xoá khỏi nguồn (0 khi chưa gộp). */
+  deleted: number;
 }
 
 export interface CycleSummary {
@@ -378,6 +407,112 @@ export class Kernel {
     return requeued;
   }
 
+  /**
+   * GỘP bảng kê worktree của lần chạy gần nhất về thư mục nguồn —
+   * lệnh của CHỦ (qua CLI `apply-worktree`), nhân không bao giờ tự
+   * gọi trong chu kỳ chạy. Trình tự: kiểm các điều kiện ở hồ sơ
+   * việc (việc tồn tại, là việc worktree, không đang chạy, đã có
+   * bảng kê, bảng kê chưa từng được gộp) → nhờ bộ gộp lập KẾ HOẠCH
+   * kiểm chứng (mỗi dòng: sẵn sàng / xung đột / không gộp được) →
+   * dry-run thì trả kế hoạch nguyên vẹn, không đụng nguồn; có bất
+   * kỳ dòng nào bị chặn thì KHÔNG gộp gì cả (all-or-nothing), ghi
+   * sự kiện job.worktree.apply.refused và trả kết quả chưa gộp;
+   * mọi dòng đều sẵn sàng thì bộ gộp tự kiểm chứng lại rồi ghi,
+   * nhân đánh dấu hồ sơ (worktreeAppliedAt) + ghi sự kiện
+   * job.worktree.applied kèm số tệp đã gộp. Điều kiện hồ sơ không
+   * đạt thì ném lỗi rõ lý do như cancelJob/requeueJob.
+   */
+  async applyWorktree(
+    id: string,
+    options: { dryRun: boolean },
+  ): Promise<WorktreeApplyOutcome> {
+    const jobs = await this.deps.store.load();
+    const job = jobs.find((candidate) => candidate.id === id);
+    if (!job) {
+      throw new Error(
+        `Không gộp được: việc ${id} không tồn tại trong hàng đợi.`,
+      );
+    }
+    if (job.worktreeSource === null) {
+      throw new Error(
+        `Không gộp được việc "${job.title}": đây không phải việc worktree (không có thư mục nguồn) — chỉ việc --worktree mới có bảng kê để gộp.`,
+      );
+    }
+    if (job.status === "running") {
+      throw new Error(
+        `Không gộp được việc "${job.title}": việc đang chạy — bảng kê hiện tại thuộc về lần chạy trước, chờ lần chạy này xong rồi gộp bảng kê mới.`,
+      );
+    }
+    if (job.worktreeChanges.length === 0) {
+      throw new Error(
+        `Không gộp được việc "${job.title}": chưa có bảng kê thay đổi nào (việc chưa chạy, hoặc lần chạy gần nhất không đổi gì so với nguồn) — không có gì để gộp.`,
+      );
+    }
+    if (job.worktreeAppliedAt !== null) {
+      throw new Error(
+        `Không gộp được việc "${job.title}": bảng kê của lần chạy gần nhất ĐÃ được gộp về nguồn lúc ${job.worktreeAppliedAt} — không gộp lần hai. Muốn gộp tiếp thì chạy lại việc để có bảng kê mới.`,
+      );
+    }
+    const applier = this.deps.worktreeApplier;
+    if (!applier) {
+      throw new Error(
+        "Không gộp được: bộ gộp worktree chưa được lắp ở điểm lắp ráp — lệnh apply-worktree không khả dụng trong cấu hình chạy này.",
+      );
+    }
+    const entries = await applier.plan(job);
+    const blockers = entries.filter((entry) => entry.status !== "ready");
+    if (options.dryRun) {
+      return {
+        job,
+        dryRun: true,
+        entries,
+        applied: false,
+        written: 0,
+        symlinks: 0,
+        deleted: 0,
+      };
+    }
+    if (blockers.length > 0) {
+      await this.log(
+        "job.worktree.apply.refused",
+        job.id,
+        `Chủ gọi gộp worktree cho việc "${job.title}" nhưng ${blockers.length}/${entries.length} dòng bị chặn — KHÔNG gộp gì cả (all-or-nothing): ${blockers
+          .map(
+            (entry) =>
+              `${entry.change.path} (${entry.reason ?? entry.status})`,
+          )
+          .join("; ")}`,
+      );
+      return {
+        job,
+        dryRun: false,
+        entries,
+        applied: false,
+        written: 0,
+        symlinks: 0,
+        deleted: 0,
+      };
+    }
+    const result = await applier.apply(job);
+    const appliedAt = this.deps.clock.nowIso();
+    const updated: Job = { ...job, worktreeAppliedAt: appliedAt };
+    await this.deps.store.save(replace(jobs, updated));
+    await this.log(
+      "job.worktree.applied",
+      job.id,
+      `Đã gộp bảng kê worktree của việc "${job.title}" về nguồn ${job.worktreeSource}: ${result.written} tệp ghi, ${result.symlinks} liên kết mềm, ${result.deleted} mục xoá (tổng ${entries.length} dòng bảng kê, nguồn đã kiểm chứng nguyên trạng trước khi ghi).`,
+    );
+    return {
+      job: updated,
+      dryRun: false,
+      entries,
+      applied: true,
+      written: result.written,
+      symlinks: result.symlinks,
+      deleted: result.deleted,
+    };
+  }
+
   async status(): Promise<KernelStatus> {
     const jobs = await this.deps.store.load();
     return {
@@ -418,8 +553,10 @@ export class Kernel {
    *    được tính BẢNG KÊ THAY ĐỔI của bản sao so với nguồn ngay khi
    *    lần chạy kết thúc — cả "done" lẫn "failed" — nếu bộ sổ sách
    *    worktree được lắp: bảng kê lưu vào hồ sơ việc (sự kiện
-   *    job.worktree.diff), bản sao bị dọn ngay sau đó, và OS KHÔNG
-   *    bao giờ tự ghi đè về thư mục nguồn. Việc ĐỊNH KỲ
+   *    job.worktree.diff), nội dung các tệp thêm/sửa được chụp vào
+   *    khu bản chụp của việc, bản sao bị dọn ngay sau đó, và OS
+   *    KHÔNG bao giờ tự ghi đè về thư mục nguồn — gộp chỉ xảy ra
+   *    khi chủ gọi applyWorktree (lệnh apply-worktree). Việc ĐỊNH KỲ
    *    "done" được xếp lịch lại (sự kiện job.rescheduled, hẹn kế tiếp =
    *    lúc hoàn thành + khoảng lặp); việc định kỳ "failed" hết lượt thử
    *    lại thì dừng hẳn ở "failed" (sự kiện job.reschedule.skipped).
@@ -601,7 +738,18 @@ export class Kernel {
         const inventory = this.deps.worktreeInventory;
         try {
           const changes = await inventory.diff(planned, planned.attempts);
-          finished = { ...finished, worktreeChanges: changes };
+          // Chụp NỘI DUNG các tệp thêm/sửa vào khu bản chụp của
+          // việc NGAY khi bảng kê vừa tính — bản sao bị dọn ở
+          // finally ngay sau đây, mà lệnh gộp (apply-worktree, chủ
+          // gọi lúc khác) vẫn cần nội dung để ghi về nguồn. Dấu
+          // "đã gộp" của bảng kê cũ bị đặt lại null: bảng kê mới
+          // là một kết quả chưa gộp.
+          await inventory.capture(planned, planned.attempts, changes);
+          finished = {
+            ...finished,
+            worktreeChanges: changes,
+            worktreeAppliedAt: null,
+          };
           jobs = replace(jobs, finished);
           await this.deps.store.save(jobs);
           const added = changes.filter((c) => c.kind === "added").length;
@@ -617,7 +765,7 @@ export class Kernel {
             "job.worktree.diff",
             planned.id,
             changes.length > 0
-              ? `Bảng kê worktree của việc "${planned.title}" so với nguồn ${planned.worktreeSource}: ${added} tệp thêm, ${modified} tệp sửa, ${deleted} tệp xoá${preview ? ` (${preview}${changes.length > 5 ? ", …" : ""})` : ""}. OS không tự gộp về nguồn — chủ xem bằng lệnh artifacts rồi quyết.`
+              ? `Bảng kê worktree của việc "${planned.title}" so với nguồn ${planned.worktreeSource}: ${added} tệp thêm, ${modified} tệp sửa, ${deleted} tệp xoá${preview ? ` (${preview}${changes.length > 5 ? ", …" : ""})` : ""}. OS không tự gộp về nguồn — chủ xem bằng lệnh artifacts, gộp bằng lệnh apply-worktree khi quyết.`
               : `Bảng kê worktree của việc "${planned.title}": không có thay đổi nào so với nguồn ${planned.worktreeSource} được ghi nhận — không có gì để gộp.`,
           );
         } catch (err) {

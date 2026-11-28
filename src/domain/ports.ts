@@ -191,10 +191,11 @@ export interface ArtifactInventory {
 
 /**
  * Bộ sổ sách WORKTREE: tính BẢNG KÊ THAY ĐỔI của bản sao worktree của
- * một lần chạy so với thư mục nguồn, và dọn bản sao. Nhân gọi hai việc
+ * một lần chạy so với thư mục nguồn, chụp nội dung các tệp thêm/sửa
+ * vào khu bản chụp của việc, và dọn bản sao. Nhân gọi các việc
  * này NGAY khi một lần chạy của việc worktree kết thúc — bất kể
  * "done" hay "failed" (việc hỏng vẫn phải có bảng kê để xem nó đã
- * đổi gì) — rồi mới dọn. Bản sao tự nó do cổng môi trường (infra)
+ * đổi gì) — theo thứ tự diff → capture → cleanup. Bản sao tự nó do cổng môi trường (infra)
  * tạo lúc worker bắt đầu chạy; cổng này chỉ lo phần sổ sách sau chạy
  * và việc dọn, theo đúng vị trí của bộ kiểm kê sản phẩm đầu ra.
  * `attempt` là số lần đã thử LẠI của việc ở lần chạy vừa xong (0 =
@@ -208,8 +209,80 @@ export interface WorktreeInventory {
    * hoặc bản sao đã bị dọn) thì trả danh sách rỗng, không lỗi.
    */
   diff(job: Job, attempt: number): Promise<WorktreeChange[]>;
+  /**
+   * Chụp NỘI DUNG của các tệp "added"/"modified" trong bảng kê vào
+   * KHU BẢN CHỤP của việc — nhân gọi NGAY sau diff và TRƯỚC cleanup,
+   * vì bản sao bị dọn ngay sau đó mà lệnh gộp về sau vẫn cần nội
+   * dung để ghi về nguồn. Chỉ chụp file thường KHÔNG vượt ngưỡng
+   * băm (đúng các dòng có sha256): tệp quá ngưỡng không có nội dung
+   * để chụp — lệnh gộp sẽ báo rõ tệp đó không gộp được; liên kết
+   * mềm không cần chụp (đích đã ghi ngay trong dòng bảng kê). Bản
+   * chụp của lần chạy trước bị thay trọn bởi lần chạy này, khớp
+   * với việc hồ sơ việc chỉ giữ bảng kê của lần gần nhất.
+   */
+  capture(
+    job: Job,
+    attempt: number,
+    changes: WorktreeChange[],
+  ): Promise<void>;
   /** Dọn bản sao của lần chạy này; chưa từng có bản sao thì không làm gì. */
   cleanup(job: Job, attempt: number): Promise<void>;
+}
+
+/**
+ * Tình trạng của MỘT dòng bảng kê khi xét gộp về nguồn (kế hoạch gộp
+ * của cổng WorktreeApplier):
+ * - "ready": nguồn còn nguyên trạng ở đường này và nội dung cần ghi
+ *   đã có sẵn (bản chụp / đích liên kết) — gộp được.
+ * - "conflict": nguồn ĐÃ KHÁC so với lúc việc chạy (băm/đích lệch,
+ *   tệp sửa/xoá đã biến mất, tệp thêm đã xuất hiện ở nguồn...) —
+ *   gộp sẽ đè lên thay đổi không phải của việc.
+ * - "unavailable": không gộp được vì thiếu căn cứ/nội dung: bảng kê
+ *   cũ không có băm phía nguồn để kiểm chứng, tệp quá ngưỡng băm
+ *   không có bản chụp nội dung, bản chụp thiếu hoặc lệch băm...
+ * Cả "conflict" lẫn "unavailable" đều CHẶN việc gộp toàn bộ
+ * (all-or-nothing): một dòng không gộp được là không dòng nào được
+ * gộp, nguồn giữ nguyên.
+ */
+export type WorktreeApplyEntryStatus = "ready" | "conflict" | "unavailable";
+
+/** Một dòng của KẾ HOẠCH GỘP: dòng bảng kê + kết luận kiểm chứng kèm lý do khi không "ready". */
+export interface WorktreeApplyEntry {
+  change: WorktreeChange;
+  status: WorktreeApplyEntryStatus;
+  /** Lý do không gộp được (khi status khác "ready"); null khi sẵn sàng. */
+  reason: string | null;
+}
+
+/** Kết quả một lần gộp THẬT (đã ghi xuống nguồn): số mục theo từng loại thao tác. */
+export interface WorktreeApplyResult {
+  /** Số tệp thường đã ghi về nguồn (thêm + sửa). */
+  written: number;
+  /** Số liên kết mềm đã tạo/tạo lại ở nguồn. */
+  symlinks: number;
+  /** Số mục đã xoá khỏi nguồn theo bảng kê. */
+  deleted: number;
+}
+
+/**
+ * Bộ GỘP WORKTREE VỀ NGUỒN — nửa thực thi của lệnh `apply-worktree`
+ * do CHỦ gọi (OS không bao giờ tự gộp). Hai bước tách bạch:
+ * - plan(): KIỂM CHỨNG toàn bộ bảng kê của lần chạy gần nhất so với
+ *   nguồn HIỆN TẠI — mỗi tệp sửa/xoá phải còn nguyên trạng (băm
+ *   phía nguồn trong bảng kê khớp băm hiện tại; liên kết mềm khớp
+ *   đích), mỗi tệp thêm phải chưa xuất hiện ở nguồn, và nội dung
+ *   cần ghi (bản chụp) phải còn đó và khớp băm. Chỉ đọc, không ghi.
+ * - apply(): tự chạy lại đúng kiểm chứng đó rồi mới ghi — bất kỳ
+ *   dòng nào không "ready" là ném lỗi liệt kê các dòng chặn, KHÔNG
+ *   ghi gì cả (all-or-nothing). Ghi gồm: tạo thư mục cha còn thiếu,
+ *   ghi tệp thêm/sửa từ bản chụp, tạo lại liên kết mềm, xoá tệp
+ *   theo kê. Đích gộp là thư mục nguồn trong hồ sơ việc; mọi đường
+ *   dẫn trong bảng kê đều bị kiểm tra nằm TRONG cây nguồn (chống
+ *   tràn đường dẫn từ hồ sơ bị sửa tay).
+ */
+export interface WorktreeApplier {
+  plan(job: Job): Promise<WorktreeApplyEntry[]>;
+  apply(job: Job): Promise<WorktreeApplyResult>;
 }
 
 export interface Clock {

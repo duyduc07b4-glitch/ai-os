@@ -45,7 +45,10 @@ export type WorktreeChangeKind = "added" | "modified" | "deleted";
  * Một dòng trong BẢNG KÊ THAY ĐỔI của bản sao worktree so với thư mục
  * nguồn sau một lần chạy — "kết quả để gộp" của việc worktree: người
  * vận hành xem bảng kê này (lệnh `artifacts <jobId>`) rồi tự quyết
- * gộp hay bỏ; OS KHÔNG BAO GIỜ tự ghi đè về thư mục nguồn.
+ * gộp hay bỏ. OS KHÔNG BAO GIỜ TỰ gộp: việc gộp chỉ xảy ra khi chủ
+ * gọi đích danh lệnh `apply-worktree <jobId>`, sau khi đã kiểm chứng
+ * nguồn còn nguyên trạng so với lúc việc chạy (xem các trường băm
+ * phía nguồn bên dưới và cổng WorktreeApplier ở ports.ts).
  */
 export interface WorktreeChange {
   /** Đường dẫn TƯƠNG ĐỐI trong cây thư mục (dấu tách "/"), ví dụ "src/app.ts". */
@@ -64,6 +67,31 @@ export interface WorktreeChange {
    * KÍCH THƯỚC mà thôi (ghi rõ ở README).
    */
   sha256: string | null;
+  /**
+   * SHA-256 nội dung ở NGUỒN tại thời điểm tính bảng kê — chỉ có với
+   * "modified"/"deleted" là file thường không vượt ngưỡng băm. Đây là
+   * căn cứ để lệnh gộp (apply-worktree) kiểm chứng nguồn CÒN NGUYÊN
+   * TRẠNG so với lúc việc chạy: băm hiện tại của nguồn lệch băm này
+   * là XUNG ĐỘT, gộp bị dừng toàn bộ. "added" (nguồn chưa có tệp),
+   * liên kết mềm và file quá ngưỡng thì null; bảng kê của các bản
+   * ai-os cũ (trước cải tiến 19) cũng null ở các dòng sửa/xoá — lệnh
+   * gộp coi đó là "không kiểm chứng được" và từ chối gộp mặc định.
+   */
+  sourceSha256: string | null;
+  /**
+   * Đích của LIÊN KẾT MỀM ở BẢN SAO — chỉ có với "added"/"modified" là
+   * liên kết mềm: đây là đích lệnh gộp sẽ tạo lại ở nguồn. File thường
+   * và dòng "deleted" thì null (nội dung file thường nằm ở bản chụp —
+   * xem cổng WorktreeInventory.capture).
+   */
+  linkTarget: string | null;
+  /**
+   * Đích của LIÊN KẾT MỀM ở NGUỒN tại thời điểm tính bảng kê — chỉ có
+   * với "modified"/"deleted" là liên kết mềm: căn cứ kiểm chứng xung
+   * đột cho liên kết mềm, tương đương sourceSha256 của file thường.
+   * Các trường hợp còn lại null.
+   */
+  sourceLinkTarget: string | null;
   /** true = file vượt ngưỡng băm nên chỉ so bằng kích thước, không băm. */
   oversized: boolean;
 }
@@ -185,6 +213,15 @@ export interface Job {
    * thúc và bảng kê được tính lại.
    */
   worktreeChanges: WorktreeChange[];
+  /**
+   * Thời điểm (ISO) bảng kê worktree của lần chạy gần nhất ĐÃ ĐƯỢC
+   * GỘP về thư mục nguồn bằng lệnh `apply-worktree` của chủ; null =
+   * chưa gộp (hoặc chưa có bảng kê nào). Nhân đặt lại null mỗi khi
+   * một lần chạy mới kết thúc và bảng kê được tính lại — dấu "đã
+   * gộp" chỉ thuộc về đúng bảng kê hiện tại, và là hàng rào chống
+   * gộp lần hai: apply-worktree từ chối khi trường này đã có.
+   */
+  worktreeAppliedAt: string | null;
   /**
    * Sản phẩm đầu ra đã kiểm kê: nhân điền danh sách này ngay khi việc
    * chuyển sang "done" (kiểm kê thư mục riêng của việc). Việc chưa "done"
@@ -483,6 +520,7 @@ export function createJob(input: NewJobInput): Job {
     dependsOn: [...new Set(input.dependsOn ?? [])],
     worktreeSource,
     worktreeChanges: [],
+    worktreeAppliedAt: null,
     artifacts: [],
     status: "queued",
     createdAt: input.createdAt,
