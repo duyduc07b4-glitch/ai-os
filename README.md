@@ -104,10 +104,37 @@ record CPU/peak-memory as null in the effort ledger rather than
 crediting the thin CLI client's numbers to the job. If Docker
 is selected but unavailable, runs **degrade to the namespace
 backend** and the isolation note says so prominently — the
-journal always records the level that actually ran. The
-backend port's shape (a launch handle plus a box-kill sequence)
-is ready for a future remote microVM backend (E2B/Daytona
-style); none is implemented.
+journal always records the level that actually ran.
+The `"microvm"` backend runs each job in a **single-use
+microVM with its own kernel** — the step past containers,
+following the Docker Sandboxes shape. ai-os ships no
+hypervisor: it writes a per-run **VM spec** (kernel/rootfs
+paths from `workerMicroVmKernelPath` / `workerMicroVmRootfsPath`,
+RAM from the run's memory cap, vCPUs from `workerMicroVmCpus`,
+the job directory shared at `/work` as the only host-shared
+writable area, and network **off in the spec by default** —
+no network device is declared) and hands it to an
+owner-configured **runner command** (`workerMicroVmRunner`,
+a Firecracker-style wrapper) under a two-verb contract
+(`run --spec <file> --name <name>` boots the VM and destroys
+it when the job ends; `kill <name>` destroys it by name —
+the force-kill for timed-out runs, because killing the
+runner does not guarantee the VM is gone). The spec carries
+environment variable **names only**: the runner reads values
+from its own process environment, so secret values appear
+neither in the spec file nor on the runner command line.
+MicroVM runs also record CPU/peak memory as null (the host
+sampler only sees the runner process). If the runner is not
+configured or not answering, runs **degrade loudly down the
+chain** — microVM → Docker → namespaces — with a warning in
+the isolation note at each step. Honest limit: a real run
+needs a KVM host, a real runner and kernel/rootfs images,
+none of which the development machine has — the backend is
+verified end-to-end against a fake runner executable, and
+the real-VM integration tests skip where no runner is
+present. The backend port's shape (a launch handle plus a
+box-kill sequence) remains ready for a future remote
+microVM backend (E2B/Daytona style); none is implemented.
 
 ## Quick start (the demo)
 
@@ -188,7 +215,8 @@ separate opt-in switch, `"agentAllowNetwork": true` (default
 `false`): sandboxes are network-off by default, so an API-calling
 agent needs this switch — when on, *only* agent jobs get network
 (the namespace backend drops the empty network namespace, the
-Docker backend drops `--network none`) and the isolation note in
+Docker backend drops `--network none`, the microVM backend
+declares a network device in the VM spec) and the isolation note in
 the journal states loudly that the network was ON by owner
 configuration. Shell jobs never get this switch. Running with a
 real key is then one step — export the key in the shell that starts
@@ -354,9 +382,17 @@ containers with network off, the job directory mounted at
 memory/CPU caps; timed-out containers are killed by name, and
 selecting Docker on a machine without it degrades to the
 namespace backend with a prominent warning in the isolation
-note (the journal records the level that actually ran). The
-port's shape is ready for a future remote microVM backend;
-none is implemented yet.
+note (the journal records the level that actually ran). A
+third backend (`workerSandbox: "microvm"`) runs each job in
+a **local microVM** with its own kernel via an
+owner-configured Firecracker-style runner command: a per-run
+VM spec (network off in the spec by default, environment
+variable names only — no secret values), timed-out VMs
+destroyed by name, and loud step-by-step degradation
+(microVM → Docker → namespaces) when no runner is usable;
+it is verified against a fake runner executable, as the
+development machine has no KVM or real runner. A *remote*
+microVM backend remains future work.
 Newest (real-AI wiring): agent jobs can now drive a **real AI
 endpoint** through the bundled `adapters/openai-agent.mjs` — a
 zero-dependency command that talks to any OpenAI-compatible chat

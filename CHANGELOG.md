@@ -5,6 +5,63 @@ All notable changes to **ai-os** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **A third sandbox backend: local microVMs** (`workerSandbox:
+  "microvm"` in `config.json`; see the new
+  `src/infra/microvmSandbox.ts`). Following the Docker
+  Sandboxes shape — one disposable machine per run, its own
+  kernel, network policy decided on the host side — a run can
+  now execute inside a single-use **microVM** instead of a
+  container: unlike a container, the job does **not** share
+  the host kernel. ai-os contains no hypervisor: it writes a
+  per-run **VM spec** (JSON: kernel and rootfs paths from the
+  new `workerMicroVmKernelPath` / `workerMicroVmRootfsPath`,
+  RAM taken from the run's `workerMemoryLimitMb`, vCPUs from
+  the new `workerMicroVmCpus`, the job directory as the only
+  host-shared writable area at `/work`, the payload as a raw
+  command line or argv) and hands it to an owner-configured
+  **runner command** (`workerMicroVmRunner` — a
+  Firecracker-style wrapper) under a two-verb contract:
+  `run --spec <file> --name <name>` boots the VM, forwards
+  stdio, exits with the job's exit code and destroys the VM;
+  `kill <name>` destroys it by name — the force-kill sequence
+  for timed-out runs, because killing the runner process does
+  not guarantee the VM is gone. **Network is off in the spec
+  by default** (no network device is declared at all); the
+  only exception is the existing per-agent `agentAllowNetwork`
+  switch, which declares the device, and the run's isolation
+  note then states loudly that the network was ON. Secrets
+  follow the Docker backend's rule from the real-AI wiring:
+  the spec carries environment variable **names only**
+  (`envNames`) — the runner, spawned by the worker with the
+  job's scrubbed env, reads the values from its own process
+  environment, so key values appear neither in the spec file
+  nor on the runner command line. MicroVM runs record
+  CPU/peak memory as null in the effort ledger (the host
+  `/proc` sampler only sees the thin runner process), exactly
+  like Docker runs. Selecting `"microvm"` without a usable
+  runner (not configured, binary not answering its probe, or
+  kernel/rootfs not configured) **degrades loudly down the
+  chain** — microVM → Docker → namespaces — with a prominent
+  warning at the head of the isolation note at each step; the
+  journal records the level that actually ran, and no path
+  runs unsandboxed. All new config keys are optional with
+  safe defaults (the backend stays `"namespaces"`; runner,
+  kernel and rootfs default to empty = unconfigured), so
+  existing data directories and configs behave exactly as
+  before. Honest verification note: the development machine
+  has **no KVM and no real microVM runner**, so the backend
+  is covered by unit tests over the pure spec builder plus
+  end-to-end worker tests against a fake runner executable
+  that emulates the runner contract (boot/run/kill semantics),
+  and real-VM integration tests exist but **skip** where no
+  runner or KVM is present. Test count 397 → 419 passed (+2
+  real-VM integration tests skipped on machines without a
+  runner).
+
 ## [0.3.0] — 2026-11-29
 
 Third release. The calendar catches up with the clock (weekly and
