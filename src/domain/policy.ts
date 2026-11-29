@@ -142,6 +142,17 @@ export interface PolicyConfig {
   workerMicroVmCpus: number;
   /** Nghỉ giữa hai chu kỳ heartbeat (mili-giây); 0 = chạy liền. */
   cycleDelayMs: number;
+  /**
+   * Công tắc BỘ LỌC ĐẦU RA (cải tiến 24 — xem domain/outputFilter.ts):
+   * true (mặc định) = nhân tính bản đầu ra ĐÃ LỌC của mỗi lần chạy và
+   * lưu vào hồ sơ việc ở trường `agentOutput` (bản dành cho việc agent
+   * ở khâu sau đọc làm ngữ cảnh), đồng thời ghi số byte trước/sau lọc
+   * vào sổ công sức của sự kiện kết thúc trong nhật ký. Đầu ra THÔ
+   * trong trường `output` không bao giờ bị đụng tới, tắt hay bật.
+   * false = tắt hẳn: `agentOutput` bằng nguyên `output`, nhật ký
+   * không ghi số byte lọc — hành vi y như trước cải tiến 24.
+   */
+  outputFilter: boolean;
 }
 
 export const defaultPolicyConfig: PolicyConfig = {
@@ -173,6 +184,7 @@ export const defaultPolicyConfig: PolicyConfig = {
   workerMicroVmRootfsPath: "",
   workerMicroVmCpus: 1,
   cycleDelayMs: 0,
+  outputFilter: true,
 };
 
 export type PolicyDecision =

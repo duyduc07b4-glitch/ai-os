@@ -236,6 +236,18 @@ export interface Job {
   finishedAt: string | null;
   exitCode: number | null;
   output: string;
+  /**
+   * Đầu ra ĐÃ LỌC dành cho agent (cải tiến 24 — bộ lọc ở
+   * domain/outputFilter.ts): nhân tính bản này từ đầu ra THÔ của lần
+   * chạy gần nhất ngay khi nó kết thúc, khi công tắc
+   * PolicyConfig.outputFilter bật (mặc định bật) — đây là bản một
+   * việc agent ở khâu sau nên nhận làm ngữ cảnh, thay cho bản thô dài
+   * dòng đốt token. Trường `output` ở trên LUÔN giữ bản thô (cắt 4000
+   * ký tự như trước) — lọc không làm mất dữ liệu. Công tắc tắt, hoặc
+   * bộ lọc không nén được (fail-open / never-longer), thì trường này
+   * BẰNG `output`. Việc chưa từng chạy thì rỗng như `output`.
+   */
+  agentOutput: string;
   blockedReason: string | null;
 }
 
@@ -528,6 +540,7 @@ export function createJob(input: NewJobInput): Job {
     finishedAt: null,
     exitCode: null,
     output: "",
+    agentOutput: "",
     blockedReason: null,
   };
 }

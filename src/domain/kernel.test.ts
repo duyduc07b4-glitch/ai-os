@@ -1692,6 +1692,10 @@ describe("Kernel — sổ công sức (metrics) trên sự kiện kết thúc", 
       signal: null,
       cpuMs: 30,
       peakMemoryBytes: 1_000_000,
+      // Thống kê byte của bộ lọc đầu ra (cải tiến 24, bật mặc định):
+      // đầu ra giả ngắn, không nén được nên hai số bằng nhau.
+      outputBytes: 32,
+      filteredOutputBytes: 32,
     });
     // Các sự kiện khác (không kết thúc lần chạy) không mang sổ:
     const started = journal.entries.find((e) => e.event === "job.started");
@@ -1716,6 +1720,8 @@ describe("Kernel — sổ công sức (metrics) trên sự kiện kết thúc", 
       signal: null,
       cpuMs: 40,
       peakMemoryBytes: 2_000_000,
+      outputBytes: 40,
+      filteredOutputBytes: 40,
     });
   });
 
@@ -1738,6 +1744,8 @@ describe("Kernel — sổ công sức (metrics) trên sự kiện kết thúc", 
       signal: "SIGTERM",
       cpuMs: 900,
       peakMemoryBytes: 3_000_000,
+      outputBytes: 39,
+      filteredOutputBytes: 39,
     });
   });
 
@@ -1770,6 +1778,8 @@ describe("Kernel — sổ công sức (metrics) trên sự kiện kết thúc", 
       signal: null,
       cpuMs: null,
       peakMemoryBytes: null,
+      outputBytes: 12,
+      filteredOutputBytes: 12,
     });
   });
 });
@@ -1884,5 +1894,95 @@ describe("Kernel — sự kiện job.agent (cải tiến 22)", () => {
     await kernel.enqueue({ title: "Xem giờ", kind: "mock", commandLine: "date" });
     await kernel.runHeartbeat(1);
     expect(journal.entries.map((e) => e.event)).not.toContain("job.agent");
+  });
+});
+
+describe("Kernel — bộ lọc đầu ra cho agent (cải tiến 24)", () => {
+  // Đầu ra `git log` GIẢ (repo demo-app, hash bịa) đủ dài để bộ lọc
+  // git-log nén được rõ rệt.
+  const GIT_LOG_OUTPUT = Array.from({ length: 12 }, (_, i) =>
+    [
+      `commit ${String(i).padStart(4, "0")}abcdef0123456789abcdef0123456789`,
+      "Author: Demo Dev <dev@example.invalid>",
+      "Date:   Sat Nov 28 10:00:00 2026 +0900",
+      "",
+      `    demo commit number ${i + 1}`,
+      "",
+      "    Body text that an agent does not need to read.",
+      "",
+    ].join("\n"),
+  ).join("\n");
+
+  class GitLogWorker implements WorkerRunner {
+    async run(): Promise<WorkerResult> {
+      return { ok: true, exitCode: 0, output: GIT_LOG_OUTPUT };
+    }
+  }
+
+  it("bật lọc (mặc định): output giữ bản thô, agentOutput là bản đã lọc, sổ ghi byte trước/sau", async () => {
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new GitLogWorker(),
+    });
+    await kernel.enqueue({
+      title: "Xem lịch sử demo",
+      kind: "shell",
+      commandLine: "git log",
+    });
+    await kernel.runHeartbeat(1);
+
+    const jobs = await kernel.listJobs();
+    const job = jobs[0];
+    expect(job?.status).toBe("done");
+    // Bản thô giữ nguyên như trước: còn đủ Author/Date/thân commit.
+    expect(job?.output).toContain("Author: Demo Dev");
+    expect(job?.output).toContain("Body text that an agent does not need");
+    // Bản cho agent: một dòng mỗi commit, không còn phần thừa.
+    expect(job?.agentOutput).toContain("demo commit number 1");
+    expect(job?.agentOutput).not.toContain("Author:");
+    expect(job?.agentOutput).not.toContain("Body text");
+    expect((job?.agentOutput ?? "").length).toBeLessThan(
+      (job?.output ?? "").length,
+    );
+
+    const done = journal.entries.find((e) => e.event === "job.done");
+    const rawBytes = new TextEncoder().encode(GIT_LOG_OUTPUT).length;
+    expect(done?.metrics?.outputBytes).toBe(rawBytes);
+    expect(done?.metrics?.filteredOutputBytes).toBeLessThan(rawBytes);
+    expect(done?.metrics?.filteredOutputBytes).toBe(
+      new TextEncoder().encode(job?.agentOutput ?? "").length,
+    );
+  });
+
+  it("tắt lọc (outputFilter: false): agentOutput bằng nguyên output, sổ không có thống kê byte", async () => {
+    const { kernel, journal } = makeKernel(
+      { ...defaultPolicyConfig, outputFilter: false },
+      { shell: new GitLogWorker() },
+    );
+    await kernel.enqueue({
+      title: "Xem lịch sử demo",
+      kind: "shell",
+      commandLine: "git log",
+    });
+    await kernel.runHeartbeat(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.agentOutput).toBe(jobs[0]?.output);
+    expect(jobs[0]?.output).toContain("Author: Demo Dev");
+
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.metrics?.outputBytes).toBeUndefined();
+    expect(done?.metrics?.filteredOutputBytes).toBeUndefined();
+  });
+
+  it("đầu ra không nén được: agentOutput bằng bản thô (fail-open), thống kê byte hai bên bằng nhau", async () => {
+    const { kernel, journal } = makeKernel();
+    await kernel.enqueue({ title: "Xem giờ", kind: "mock", commandLine: "date" });
+    await kernel.runHeartbeat(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.agentOutput).toBe(jobs[0]?.output);
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.metrics?.outputBytes).toBeGreaterThan(0);
+    expect(done?.metrics?.filteredOutputBytes).toBe(done?.metrics?.outputBytes);
   });
 });

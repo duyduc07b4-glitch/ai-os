@@ -29,6 +29,7 @@ import type {
   WorktreeApplyEntry,
   WorktreeInventory,
 } from "./ports.js";
+import { filterCommandOutput } from "./outputFilter.js";
 import { evaluateJob, planCycle, type PolicyConfig } from "./policy.js";
 import {
   formatWeekday,
@@ -261,6 +262,7 @@ export class Kernel {
     startedAt: string | null,
     finishedAt: string | null,
     result: WorkerResult,
+    outputStats?: { rawBytes: number; filteredBytes: number },
   ): JobRunRecord {
     const startMs = startedAt !== null ? Date.parse(startedAt) : Number.NaN;
     const endMs = finishedAt !== null ? Date.parse(finishedAt) : Number.NaN;
@@ -274,6 +276,15 @@ export class Kernel {
       signal: result.signal ?? null,
       cpuMs: result.metrics?.cpuMs ?? null,
       peakMemoryBytes: result.metrics?.peakMemoryBytes ?? null,
+      // Thống kê byte của BỘ LỌC ĐẦU RA (cải tiến 24): chỉ ghi khi
+      // công tắc outputFilter đang bật (điểm gọi truyền số đo vào);
+      // tắt thì hai trường vắng hẳn — sổ giữ nguyên dạng cũ.
+      ...(outputStats !== undefined
+        ? {
+            outputBytes: outputStats.rawBytes,
+            filteredOutputBytes: outputStats.filteredBytes,
+          }
+        : {}),
     };
   }
 
@@ -704,12 +715,25 @@ export class Kernel {
             output: `Chưa có bộ chạy cho loại việc "${planned.kind}"`,
           };
 
+      // BỘ LỌC ĐẦU RA (cải tiến 24): bản dành cho agent được tính từ
+      // đầu ra THÔ TOÀN BỘ (trước cắt ngắn) để bộ lọc thấy đủ ngữ cảnh
+      // nhận diện định dạng; bản thô lưu vào hồ sơ vẫn là
+      // slice(0, 4000) như trước, không mất dữ liệu. Công tắc tắt thì
+      // agentOutput = chính bản thô đã cắt — hành vi y như cũ, và sổ
+      // công sức không mang thống kê byte.
+      const filteredOutput = config.outputFilter
+        ? filterCommandOutput(planned.commandLine, result.output)
+        : null;
       let finished = transition(
         running,
         result.ok ? "done" : "failed",
         {
           exitCode: result.exitCode,
           output: result.output.slice(0, 4000),
+          agentOutput: (filteredOutput !== null
+            ? filteredOutput.text
+            : result.output
+          ).slice(0, 4000),
           finishedAt: this.deps.clock.nowIso(),
         },
       );
@@ -733,7 +757,17 @@ export class Kernel {
           : timedOut
             ? `Quá thời gian cho phép ${formatTimeoutSeconds(planned.timeoutMs ?? config.workerTimeoutMs)} — worker bị giết, việc tính là thất bại (mã thoát ${result.exitCode ?? "không có"}).`
             : `Thất bại (mã thoát ${result.exitCode ?? "không có"}).`,
-        this.runRecord(running.startedAt, finished.finishedAt, result),
+        this.runRecord(
+          running.startedAt,
+          finished.finishedAt,
+          result,
+          filteredOutput !== null
+            ? {
+                rawBytes: filteredOutput.rawBytes,
+                filteredBytes: filteredOutput.filteredBytes,
+              }
+            : undefined,
+        ),
       );
       // Mức CÁCH LY mức hệ điều hành của lần chạy (worker báo qua kết
       // quả — xem WorkerResult.isolation) được ghi bằng sự kiện RIÊNG

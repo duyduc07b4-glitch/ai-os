@@ -35,6 +35,22 @@ export interface JobRunRecord {
    * từ /proc như cpuMs. Cùng quy tắc null-khi-không-đo-được như trên.
    */
   peakMemoryBytes: number | null;
+  /**
+   * Số byte của ĐẦU RA THÔ của lần chạy (toàn bộ đầu ra worker thu
+   * được, trước mọi cắt ngắn của hồ sơ việc) — thống kê của BỘ LỌC
+   * ĐẦU RA (cải tiến 24, xem domain/outputFilter.ts). CHỈ có khi công
+   * tắc PolicyConfig.outputFilter đang bật; tắt thì cả hai trường
+   * byte đều vắng (sổ của các lần chạy trước cải tiến 24 cũng vắng —
+   * trường này là tuỳ chọn vì lý do đó).
+   */
+  outputBytes?: number | null;
+  /**
+   * Số byte của bản đầu ra DÀNH CHO AGENT sau bộ lọc (bằng
+   * outputBytes khi bộ lọc giữ nguyên bản thô — fail-open hoặc
+   * never-longer). Chênh lệch outputBytes − filteredOutputBytes là
+   * phần token đã tiết kiệm được cho việc agent ở khâu sau.
+   */
+  filteredOutputBytes?: number | null;
 }
 
 export interface JournalEntry {
