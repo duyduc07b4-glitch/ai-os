@@ -212,6 +212,15 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
       `File cấu hình ${configPath}: trường "workerMicroVmCpus" phải là một số >= 0 (số vCPU cho máy microVM; 0 = không khai trong đặc tả, runner tự quyết) — giá trị hiện tại: ${JSON.stringify(policy.workerMicroVmCpus)}. Sửa file rồi chạy lại.`,
     );
   }
+  // Công tắc bộ lọc đầu ra (cải tiến 24) phải là boolean tường minh —
+  // giá trị lạ (chuỗi "true", số 1...) là lỗi cấu hình dừng ngay, cùng
+  // kỷ luật với công tắc mạng của việc agent: hiểu nhầm mặc định của
+  // một công tắc là thay đổi hành vi trong im lặng.
+  if (typeof policy.outputFilter !== "boolean") {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "outputFilter" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(policy.outputFilter)}. Sửa file rồi chạy lại.`,
+    );
+  }
   return {
     policy,
     agentWorker: agentConfig,
