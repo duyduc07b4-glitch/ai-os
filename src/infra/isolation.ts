@@ -236,6 +236,13 @@ export function isolationNote(level: IsolationLevel): string {
       // (ảnh, trần cgroup, /work) được soạn riêng theo từng lần
       // chạy. Case này chỉ giữ hàm đầy đủ trên union mức cách ly.
       return "cách ly: hộp Docker dùng-một-lần (mạng tắt, thư mục việc gắn tại /work)";
+    case "microvm":
+      // Như case docker ở trên: tầng namespace không bao giờ TỰ
+      // sinh mức này — nó thuộc backend microVM
+      // (infra/microvmSandbox.ts), nơi câu ghi chú đầy đủ (runner,
+      // gốc file, trần tài nguyên thật) được soạn riêng theo từng
+      // lần chạy. Case này chỉ giữ hàm đầy đủ trên union mức.
+      return "cách ly: microVM dùng-một-lần (nhân riêng, mạng tắt ở mức đặc tả, thư mục việc chia sẻ tại /work)";
   }
 }
 

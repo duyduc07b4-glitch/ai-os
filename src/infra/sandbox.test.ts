@@ -82,12 +82,13 @@ function fakeIsolator(level: IsolatedLaunch["level"]) {
 }
 
 describe("killSignalForLevel + bọc trần bộ nhớ — kỷ luật của hợp đồng backend", () => {
-  it("mức sau lớp bọc (jail/jail+pid/namespaces/network/docker) giết SIGKILL, mức trực tiếp SIGTERM", () => {
+  it("mức sau lớp bọc (jail/jail+pid/namespaces/network/docker/microvm) giết SIGKILL, mức trực tiếp SIGTERM", () => {
     expect(killSignalForLevel("jail")).toBe("SIGKILL");
     expect(killSignalForLevel("jail+pid")).toBe("SIGKILL");
     expect(killSignalForLevel("namespaces")).toBe("SIGKILL");
     expect(killSignalForLevel("network")).toBe("SIGKILL");
     expect(killSignalForLevel("docker")).toBe("SIGKILL");
+    expect(killSignalForLevel("microvm")).toBe("SIGKILL");
     expect(killSignalForLevel("none")).toBe("SIGTERM");
     expect(killSignalForLevel("off")).toBe("SIGTERM");
   });

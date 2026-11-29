@@ -1,7 +1,8 @@
 // Tầng BACKEND SANDBOX — cài đặt cổng SandboxBackend của domain
 // (domain/ports.ts): hợp đồng "chạy một lệnh trong một hộp" dùng
 // chung cho worker shell (dòng lệnh) và worker agent (mảng tham số).
-// Hai cài đặt hiện có:
+// File này chứa hai cài đặt đầu; cài đặt thứ ba (microVM) nằm ở
+// infra/microvmSandbox.ts và dùng chung killSignalForLevel ở đây:
 //
 // - NamespaceSandboxBackend ("namespaces", mặc định): BỌC tầng cách
 //   ly unshare đã kiểm chứng (infra/isolation.ts) — không viết lại
@@ -41,10 +42,11 @@
 // quả việc + nhật ký là mức THẬT đã chạy, không bao giờ ghi
 // "docker" cho một lần chạy không vào hộp.
 //
-// Backend microVM từ xa (kiểu E2B/Daytona) sẽ là cài đặt thứ ba
-// của cùng cổng này khi có nhu cầu: hình dạng SandboxLaunch (tay
-// cầm khởi chạy nội bộ + dãy kết liễu hộp + mức/ghi chú) đã khai
-// sẵn cho nó; mẻ này không cài đặt.
+// Backend microVM CỤC BỘ (mẻ 23, infra/microvmSandbox.ts) là cài
+// đặt thứ ba của cùng cổng này: mỗi lần chạy là một microVM
+// dùng-một-lần qua lệnh runner do chủ cấu hình. Backend microVM
+// từ xa (kiểu E2B/Daytona) vẫn chưa cài đặt — hình dạng
+// SandboxLaunch đã sẵn cho nó khi có nhu cầu.
 import { execFile } from "node:child_process";
 import type {
   IsolationLevel,
@@ -58,11 +60,12 @@ import type { IsolatedLaunch, JobIsolator } from "./isolation.js";
 /**
  * Tín hiệu giết tiến trình con trực tiếp theo MỨC cách ly — kỷ luật
  * đã kiểm chứng của hai worker, nay nằm ở đúng một nơi: lệnh thật
- * chạy sau unshare (jail/jail+pid/namespaces/network) hoặc sau CLI
- * docker thì phải SIGKILL (unshare chặn SIGTERM khi chờ việc con;
- * CLI docker bị SIGTERM cũng không đảm bảo hộp dừng — và dãy
- * forceKill mới là thứ kết liễu hộp); các mức còn lại (none/off —
- * tiến trình con trực tiếp là chính việc) thì SIGTERM là đủ.
+ * chạy sau unshare (jail/jail+pid/namespaces/network), sau CLI
+ * docker hoặc sau lệnh runner microVM thì phải SIGKILL (unshare
+ * chặn SIGTERM khi chờ việc con; CLI docker/runner bị SIGTERM
+ * cũng không đảm bảo hộp/máy dừng — và dãy forceKill mới là thứ
+ * kết liễu hộp/máy); các mức còn lại (none/off — tiến trình con
+ * trực tiếp là chính việc) thì SIGTERM là đủ.
  */
 export function killSignalForLevel(
   level: IsolationLevel,
@@ -71,7 +74,8 @@ export function killSignalForLevel(
     level === "jail+pid" ||
     level === "namespaces" ||
     level === "network" ||
-    level === "docker"
+    level === "docker" ||
+    level === "microvm"
     ? "SIGKILL"
     : "SIGTERM";
 }
