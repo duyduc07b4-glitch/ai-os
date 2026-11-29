@@ -20,6 +20,7 @@ import { FileJobStore } from "./infra/fileJobStore.js";
 import { FileJournal } from "./infra/fileJournal.js";
 import { FileStopSignal } from "./infra/fileStopSignal.js";
 import { UnshareIsolator } from "./infra/isolation.js";
+import { MicroVmSandboxBackend } from "./infra/microvmSandbox.js";
 import { MockWorker } from "./infra/mockWorker.js";
 import {
   DockerSandboxBackend,
@@ -159,9 +160,13 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
   // cấu hình phải dừng ngay kèm thông điệp rõ ràng, không được âm
   // thầm chạy với backend khác ý chủ (cùng kỷ luật "file cấu hình
   // hỏng thì không chạy mặc định" của readConfigFile).
-  if (policy.workerSandbox !== "namespaces" && policy.workerSandbox !== "docker") {
+  if (
+    policy.workerSandbox !== "namespaces" &&
+    policy.workerSandbox !== "docker" &&
+    policy.workerSandbox !== "microvm"
+  ) {
     throw new ConfigFileError(
-      `File cấu hình ${configPath}: trường "workerSandbox" phải là "namespaces" hoặc "docker" — giá trị hiện tại: ${JSON.stringify(policy.workerSandbox)}. Sửa file rồi chạy lại.`,
+      `File cấu hình ${configPath}: trường "workerSandbox" phải là "namespaces", "docker" hoặc "microvm" — giá trị hiện tại: ${JSON.stringify(policy.workerSandbox)}. Sửa file rồi chạy lại.`,
     );
   }
   if (
@@ -179,6 +184,32 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
   ) {
     throw new ConfigFileError(
       `File cấu hình ${configPath}: trường "workerDockerCpus" phải là một số >= 0 (số CPU tối đa cho hộp Docker; 0 = không đặt trần) — giá trị hiện tại: ${JSON.stringify(policy.workerDockerCpus)}. Sửa file rồi chạy lại.`,
+    );
+  }
+  // Ba trường đường dẫn của backend microVM phải là chuỗi. Chuỗi
+  // RỖNG là hợp lệ và có nghĩa rõ ràng — "chưa cấu hình": backend
+  // microVM khi đó không khả dụng và hạ cấp kèm cảnh báo trong
+  // ghi chú của từng lần chạy (như máy không có Docker), không
+  // phải lỗi dừng khởi động. Sai KIỂU (số, object...) mới là lỗi
+  // cấu hình dừng ngay như các trường trên.
+  for (const field of [
+    "workerMicroVmRunner",
+    "workerMicroVmKernelPath",
+    "workerMicroVmRootfsPath",
+  ] as const) {
+    if (typeof policy[field] !== "string") {
+      throw new ConfigFileError(
+        `File cấu hình ${configPath}: trường "${field}" phải là một chuỗi (đường dẫn; chuỗi rỗng = chưa cấu hình microVM) — giá trị hiện tại: ${JSON.stringify(policy[field])}. Sửa file rồi chạy lại.`,
+      );
+    }
+  }
+  if (
+    typeof policy.workerMicroVmCpus !== "number" ||
+    !Number.isFinite(policy.workerMicroVmCpus) ||
+    policy.workerMicroVmCpus < 0
+  ) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "workerMicroVmCpus" phải là một số >= 0 (số vCPU cho máy microVM; 0 = không khai trong đặc tả, runner tự quyết) — giá trị hiện tại: ${JSON.stringify(policy.workerMicroVmCpus)}. Sửa file rồi chạy lại.`,
     );
   }
   return {
@@ -260,15 +291,35 @@ const workerIsolator = new UnshareIsolator({
 // thành trần cgroup); máy không có Docker thì backend tự hạ xuống
 // backend namespace này và ghi chú của từng lần chạy nói nổi bật
 // chuyện hạ cấp — mức ghi vào nhật ký luôn là mức thật.
+// "microvm" = mỗi lần chạy một microVM dùng-một-lần qua lệnh
+// runner config.workerMicroVmRunner (kernel/rootfs từ hai trường
+// workerMicroVm*, số vCPU từ workerMicroVmCpus, RAM lấy từ
+// workerMemoryLimitMb, đặc tả máy ghi vào <data>/vm-specs).
+// Chuỗi hạ cấp TỪNG NẤC: microVM không khả dụng → Docker →
+// namespace; mỗi nấc tự ghi cảnh báo hạ cấp của nó vào ghi chú,
+// và mức ghi vào nhật ký là mức của nấc thật sự đã chạy.
 const namespaceBackend = new NamespaceSandboxBackend(workerIsolator);
+const dockerBackend = new DockerSandboxBackend({
+  image: config.workerDockerImage,
+  cpus: config.workerDockerCpus,
+  fallback: namespaceBackend,
+});
 const sandboxBackend =
   config.workerSandbox === "docker"
-    ? new DockerSandboxBackend({
-        image: config.workerDockerImage,
-        cpus: config.workerDockerCpus,
-        fallback: namespaceBackend,
-      })
-    : namespaceBackend;
+    ? dockerBackend
+    : config.workerSandbox === "microvm"
+      ? new MicroVmSandboxBackend({
+          runner: config.workerMicroVmRunner,
+          kernelImagePath: config.workerMicroVmKernelPath,
+          rootfsPath: config.workerMicroVmRootfsPath,
+          cpus: config.workerMicroVmCpus,
+          // Đường dẫn TUYỆT ĐỐI: runner chạy với thư mục làm việc
+          // là thư mục việc, đường tương đối sẽ lạc (xem
+          // MicroVmSandboxBackendOptions.specDir).
+          specDir: join(resolve(dataDir), "vm-specs"),
+          fallback: dockerBackend,
+        })
+      : namespaceBackend;
 
 const kernel = new Kernel({
   store,
