@@ -334,6 +334,7 @@ describe("SandboxWorkerEnvironment — việc worktree chạy trong bản sao", 
       finishedAt: null,
       exitCode: null,
       output: "",
+      agentOutput: "",
       blockedReason: null,
     };
   }

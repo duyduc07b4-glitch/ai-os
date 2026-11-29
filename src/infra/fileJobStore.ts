@@ -103,6 +103,11 @@ export class FileJobStore implements JobStore {
         typeof job.worktreeAppliedAt === "string" ? job.worktreeAppliedAt : null,
       artifacts: Array.isArray(job.artifacts) ? job.artifacts : [],
       timeoutMs: typeof job.timeoutMs === "number" ? job.timeoutMs : null,
+      // Hồ sơ của bản cũ (trước cải tiến 24) không có bản đầu ra đã
+      // lọc cho agent — chuẩn hoá về "" (chưa có bản lọc) như lúc việc
+      // chưa từng chạy.
+      agentOutput:
+        typeof job.agentOutput === "string" ? job.agentOutput : "",
     }));
   }
 
