@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 24: embedded output filter (from tok-forge).**
+  The output filters of the companion tool tok-forge are ported
+  to TypeScript as a pure domain module
+  (`src/domain/outputFilter.ts`) and wired into the kernel's
+  run-finish path. Every finished run now stores, next to the
+  raw worker output (`job.output` — unchanged, still what the
+  journal and artifacts keep), a filtered view
+  (`job.agentOutput`) for downstream agent jobs: one line per
+  commit for `git log`, a compact branch/staged/unstaged/
+  untracked summary for `git status`, changed lines with long
+  context runs collapsed for `git diff`, passing tests
+  collapsed to a count with failures kept for test-runner
+  output, capped listings for `ls`/`tree`, per-file caps for
+  `grep`/`rg`, and head+tail truncation with repeated-line
+  collapsing for any other long output. The filter is chosen
+  from the job's command line (test output is also recognised
+  by content). Two hard rules: **fail-open** — a filter error
+  or an unrecognised format yields the raw output — and
+  **never longer** — a result that is not shorter than the raw
+  output is discarded. New policy switch `outputFilter`
+  (`config.json`, default `true`); with it off, no filtered
+  view is computed and behaviour is exactly as before. Run-end
+  journal metrics records gain `outputBytes` /
+  `filteredOutputBytes` when the switch is on, so the saving
+  is part of the hash-chained record. Measured end-to-end
+  through the CLI on a fake 60-commit repository (filesystem
+  isolation off for that run, because this machine's `git` is
+  a wrapper script that needs `/dev/fd`, unavailable inside
+  the jail): `git log` 17,862 → 1,791 bytes (**−90.0%**),
+  `git status` on a dirty tree 605 → 74 bytes (**−87.8%**).
+  Known limits, inherited from tok-forge: unusual output
+  formats (e.g. `git log --stat`, watch-mode test runners,
+  forced colour) may not be recognised and pass through raw;
+  a failing test whose *name* contains the word "passing" or
+  "failing" can be miscounted by the test filter.
 - **A third sandbox backend: local microVMs** (`workerSandbox:
   "microvm"` in `config.json`; see the new
   `src/infra/microvmSandbox.ts`). Following the Docker

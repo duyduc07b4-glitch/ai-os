@@ -312,7 +312,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 397 tests
+npm run check   # lint + typecheck + dependency rules + 439 tests
 ```
 
 ## Status
@@ -412,6 +412,27 @@ third-party code, the sandbox is the only fence, and the
 journal now says exactly what ran. Verified end-to-end against
 a local OpenAI-compatible stub server; a run with a real API
 key remains the owner's one step (export the key, run).
+Newest (embedded output filter, improvement 24): the output
+filters of the companion tool **tok-forge** now live inside
+ai-os as a pure domain module (`src/domain/outputFilter.ts`).
+When a run finishes, the kernel stores the worker's raw output
+exactly as before (`job.output`, journal, artifacts — nothing
+is lost) and additionally computes `job.agentOutput`: the
+filtered view that downstream agent jobs read. Seven filters
+(git status/log/diff, test-runner output, ls/tree, grep, and a
+generic long-output filter) are chosen from the job's command
+line, with content sniffing for test output as a fallback. Two
+hard rules carry over from tok-forge: **fail-open** (any filter
+error falls back to the raw output) and **never longer** (a
+"filtered" text that is not shorter is discarded). Each
+run-end journal metrics record also gains `outputBytes` /
+`filteredOutputBytes`, so the savings are auditable in the
+hash-chained journal. The switch is the policy field
+`outputFilter` (`config.json`, default **on**); off means
+behaviour exactly as before. Measured end-to-end on a fake
+60-commit repository through the real CLI: `git log`
+17,862 → 1,791 bytes handed to agents (**−90.0%**) and
+`git status` on a dirty tree 605 → 74 bytes (**−87.8%**).
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
