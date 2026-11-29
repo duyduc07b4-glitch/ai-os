@@ -514,6 +514,7 @@ describe("FileWorktreeApplier — an toàn đường dẫn", () => {
         finishedAt: "2026-11-28T00:00:01.000Z",
         exitCode: 0,
         output: "",
+        agentOutput: "",
         blockedReason: null,
       };
       const applier = new FileWorktreeApplier(sandboxRoot);
