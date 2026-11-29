@@ -76,8 +76,16 @@ export interface PolicyConfig {
    * nhớ/CPU bằng cgroup). Chọn "docker" mà máy không có Docker thì
    * backend TỰ HẠ xuống "namespaces" và ghi chú của từng lần chạy
    * nói nổi bật chuyện hạ cấp (mức ghi vào nhật ký là mức thật).
-   * Khi backend là "docker", ba công tắc cách ly namespace ở trên
-   * chỉ còn tác dụng ở đường hạ cấp.
+   * "microvm" = mỗi lần chạy là một MÁY ẢO NHỎ dùng-một-lần qua
+   * lệnh runner do chủ cấu hình (bốn trường workerMicroVm* dưới
+   * đây; xem infra/microvmSandbox.ts): nhân riêng, mạng tắt ở mức
+   * đặc tả máy, trần bộ nhớ/CPU là tài nguyên thật của máy. Chọn
+   * "microvm" mà runner không khả dụng (chưa cấu hình, không chạy
+   * được, hoặc chưa khai kernel/rootfs) thì backend TỰ HẠ xuống
+   * backend dự phòng (Docker, rồi namespace) kèm cảnh báo nổi bật
+   * như cùng kỷ luật — không bao giờ chạy trần. Khi backend là
+   * "docker" hay "microvm", ba công tắc cách ly namespace ở trên
+   * chỉ còn tác dụng ở đường hạ cấp cuối.
    */
   workerSandbox: SandboxBackendKind;
   /**
@@ -97,6 +105,41 @@ export interface PolicyConfig {
    * Docker cùng con số đó thành trần bộ nhớ THẬT qua --memory).
    */
   workerDockerCpus: number;
+  /**
+   * LỆNH RUNNER microVM cho backend "microvm" (chủ chỉ định trong
+   * config.json): chương trình kiểu wrapper quanh Firecracker
+   * thực thi hợp đồng hai động từ — `run --spec <file> --name
+   * <tên>` (dựng máy theo đặc tả JSON ai-os ghi, chạy việc trong
+   * máy, chuyển tiếp stdin/stdout/stderr, thoát bằng mã thoát của
+   * việc, tự huỷ máy khi việc xong) và `kill <tên>` (huỷ máy theo
+   * tên). Mặc định "" = CHƯA cấu hình: backend coi như không khả
+   * dụng và hạ cấp như workerSandbox đã ghi. ai-os KHÔNG chứa
+   * trình điều khiển máy ảo và không tự tải runner/kernel/rootfs
+   * — chủ tự chuẩn bị trên máy (máy thật cần KVM).
+   */
+  workerMicroVmRunner: string;
+  /**
+   * Đường dẫn ẢNH NHÂN (kernel) cho máy microVM — runner nạp khi
+   * dựng máy. Chỉ áp cho backend "microvm". Mặc định "" = chưa
+   * cấu hình (backend không khả dụng, hạ cấp như trên).
+   */
+  workerMicroVmKernelPath: string;
+  /**
+   * Đường dẫn ẢNH GỐC FILE (rootfs) cho máy microVM — phải chứa
+   * `sh` cho việc shell, và chứa chính lệnh agent đã cấu hình cho
+   * việc agent (cùng kỷ luật với ảnh Docker). Chỉ áp cho backend
+   * "microvm". Mặc định "" = chưa cấu hình.
+   */
+  workerMicroVmRootfsPath: string;
+  /**
+   * Số vCPU cho máy microVM (khai trong đặc tả máy — tài nguyên
+   * thật của máy ảo). Chỉ áp cho backend "microvm". <= 0 = không
+   * khai trong đặc tả (runner tự quyết mặc định của nó). Trần bộ
+   * nhớ của máy lấy từ workerMemoryLimitMb (ở backend namespace
+   * là trần bộ nhớ ẢO qua ulimit, ở backend Docker là trần cgroup,
+   * ở đây cùng con số đó thành dung lượng RAM của máy).
+   */
+  workerMicroVmCpus: number;
   /** Nghỉ giữa hai chu kỳ heartbeat (mili-giây); 0 = chạy liền. */
   cycleDelayMs: number;
 }
@@ -125,6 +168,10 @@ export const defaultPolicyConfig: PolicyConfig = {
   workerSandbox: "namespaces",
   workerDockerImage: "alpine:latest",
   workerDockerCpus: 1,
+  workerMicroVmRunner: "",
+  workerMicroVmKernelPath: "",
+  workerMicroVmRootfsPath: "",
+  workerMicroVmCpus: 1,
   cycleDelayMs: 0,
 };
 

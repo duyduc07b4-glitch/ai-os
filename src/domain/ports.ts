@@ -141,6 +141,18 @@ export interface StopSignal {
  *   trần CGROUP thật của Docker (không phải ulimit như các mức
  *   namespace). Hộp dùng chung nhân với máy chủ — là container,
  *   không phải máy ảo.
+ * - "microvm": việc chạy trong một MÁY ẢO NHỎ (microVM)
+ *   DÙNG-MỘT-LẦN (backend sandbox microVM — xem
+ *   infra/microvmSandbox.ts): việc có NHÂN RIÊNG, không dùng
+ *   chung nhân với máy chủ như container; mạng TẮT ở mức đặc tả
+ *   máy (đặc tả không khai thiết bị mạng nào) — trừ việc agent
+ *   khi chủ bật agentAllowNetwork, khi đó đặc tả khai mạng và
+ *   ghi chú nói rõ; thư mục việc là vùng ghi duy nhất được chia
+ *   sẻ với máy chủ, xuất hiện tại /work trong máy; trần bộ nhớ/CPU
+ *   là TÀI NGUYÊN THẬT của máy (dung lượng RAM + số vCPU khai
+ *   trong đặc tả). Máy do một LỆNH RUNNER do chủ cấu hình dựng
+ *   (kiểu Firecracker): ai-os chỉ dựng đặc tả + lệnh chạy/diệt
+ *   máy, không tự chứa trình điều khiển máy ảo.
  */
 export type IsolationLevel =
   | "jail+pid"
@@ -149,25 +161,28 @@ export type IsolationLevel =
   | "network"
   | "none"
   | "off"
-  | "docker";
+  | "docker"
+  | "microvm";
 
 /**
  * Tên các BACKEND SANDBOX đã có cài đặt — cấu hình chọn một tên
- * (PolicyConfig.workerSandbox). Backend microVM từ xa (kiểu
- * E2B/Daytona) là một tên MỚI trong tương lai: cổng SandboxBackend
- * bên dưới đã khai đúng hình dạng cho nó (một lần chạy có lệnh khởi
- * chạy nội bộ làm tay cầm, một dãy lệnh kết liễu hộp, một mức + ghi
- * chú cách ly) nhưng mẻ này KHÔNG cài đặt backend nào như vậy.
+ * (PolicyConfig.workerSandbox): "namespaces", "docker", "microvm"
+ * (microVM CỤC BỘ qua lệnh runner do chủ cấu hình). Cổng
+ * SandboxBackend bên dưới đã khai đúng hình dạng cho cả ba (một
+ * lần chạy có lệnh khởi chạy nội bộ làm tay cầm, một dãy lệnh kết
+ * liễu hộp, một mức + ghi chú cách ly). Backend microVM TỪ XA
+ * (kiểu E2B/Daytona) vẫn là chuyện tương lai — chưa cài đặt.
  */
-export type SandboxBackendKind = "namespaces" | "docker";
+export type SandboxBackendKind = "namespaces" | "docker" | "microvm";
 
 /**
  * Bối cảnh một lần chạy mà worker truyền cho backend sandbox: mọi
  * thứ backend cần để dựng hộp quanh đúng lần chạy đó. Thư mục việc
  * là đường dẫn TUYỆT ĐỐI trên máy chủ (thư mục riêng của việc, hoặc
  * bản sao worktree của nó — cổng môi trường quyết định); backend
- * Docker gắn nó tại /work trong hộp, backend namespace dùng nó làm
- * vùng ghi của mức jail.
+ * Docker gắn nó tại /work trong hộp, backend microVM khai nó là
+ * thư mục chia sẻ tại /work trong máy, backend namespace dùng nó
+ * làm vùng ghi của mức jail.
  */
 export interface SandboxLaunchContext {
   /** Thư mục làm việc của việc trên máy chủ (đã được cổng môi trường tạo). */
@@ -180,7 +195,8 @@ export interface SandboxLaunchContext {
    * Trần bộ nhớ hiệu lực của lần chạy (MB) — BACKEND có trách nhiệm
    * thi hành nó bên trong lần chạy mình dựng: backend namespace nhúng
    * `ulimit -v` vào lệnh khởi chạy, backend Docker đặt cờ cgroup
-   * --memory. Vì vậy worker truyền DÒNG LỆNH/ARGV THÔ (chưa bọc
+   * --memory, backend microVM khai nó thành dung lượng RAM của máy.
+   * Vì vậy worker truyền DÒNG LỆNH/ARGV THÔ (chưa bọc
    * ulimit) cho cổng này. <= 0 = không đặt trần.
    */
   memoryLimitMb: number;
@@ -219,9 +235,11 @@ export interface SandboxForceKillStep {
  * điểm tổng quát hoá cho backend từ xa sau này: với backend Docker,
  * (file, args) là CLI `docker run ...` trên máy chủ và forceKill là
  * dãy `docker kill`/`docker rm -f` theo TÊN HỘP — giết tiến trình
- * CLI không thôi KHÔNG dừng được hộp; với backend microVM từ xa,
- * (file, args) sẽ là tay cầm nội bộ tương đương và forceKill là lời
- * gọi huỷ sandbox của nhà cung cấp.
+ * CLI không thôi KHÔNG dừng được hộp; với backend microVM,
+ * (file, args) là lệnh runner `run --spec ... --name ...` trên
+ * máy chủ và forceKill là lệnh `kill <tên máy>` của chính runner
+ * đó — giết tiến trình runner không thôi KHÔNG đảm bảo máy ảo
+ * đã huỷ.
  */
 export interface SandboxLaunch {
   /** Chương trình khởi chạy trực tiếp trên máy chủ ("unshare"/"sh"/chương trình gốc, hoặc "docker"). */
@@ -255,6 +273,8 @@ export interface SandboxLaunch {
    * trình con chỉ là CLI khách mỏng, số đo của nó KHÔNG phải của
    * việc trong hộp; worker để cpuMs/peakMemoryBytes là null thay vì
    * ghi số sai (thời lượng tường vẫn đo bình thường quanh lần chạy).
+   * Backend microVM: false vì cùng lý do — tiến trình con là lệnh
+   * runner trên máy chủ, không phải việc trong máy ảo.
    */
   sampleProcessTree: boolean;
 }
@@ -267,11 +287,15 @@ export interface SandboxLaunch {
  *   (infra/isolation.ts) — các mức jail+pid/jail/namespaces/network/
  *   none/off như cũ, không đổi hành vi.
  * - backend "docker": mỗi lần chạy là một container dùng-một-lần.
+ * - backend "microvm": mỗi lần chạy là một microVM dùng-một-lần
+ *   qua lệnh runner do chủ cấu hình (infra/microvmSandbox.ts).
  * Backend được chọn theo cấu hình KHÔNG có nghĩa là mức đó luôn đạt:
  * backend Docker được chọn mà máy không có Docker thì nó HẠ XUỐNG
- * backend namespace và ghi chú của lần chạy nói NỔI BẬT chuyện hạ
- * cấp — mức ghi vào sổ luôn là mức thật, theo đúng tiền lệ hạ cấp
- * của tầng namespace.
+ * backend namespace; backend microVM được chọn mà runner không
+ * khả dụng thì nó HẠ XUỐNG backend dự phòng (ở điểm lắp ráp là
+ * Docker, rồi namespace) — ghi chú của lần chạy nói NỔI BẬT chuyện
+ * hạ cấp và mức ghi vào sổ luôn là mức thật, theo đúng tiền lệ hạ
+ * cấp của tầng namespace. Không backend nào hạ xuống "chạy trần".
  */
 export interface SandboxBackend {
   /** Tên backend — khớp SandboxBackendKind của các cài đặt hiện có. */
