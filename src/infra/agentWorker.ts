@@ -70,6 +70,18 @@
 //   GIẤU giá trị giống bí mật) để nhân ghi sự kiện job.agent — lệnh
 //   agent là mã bên thứ ba chủ cấu hình tin tưởng, hộp cát là hàng
 //   rào duy nhất, và sổ phải nói rõ lệnh nào đã chạy.
+// - PROXY GIẤU KHOÁ (cải tiến 26, xem infra/keyProxy.ts): khi cấu
+//   hình agentWorker.keyProxy BẬT, envPassthrough KHÔNG còn đưa
+//   khoá thật xuống agent nữa. Worker dựng một proxy HTTP cục bộ
+//   cho đúng lần chạy: môi trường của agent nhận URL proxy (qua
+//   biến urlEnv) và biến khoá nhận một TOKEN GIỮ CHỖ sinh ngẫu
+//   nhiên; proxy kiểm tra token rồi thay bằng khoá thật khi chuyển
+//   tiếp tới upstream. Khoá thật chỉ sống trong tiến trình ai-os —
+//   không vào môi trường của agent, không vào hồ sơ việc/nhật ký
+//   (nó vẫn nằm trong danh sách che giấu của describeAgentCommand
+//   như mọi bí mật đã biết). Proxy đóng ở MỌI nhánh kết thúc của
+//   lần chạy. Mặc định TẮT: không cấu hình keyProxy thì hành vi y
+//   như cải tiến 22.
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { formatTimeoutSeconds, type Job } from "../domain/job.js";
@@ -82,6 +94,11 @@ import type {
   WorkerRunner,
 } from "../domain/ports.js";
 import type { JobIsolator } from "./isolation.js";
+import {
+  generateProxyPlaceholder,
+  startKeyProxy,
+  type RunningKeyProxy,
+} from "./keyProxy.js";
 import { startProcessSampler } from "./processSampler.js";
 import { runForceKillSteps } from "./sandbox.js";
 import type {
@@ -116,6 +133,47 @@ export interface AgentWorkerConfig {
    * cũ).
    */
   envPassthrough?: string[];
+  /**
+   * PROXY GIẤU KHOÁ (cải tiến 26 — xem AgentKeyProxyConfig): khi
+   * khai và bật, khoá API KHÔNG xuống môi trường của agent bằng
+   * giá trị thật nữa — agent nhận token giữ chỗ + URL proxy cục
+   * bộ, proxy thay khoá thật trên đường ra. Vắng mặt = tắt, hành
+   * vi đúng như cải tiến 22.
+   */
+  keyProxy?: AgentKeyProxyConfig;
+}
+
+/**
+ * Cấu hình PROXY GIẤU KHOÁ cho việc agent (cải tiến 26, mục
+ * "agentWorker.keyProxy" trong config.json — điểm lắp ráp main.ts
+ * đã validate và điền mặc định trước khi tới đây). Cơ chế đầy đủ ở
+ * infra/keyProxy.ts; ở worker này nó có nghĩa: biến keyEnv KHÔNG
+ * được cộng vào môi trường agent bằng giá trị thật (kể cả khi nó
+ * nằm trong envPassthrough) — thay vào đó agent nhận token giữ
+ * chỗ ở biến keyEnv và URL proxy ở biến urlEnv, còn khoá thật chỉ
+ * nằm trong proxy của lần chạy.
+ */
+export interface AgentKeyProxyConfig {
+  /** Công tắc: chỉ true mới bật. main.ts chỉ gắn cấu hình này khi chủ bật tường minh. */
+  enabled: boolean;
+  /** URL gốc của API agent thật mà proxy chuyển tiếp tới (http/https). */
+  upstream: string;
+  /**
+   * TÊN biến môi trường chứa khoá API thật trong môi trường của
+   * tiến trình OS — chỉ tên nằm trong cấu hình, giá trị được đọc
+   * lúc lần chạy bắt đầu và chỉ sống trong bộ nhớ (kỷ luật cải
+   * tiến 22). Đây cũng là tên biến mà agent nhận TOKEN GIỮ CHỖ
+   * qua: agent không cần biết nó đang nói chuyện qua proxy.
+   */
+  keyEnv: string;
+  /**
+   * TÊN biến môi trường mà worker đặt URL proxy vào cho agent
+   * đọc (mặc định ở điểm lắp ráp: "AIOS_AGENT_API_URL" — đúng
+   * biến bộ chuyển adapters/openai-agent.mjs đọc).
+   */
+  urlEnv: string;
+  /** Cổng proxy trên 127.0.0.1; 0 = hệ điều hành chọn cổng trống theo lần chạy. */
+  port: number;
 }
 
 /** Chỗ giữ chỗ prompt trong mẫu tham số của lệnh agent (xem AgentWorkerConfig.args). */
@@ -306,11 +364,40 @@ export class AgentWorker implements WorkerRunner {
     const launchEnv: Record<string, string> = { ...launch.env };
     const secretValues: string[] = [];
     const parentEnv = this.options.parentEnv ?? process.env;
+    // PROXY GIẤU KHOÁ (cải tiến 26): cấu hình proxy HIỆU LỰC của lần
+    // chạy này — null khi chủ không khai hoặc để tắt (hành vi cũ).
+    const keyProxyConfig =
+      this.agentConfig.keyProxy?.enabled === true
+        ? this.agentConfig.keyProxy
+        : null;
     for (const name of this.agentConfig.envPassthrough ?? []) {
       const value = parentEnv[name];
       if (typeof value === "string" && value.length > 0) {
-        launchEnv[name] = value;
         secretValues.push(value);
+        // Khi proxy bật, biến chứa khoá của proxy KHÔNG xuống env
+        // của agent bằng giá trị thật — giá trị vẫn vào danh sách
+        // che giấu (để mô tả lệnh trong nhật ký gột nó), còn env
+        // nhận token giữ chỗ ở bước dựng proxy dưới đây.
+        if (keyProxyConfig && name === keyProxyConfig.keyEnv) {
+          continue;
+        }
+        launchEnv[name] = value;
+      }
+    }
+    // Khoá thật của proxy được phân giải ở đây (trước khi dựng mô
+    // tả lệnh) để nó nằm trong danh sách che giấu kể cả khi tên biến
+    // khoá KHÔNG nằm trong envPassthrough — chủ bật proxy là đã
+    // khai tường minh biến đó cho cơ chế này. Chỉ TÊN biến nằm
+    // trong cấu hình; giá trị đọc từ môi trường tiến trình OS và
+    // chỉ sống trong bộ nhớ của lần chạy.
+    let keyProxyRealKey: string | null = null;
+    if (keyProxyConfig) {
+      const value = parentEnv[keyProxyConfig.keyEnv];
+      if (typeof value === "string" && value.length > 0) {
+        keyProxyRealKey = value;
+        if (!secretValues.includes(value)) {
+          secretValues.push(value);
+        }
       }
     }
 
@@ -322,6 +409,42 @@ export class AgentWorker implements WorkerRunner {
       effectiveArgs,
       secretValues,
     );
+
+    // DỰNG PROXY GIẤU KHOÁ cho lần chạy này (khi bật): thiếu khoá
+    // trong môi trường tiến trình OS hoặc proxy không bind được →
+    // failed rõ lý do TRƯỚC khi agent khởi động (như lỗi chuẩn bị
+    // môi trường/hộp cát), vì chạy agent mà không có proxy là chạy
+    // sai hình dạng chủ đã cấu hình. Proxy dựng XONG mới cộng token
+    // giữ chỗ + URL của nó vào env — cả hai đều không phải bí mật
+    // cần che (token chết cùng lần chạy, URL là loopback cục bộ).
+    let keyProxy: RunningKeyProxy | null = null;
+    if (keyProxyConfig) {
+      if (keyProxyRealKey === null) {
+        return {
+          ok: false,
+          exitCode: null,
+          agentCommand,
+          output: `[proxy giấu khoá đang bật nhưng biến môi trường ${keyProxyConfig.keyEnv} (chứa khoá API thật) chưa được đặt trong môi trường của tiến trình ai-os — agent không được khởi động. Đặt biến đó trong shell khởi động ai-os; chỉ TÊN biến nằm trong config.json, giá trị không bao giờ ghi vào file.]`,
+        };
+      }
+      try {
+        keyProxy = await startKeyProxy({
+          upstream: keyProxyConfig.upstream,
+          realKey: keyProxyRealKey,
+          placeholder: generateProxyPlaceholder(),
+          port: keyProxyConfig.port,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          exitCode: null,
+          agentCommand,
+          output: `[không khởi động được proxy giấu khoá: ${err instanceof Error ? err.message : String(err)}]`,
+        };
+      }
+      launchEnv[keyProxyConfig.keyEnv] = keyProxy.placeholder;
+      launchEnv[keyProxyConfig.urlEnv] = keyProxy.url;
+    }
 
     // DỰNG LẦN CHẠY: hai đường — backend sandbox (đường mới, thắng)
     // hoặc đường cũ (vỏ ulimit tự bọc + bộ bọc cách ly). Cả hai kết
@@ -355,6 +478,10 @@ export class AgentWorker implements WorkerRunner {
           },
         );
       } catch (err) {
+        // Proxy của lần chạy (nếu đã dựng) phải đóng ở cả nhánh lỗi
+        // này — nó chỉ sống theo lần chạy, không để rò tiến trình
+        // lắng nghe mang khoá thật sau khi việc đã kết thúc.
+        await keyProxy?.close();
         return {
           ok: false,
           exitCode: null,
@@ -513,6 +640,11 @@ export class AgentWorker implements WorkerRunner {
         }
         settled = true;
         void (async () => {
+          // Đóng proxy giấu khoá (nếu lần chạy này có dựng): nó chỉ
+          // sống theo lần chạy — settle là đích cuối của MỌI nhánh
+          // kết thúc nên đóng ở đây là đóng chắc chắn đúng một lần
+          // (close() tự nó an toàn khi gọi lặp).
+          await keyProxy?.close();
           // Lần chạy bị giết vì quá trần (thời gian/đầu ra) mà có
           // dãy kết liễu hộp (backend Docker — giết CLI không dừng
           // được container): chạy dãy đó TRƯỚC khi trả kết quả, để
