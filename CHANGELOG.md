@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 45: unmeasured verification is now visible on
+  the web dashboard.** Improvement 41 put a job in the status
+  report's `verifications` map only when at least one of its
+  verification runs was actually measured, so on the dashboard
+  a job whose verification ran but was never measured looked
+  exactly like a job that never verifies — while the `stats`
+  command (improvement 34) has always told the two apart. The
+  map now carries every job whose verification step ran at
+  least once (`verifiedRuns > 0`), with the same summary shape
+  as before, and the dashboard's duration label appends a
+  distinct segment for the ran-but-unmeasured case —
+  "kiểm chứng: N lần (chưa đo được thời lượng)" — next to the
+  unchanged measured segment "kiểm chứng: tổng <duration>
+  (N lần đo được)". Jobs that never verify still have no map
+  entry and keep the exact previous label, a dashboard with
+  no verification anywhere still renders byte-for-byte as
+  before, and no total is ever shown for an unmeasured step —
+  the "unmeasured ≠ 0" discipline of improvement 34 is kept;
+  only the *absence* of measurement is now stated instead of
+  hidden. No journal format or measurement changes: this is
+  purely the display layer consuming improvement 34's data.
+
 ## [0.6.0] — 2026-11-30
 
 ### Added

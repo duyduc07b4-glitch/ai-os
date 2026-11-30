@@ -1195,6 +1195,26 @@ characters, topics are truncated labels rather than
 rejected) stays a constant — it is a formatting rule,
 not a capacity limit.
 Tests 647 → 658 passed / 5 skipped.
+Newest (unmeasured verification on the dashboard,
+improvement 45): improvement 41 admitted a job to the
+status report's `verifications` map only when at least
+one verification run was actually measured, so on the
+dashboard a job whose verification ran unmeasured was
+indistinguishable from a job that never verifies — a
+distinction the `stats` command has drawn since
+improvement 34. The map now carries every job whose
+verification step ran at least once (`verifiedRuns >
+0`), with the same summary shape, and the duration
+label appends a distinct segment for the
+ran-but-unmeasured case — " · kiểm chứng: N lần (chưa
+đo được thời lượng)" — beside the unchanged measured
+segment. Jobs that never verify still have no entry
+and keep the exact previous label, a dashboard with
+no verification anywhere still renders byte-for-byte
+as before, and no total is ever fabricated for an
+unmeasured step: the absence of a measurement is now
+stated, not hidden.
+Tests 658 → 660 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
