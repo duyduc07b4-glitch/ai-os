@@ -80,6 +80,8 @@ describe("FileJobStore — hàng đợi lưu bền qua file JSON", () => {
     expect(loaded[0]?.weeklyAt).toBeNull();
     expect(loaded[0]?.monthlyDay).toBeNull();
     expect(loaded[0]?.monthlyAt).toBeNull();
+    // Bản cũ hơn nữa cũng không có trường cronExpr (trước cải tiến 46).
+    expect(loaded[0]?.cronExpr).toBeNull();
     expect(loaded[0]?.title).toBe("Việc từ bản cũ");
   });
 
@@ -143,6 +145,28 @@ describe("FileJobStore — hàng đợi lưu bền qua file JSON", () => {
     // là 31/12 (tháng 11 chỉ có 30 ngày).
     expect(reloaded[0]?.nextRunAt).toBe("2026-11-30T09:00:00.000Z");
     expect(reloaded[1]?.nextRunAt).toBe("2026-12-31T09:00:00.000Z");
+  });
+
+  it("việc có lịch cron lưu rồi nạp lại nguyên vẹn trường cronExpr (cải tiến 46)", async () => {
+    const dir = await tempDir();
+    const path = join(dir, "queue.json");
+    const cronJob = createJob({
+      id: "job-cron",
+      title: "Hẹn theo cron",
+      kind: "shell",
+      commandLine: "date",
+      cost: 1,
+      createdAt: "2026-11-28T00:00:00.000Z",
+      cronExpr: "*/15 9-17 * * 1-5",
+      timeZone: "UTC",
+    });
+    await new FileJobStore(path).save([cronJob]);
+    const reloaded = await new FileJobStore(path).load();
+    expect(reloaded).toEqual([cronJob]);
+    expect(reloaded[0]?.cronExpr).toBe("*/15 9-17 * * 1-5");
+    // 28/11/2026 là Thứ bảy — ngoài Thứ hai–Thứ sáu: lần đầu là
+    // Thứ hai 30/11 lúc 09:00.
+    expect(reloaded[0]?.nextRunAt).toBe("2026-11-30T09:00:00.000Z");
   });
 });
 

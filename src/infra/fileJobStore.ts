@@ -64,9 +64,9 @@ export class FileJobStore implements JobStore {
       );
     }
     // File ghi bởi bản cũ (trước khi có phụ thuộc việc / việc định kỳ /
-    // sản phẩm đầu ra / trần thời gian riêng / lịch giờ tường) thiếu
-    // các trường mới — chuẩn hoá về giá trị mặc định "không có" để
-    // domain luôn thấy đủ trường.
+    // sản phẩm đầu ra / trần thời gian riêng / lịch giờ tường / lịch
+    // cron) thiếu các trường mới — chuẩn hoá về giá trị mặc định
+    // "không có" để domain luôn thấy đủ trường.
     return (parsed as Job[]).map((job) => ({
       ...job,
       dependsOn: Array.isArray(job.dependsOn) ? job.dependsOn : [],
@@ -77,6 +77,9 @@ export class FileJobStore implements JobStore {
       weeklyAt: typeof job.weeklyAt === "string" ? job.weeklyAt : null,
       monthlyDay: typeof job.monthlyDay === "number" ? job.monthlyDay : null,
       monthlyAt: typeof job.monthlyAt === "string" ? job.monthlyAt : null,
+      // Hồ sơ của bản cũ (trước cải tiến 46) không có biểu thức cron —
+      // chuẩn hoá về null (không hẹn lịch cron).
+      cronExpr: typeof job.cronExpr === "string" ? job.cronExpr : null,
       nextRunAt: typeof job.nextRunAt === "string" ? job.nextRunAt : null,
       worktreeSource:
         typeof job.worktreeSource === "string" ? job.worktreeSource : null,
