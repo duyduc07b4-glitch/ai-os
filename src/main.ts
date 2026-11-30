@@ -9,7 +9,9 @@ import {
   defaultPolicyConfig,
   findInvalidInjectionCap,
   findInvalidMemoryWriteCap,
+  findInvalidQueues,
   findInvalidTracingExport,
+  normalizeQueues,
   normalizeTracingExport,
   type PolicyConfig,
 } from "./domain/policy.js";
@@ -401,6 +403,24 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
       `File cấu hình ${configPath}: trường "${invalidWriteCap.field}" phải là một số nguyên từ ${invalidWriteCap.min} tới ${invalidWriteCap.max} (trần ghi của kho bộ nhớ dự án) — giá trị hiện tại: ${JSON.stringify(policy[invalidWriteCap.field])}. Sửa file rồi chạy lại.`,
     );
   }
+  // Các HÀNG ĐỢI có tên và trần riêng của chúng (cải tiến 47):
+  // khoá "queues" vắng = chỉ hàng đợi mặc định "default" (hợp
+  // lệ, mặc định). Khi có mặt, mọi tên hàng đợi phải đúng dạng
+  // và mọi cặp trần phải là số nguyên trong khoảng
+  // QUEUE_CAP_RANGES — việc kiểm nằm ở hàm thuần
+  // findInvalidQueues để kiểm thử độc lập được; qua kiểm xong
+  // thì chuẩn hoá ngay (chỉ giữ hai trường trần mỗi mục) để
+  // nhân chỉ thấy hình dạng sạch. Sai là ConfigFileError dừng
+  // ngay như mọi khoá khác: một trần hàng đợi gõ nhầm mà chạy
+  // âm thầm nghĩa là hàng đợi đó đóng băng (trần 0) hoặc nuốt
+  // hết chu kỳ (trần khổng lồ) trong im lặng.
+  const queuesProblem = findInvalidQueues(policy.queues as unknown);
+  if (queuesProblem !== null) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "queues" không hợp lệ — ${queuesProblem}. Sửa file rồi chạy lại; bỏ hẳn khoá "queues" để chỉ dùng hàng đợi mặc định "default".`,
+    );
+  }
+  policy.queues = normalizeQueues(policy.queues as unknown);
   return {
     policy,
     agentWorker: agentConfig,
