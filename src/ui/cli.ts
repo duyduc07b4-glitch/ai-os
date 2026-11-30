@@ -42,7 +42,7 @@ export interface CliDeps {
   dashboardToken: string | null;
 }
 
-const HELP = `AI OS v0.3 — hệ điều hành cho đội agent tự hành
+const HELP = `AI OS v0.4 — hệ điều hành cho đội agent tự hành
 
 Cách dùng: ai-os [--data <thư-mục>] <lệnh> [tuỳ chọn]
 
