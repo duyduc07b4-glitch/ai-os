@@ -967,6 +967,95 @@ describe("CLI — bước kiểm chứng: add --verify + dòng trạng thái ở
   });
 });
 
+describe("CLI — lịch cron: add --cron + nhãn ở list (cải tiến 46)", () => {
+  it("add --cron lưu biểu thức đã chuẩn hoá; list hiện lịch cron + lần chạy tiếp", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const sink = collect();
+    // Đồng hồ giả chốt ở Thứ bảy 2026-11-28T00:00Z: biểu thức giờ
+    // hành chính Thứ hai–Thứ sáu → lần đầu là Thứ hai 30/11 09:00Z.
+    expect(
+      await runCli(
+        [
+          "add",
+          "--title",
+          "Việc giờ hành chính",
+          "--kind",
+          "shell",
+          "--cmd",
+          "date",
+          "--cron",
+          "*/15 9-17 * * 1-5",
+        ],
+        deps,
+        sink.out,
+      ),
+    ).toBe(0);
+    const jobs = await deps.kernel.listJobs();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.cronExpr).toBe("*/15 9-17 * * 1-5");
+    expect(jobs[0]?.nextRunAt).toBe("2026-11-30T09:00:00.000Z");
+
+    const listSink = collect();
+    expect(await runCli(["list"], deps, listSink.out)).toBe(0);
+    expect(listSink.text()).toContain(
+      'lịch cron "*/15 9-17 * * 1-5", chạy tiếp: 2026-11-30T09:00:00.000Z',
+    );
+  });
+
+  it("add --cron sai bị từ chối ngay tại CLI với lỗi nêu rõ trường sai, không lọt việc nào", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const sink = collect();
+    expect(
+      await runCli(
+        [
+          "add",
+          "--title",
+          "Việc cron sai",
+          "--kind",
+          "shell",
+          "--cmd",
+          "date",
+          "--cron",
+          "61 * * * *",
+        ],
+        deps,
+        sink.out,
+      ),
+    ).toBe(1);
+    expect(sink.text()).toContain("trường phút (trường 1)");
+    expect(await deps.kernel.listJobs()).toHaveLength(0);
+  });
+
+  it("add --cron trùng với --daily là xung đột lịch, bị chặn ngay tại CLI", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const sink = collect();
+    expect(
+      await runCli(
+        [
+          "add",
+          "--title",
+          "Việc trùng lịch",
+          "--kind",
+          "shell",
+          "--cmd",
+          "date",
+          "--cron",
+          "0 9 * * *",
+          "--daily",
+          "09:00",
+        ],
+        deps,
+        sink.out,
+      ),
+    ).toBe(1);
+    expect(sink.text()).toContain("Xung đột lịch");
+    expect(await deps.kernel.listJobs()).toHaveLength(0);
+  });
+});
+
 describe("CLI — lệnh memory: kho bộ nhớ dự án (cải tiến 28)", () => {
   /** Kho nhớ giả trong bộ nhớ cho đường CLI (ui không import infra). */
   class MemMemoryStore implements MemoryStore {

@@ -267,6 +267,25 @@ describe("Bảng trạng thái web — nội dung từ kho giả", () => {
     expect(html).not.toContain("GÃY CHUỖI");
   });
 
+  it("hiện lịch cron của việc trong cột Lịch, cùng cách viết với CLI list (cải tiến 46)", async () => {
+    const fx = makeFixture();
+    await fx.kernel.enqueue({
+      title: "Việc theo cron",
+      kind: "mock",
+      commandLine: "echo cron",
+      cronExpr: "0 9 * * 1",
+    });
+    const html = await fetchDashboardPage(fx.deps);
+    // Đồng hồ giả của fixture bắt đầu Thứ bảy 28/11/2026 giờ UTC:
+    // Thứ hai kế tiếp theo biểu thức là 30/11 lúc 09:00Z. Dấu ngoặc
+    // kép quanh biểu thức bị escapeHtml đổi thành &quot; trên trang.
+    expect(html).toContain(
+      "lịch cron &quot;0 9 * * 1&quot;, chạy tiếp: 2026-11-30T09:00:00.000Z",
+    );
+    expect(html).toContain("NGUYÊN VẸN");
+    expect(html).not.toContain("GÃY CHUỖI");
+  });
+
   it("hiện sự kiện nhật ký gần nhất và trạng thái cổng đang chạy kèm trần mỗi chu kỳ", async () => {
     const fx = makeFixture();
     await seedScenario(fx);
@@ -628,6 +647,47 @@ describe("Máy chủ dashboard — điều khiển qua POST", () => {
 
       const events = (await fx.journal.all()).map((e) => e.event);
       expect(events).toContain("dashboard.job.add");
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("thêm việc qua POST kèm lịch cron: biểu thức đúng thì vào hàng đợi với lịch đó; sai thì 400 kèm lý do, không lọt việc (cải tiến 46)", async () => {
+    const fx = makeFixture();
+    const handle = await startDashboardServer(fx.deps, 0);
+    try {
+      const { cookie, csrf } = await login(handle.port);
+      const add = await httpRequest(handle.port, "POST", "/actions/add", {
+        headers: { cookie },
+        body: new URLSearchParams({
+          csrf,
+          title: "Việc cron qua web",
+          cmd: "echo cron-web",
+          cron: "0 9 * * 1",
+        }).toString(),
+      });
+      expect(add.status).toBe(303);
+      const jobs = await fx.kernel.listJobs();
+      const added = jobs.find((j) => j.title === "Việc cron qua web");
+      expect(added?.cronExpr).toBe("0 9 * * 1");
+      expect(added?.nextRunAt).toBe("2026-11-30T09:00:00.000Z");
+
+      const addBad = await httpRequest(handle.port, "POST", "/actions/add", {
+        headers: { cookie },
+        body: new URLSearchParams({
+          csrf,
+          title: "Việc cron sai qua web",
+          cmd: "echo cron-sai",
+          cron: "61 * * * *",
+        }).toString(),
+      });
+      expect(addBad.status).toBe(400);
+      expect(addBad.body).toContain("trường phút (trường 1)");
+      expect(
+        (await fx.kernel.listJobs()).find(
+          (j) => j.title === "Việc cron sai qua web",
+        ),
+      ).toBeUndefined();
     } finally {
       await handle.close();
     }

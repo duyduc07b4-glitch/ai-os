@@ -145,7 +145,9 @@ function renderControlsSection(controls: DashboardControls): string {
   <input type="hidden" name="csrf" value="${csrf}">
   <p><label>Tên việc <input type="text" name="title" required size="30"></label>
   <label>Lệnh shell <input type="text" name="cmd" required size="40"></label>
+  <label>Lịch cron (tuỳ chọn) <input type="text" name="cron" size="24" placeholder="*/15 9-17 * * 1-5"></label>
   <button type="submit">Thêm việc</button></p>
+  <p>Lịch cron để trống = việc một lần. Biểu thức cron 5 trường chuẩn theo giờ của máy chủ; sai dạng sẽ bị từ chối kèm lý do. Chú ý quy tắc OR kinh điển: cả ngày-trong-tháng và ngày-trong-tuần cùng bị giới hạn thì khớp một trong hai là chạy.</p>
 </form>
 <form method="post" action="/actions/stop">
   <input type="hidden" name="csrf" value="${csrf}">
@@ -198,6 +200,9 @@ export function scheduleLabel(job: Job): string {
   }
   if (job.monthlyDay !== null && job.monthlyAt !== null) {
     return `hằng tháng ngày ${job.monthlyDay} ${job.monthlyAt}, chạy tiếp: ${next}`;
+  }
+  if (job.cronExpr !== null) {
+    return `lịch cron "${job.cronExpr}", chạy tiếp: ${next}`;
   }
   if (job.everyMs !== null) {
     return `lặp mỗi ${job.everyMs}ms, chạy tiếp: ${next}`;
@@ -907,17 +912,31 @@ async function handleRequest(
           sendText(res, 400, "Cần cả tên việc và lệnh shell.\n");
           return;
         }
-        const job = await deps.kernel.enqueue({
-          title,
-          kind: "shell",
-          commandLine: cmd,
-        });
-        await logDashboardAction(
-          deps,
-          "dashboard.job.add",
-          job.id,
-          `Thêm việc qua bảng điều khiển: ${job.title}`,
-        );
+        // Ô lịch cron tuỳ chọn: để trống = việc một lần như trước.
+        // Biểu thức sai bị nhân (createJob) từ chối — bắt lỗi ở đây
+        // để trả 400 kèm lý do rõ ràng thay vì lỗi 500 chung chung.
+        const cronRaw = (form.get("cron") ?? "").trim();
+        try {
+          const job = await deps.kernel.enqueue({
+            title,
+            kind: "shell",
+            commandLine: cmd,
+            cronExpr: cronRaw !== "" ? cronRaw : undefined,
+          });
+          await logDashboardAction(
+            deps,
+            "dashboard.job.add",
+            job.id,
+            `Thêm việc qua bảng điều khiển: ${job.title}`,
+          );
+        } catch (err) {
+          sendText(
+            res,
+            400,
+            `${err instanceof Error ? err.message : String(err)}\n`,
+          );
+          return;
+        }
         redirectHome(res);
         return;
       }

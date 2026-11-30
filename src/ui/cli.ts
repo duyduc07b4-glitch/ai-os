@@ -2,6 +2,7 @@
 // Ui chỉ nói chuyện với domain (nhân + cổng + bộ dựng báo cáo) —
 // không chạm thẳng vào infra; điểm lắp ráp (main.ts) nối dây.
 import { resolve } from "node:path";
+import { parseCronExpression } from "../domain/cron.js";
 import { formatTimeoutSeconds, type JobKind } from "../domain/job.js";
 import { verifyChain } from "../domain/journalChain.js";
 import { memoryEntryId } from "../domain/memory.js";
@@ -52,7 +53,7 @@ Lệnh:
   add --title "<tên>" --kind shell|mock --cmd "<dòng lệnh>" [--cost <n>]
       [--priority <n>] [--retries <n>] [--timeout <giây>]
       [--after <jobId>]... [--every <khoảng> | --at <thời điểm> | --daily <HH:MM>
-      | --weekly <thứ> <HH:MM> | --monthly <ngày> <HH:MM>]
+      | --weekly <thứ> <HH:MM> | --monthly <ngày> <HH:MM> | --cron "<biểu thức>"]
       [--worktree <thư-mục-nguồn>] [--verify "<lệnh kiểm chứng>"]
                                   Thêm một việc vào hàng đợi (priority càng
                                   lớn càng chạy trước; retries = số lần thử
@@ -99,7 +100,27 @@ Lệnh:
                                   2) thì BỎ QUA tháng đó — không chạy bù,
                                   không kẹp về ngày cuối tháng; chạy xong
                                   thì tự xếp lịch sang lần ngày hẹn kế
-                                  tiếp (cùng sự kiện trên))
+                                  tiếp (cùng sự kiện trên).
+                                  --cron "<biểu thức>" hẹn chạy theo
+                                  biểu thức CRON 5 trường chuẩn (phút
+                                  giờ ngày-trong-tháng tháng ngày-trong-
+                                  tuần, ví dụ "*/15 9-17 * * 1-5" = mỗi
+                                  15 phút từ 9h tới 17h, Thứ hai–Thứ sáu)
+                                  theo múi giờ của tiến trình: hỗ trợ *,
+                                  khoảng a-b, danh sách a,b,c, bước /n và
+                                  tên viết tắt tháng/thứ (jan, mon…);
+                                  0 và 7 đều là Chủ nhật. CHÚ Ý quy tắc
+                                  OR kinh điển: khi CẢ ngày-trong-tháng
+                                  VÀ ngày-trong-tuần cùng bị giới hạn,
+                                  việc chạy khi MỘT TRONG HAI khớp.
+                                  Không có trường giây, không nhận
+                                  macro @daily…; biểu thức sai bị từ
+                                  chối ngay lúc thêm việc, lỗi nêu rõ
+                                  trường/mục sai. Chạy xong thì tự xếp
+                                  lịch sang lần khớp kế tiếp (cùng sự
+                                  kiện job.rescheduled.wallclock); failed
+                                  hết lượt thử lại thì dừng hẳn như các
+                                  lịch khác.
                                   --worktree <thư-mục-nguồn> biến việc thành
                                   việc WORKTREE (kiểu git worktree): mỗi lần
                                   chạy, OS sao chép thư mục nguồn thành một
@@ -546,6 +567,20 @@ async function cmdAdd(
     monthlyDay = parsedDay;
     monthlyAt = timeRaw.trim();
   }
+  const cronRaw = flagValue(args, "--cron");
+  let cronExpr: string | undefined;
+  if (cronRaw !== null) {
+    // Kiểm tra biểu thức ngay tại CLI để lỗi hiện rõ tại chỗ gõ lệnh
+    // (createJob ở domain cũng đọc lại lần nữa cho mọi đường nạp);
+    // giá trị truyền xuống là biểu thức GỐC — domain chuẩn hoá.
+    try {
+      parseCronExpression(cronRaw);
+    } catch (err) {
+      out(`${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+    cronExpr = cronRaw;
+  }
   const worktreeRaw = flagValue(args, "--worktree");
   // Đường nguồn worktree được phân giải thành TUYỆT ĐỐI ngay tại CLI
   // (theo thư mục làm việc của người gọi): hồ sơ việc chỉ lưu đường
@@ -565,6 +600,7 @@ async function cmdAdd(
     dailyRaw !== null ? "--daily" : null,
     weeklyPair !== null ? "--weekly" : null,
     monthlyPair !== null ? "--monthly" : null,
+    cronRaw !== null ? "--cron" : null,
   ].filter((flag) => flag !== null);
   if (scheduleFlags.length > 1) {
     out(
@@ -589,6 +625,7 @@ async function cmdAdd(
       weeklyAt,
       monthlyDay,
       monthlyAt,
+      cronExpr,
       worktreeSource,
       verifyCommand,
     });
@@ -672,7 +709,9 @@ async function cmdList(
             ? `, lịch tường hằng tuần ${formatWeekday(job.weeklyDay)} ${job.weeklyAt}, chạy tiếp: ${job.nextRunAt ?? "—"}`
             : job.monthlyDay !== null && job.monthlyAt !== null
               ? `, lịch tường hằng tháng ngày ${job.monthlyDay} ${job.monthlyAt}, chạy tiếp: ${job.nextRunAt ?? "—"}`
-              : "";
+              : job.cronExpr !== null
+                ? `, lịch cron "${job.cronExpr}", chạy tiếp: ${job.nextRunAt ?? "—"}`
+                : "";
     const wt =
       job.worktreeSource !== null
         ? `, worktree: ${job.worktreeSource}` +
