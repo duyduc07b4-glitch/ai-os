@@ -240,10 +240,8 @@ export interface PolicyConfig {
    * Trần ký tự nội dung MỖI mục nhớ được tiêm vào prompt của việc
    * agent (cải tiến 31 — trước là hằng số
    * AGENT_MEMORY_PER_ENTRY_CHARS trong domain/memory.ts): mặc
-   * định 1.000 = giá trị cũ. Đây là trần TIÊM (đọc) — các trần
-   * GHI của kho nhớ (độ dài nội dung khi ghi, số mục mỗi lần
-   * chạy, tổng dung lượng kho) vẫn là hằng số trong
-   * domain/memory.ts, không thuộc nhóm khoá này.
+   * định 1.000 = giá trị cũ. Đây là trần TIÊM (đọc); các trần
+   * GHI của kho nhớ có ba khoá riêng ngay dưới đây (cải tiến 44).
    */
   memoryPerEntryChars: number;
   /**
@@ -254,6 +252,37 @@ export interface PolicyConfig {
    * trần ngữ cảnh phụ thuộc ở trên.
    */
   memoryTotalChars: number;
+  /**
+   * Trần số mục nhớ một lần chạy agent được GHI vào kho (cải
+   * tiến 44 — trước là hằng số MEMORY_MAX_WRITES_PER_RUN trong
+   * domain/memory.ts): mặc định 5 = đúng giá trị cũ, nên không
+   * đặt khoá này thì hành vi không đổi một byte. Đây là trần
+   * GHI — cặp với ba trần tiêm của cải tiến 31 ở trên. Chủ nâng
+   * lên khi một lần chạy dài thật sự để lại nhiều tri thức đáng
+   * giữ, hạ xuống khi muốn kho chỉ nhận rất ít mỗi lần chạy.
+   * Khoảng hợp lệ xem MEMORY_WRITE_CAP_RANGES; điểm lắp ráp
+   * kiểm khi nạp config — sai kiểu/ngoài khoảng là
+   * ConfigFileError dừng khởi động.
+   */
+  memoryWriteMaxEntriesPerRun: number;
+  /**
+   * Trần ký tự NỘI DUNG của một mục nhớ khi GHI vào kho (cải
+   * tiến 44 — trước là hằng số MEMORY_ENTRY_MAX_CHARS): mặc
+   * định 1.000 = giá trị cũ. Nội dung dài hơn trần bị BỎ QUA
+   * khi ghi (kèm sự kiện nhật ký job.memory.skipped như cũ) —
+   * khác trần tiêm memoryPerEntryChars ở chỗ tiêm thì CẮT kèm
+   * ghi chú, còn ghi thì bỏ hẳn vì cắt giữa câu là hỏng một sự
+   * thật.
+   */
+  memoryWriteMaxEntryChars: number;
+  /**
+   * Trần TỔNG dung lượng kho nhớ (ký tự — tổng độ dài chủ đề +
+   * nội dung của mọi mục; cải tiến 44 — trước là hằng số
+   * MEMORY_STORE_MAX_CHARS): mặc định 200.000 = giá trị cũ.
+   * Kho chạm trần thì mục mới bị bỏ qua khi ghi; chủ dọn kho
+   * bằng lệnh `memory remove <id>` (cải tiến 32).
+   */
+  memoryWriteMaxStoreChars: number;
 }
 
 export const defaultPolicyConfig: PolicyConfig = {
@@ -293,6 +322,9 @@ export const defaultPolicyConfig: PolicyConfig = {
   agentContextTotalChars: 8_000,
   memoryPerEntryChars: 1_000,
   memoryTotalChars: 4_000,
+  memoryWriteMaxEntriesPerRun: 5,
+  memoryWriteMaxEntryChars: 1_000,
+  memoryWriteMaxStoreChars: 200_000,
 };
 
 /** Bốn khoá TRẦN TIÊM vào prompt của việc agent (cải tiến 31). */
@@ -334,6 +366,61 @@ export function findInvalidInjectionCap(
 ): { field: InjectionCapField; min: number; max: number } | null {
   for (const field of Object.keys(INJECTION_CAP_RANGES) as InjectionCapField[]) {
     const range = INJECTION_CAP_RANGES[field];
+    const value: unknown = config[field];
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < range.min ||
+      value > range.max
+    ) {
+      return { field, min: range.min, max: range.max };
+    }
+  }
+  return null;
+}
+
+/** Ba khoá TRẦN GHI của kho nhớ dự án (cải tiến 44). */
+export type MemoryWriteCapField =
+  | "memoryWriteMaxEntriesPerRun"
+  | "memoryWriteMaxEntryChars"
+  | "memoryWriteMaxStoreChars";
+
+/**
+ * Khoảng hợp lệ của ba khoá trần ghi bộ nhớ: số nguyên dương.
+ * Trần mỗi lần chạy tối đa 1.000 mục (một lần chạy để lại hơn
+ * nghìn mục là xả rác, không phải ghi nhớ); trần mỗi mục tối
+ * đa 100.000 ký tự như các trần mỗi-phần khác; trần tổng kho
+ * tối đa 10.000.000 ký tự — kho được nạp trọn vào bộ nhớ mỗi
+ * lần đọc nên phải có trần cứng, nhưng 10 triệu ký tự đã gấp
+ * 50 lần mặc định, đủ cho mọi dự án thật. Điểm lắp ráp dùng
+ * đúng bảng này để kiểm config.json (xem
+ * findInvalidMemoryWriteCap).
+ */
+export const MEMORY_WRITE_CAP_RANGES: Record<
+  MemoryWriteCapField,
+  { min: number; max: number }
+> = {
+  memoryWriteMaxEntriesPerRun: { min: 1, max: 1_000 },
+  memoryWriteMaxEntryChars: { min: 1, max: 100_000 },
+  memoryWriteMaxStoreChars: { min: 1, max: 10_000_000 },
+};
+
+/**
+ * Tìm khoá trần ghi bộ nhớ ĐẦU TIÊN không hợp lệ trong cấu
+ * hình — cùng hợp đồng với findInvalidInjectionCap của cải
+ * tiến 31: trả kèm khoảng đúng để điểm lắp ráp dựng thông
+ * điệp ConfigFileError; mọi khoá đều hợp lệ → null. Hàm
+ * thuần để kiểm thử độc lập; thứ tự xét cố định theo
+ * MEMORY_WRITE_CAP_RANGES nên thông điệp lỗi ổn định khi
+ * nhiều khoá cùng sai.
+ */
+export function findInvalidMemoryWriteCap(
+  config: PolicyConfig,
+): { field: MemoryWriteCapField; min: number; max: number } | null {
+  for (const field of Object.keys(
+    MEMORY_WRITE_CAP_RANGES,
+  ) as MemoryWriteCapField[]) {
+    const range = MEMORY_WRITE_CAP_RANGES[field];
     const value: unknown = config[field];
     if (
       typeof value !== "number" ||

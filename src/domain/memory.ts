@@ -31,10 +31,21 @@ export const MEMORY_MARKER_PREFIX = "AIOS-MEMORY:";
 /** Trần độ dài CHỦ ĐỀ của một mục nhớ (ký tự) — dài hơn thì chủ đề bị cắt ở chừng này khi ghi. */
 export const MEMORY_TOPIC_MAX_CHARS = 120;
 
-/** Trần độ dài NỘI DUNG của một mục nhớ (ký tự) — dài hơn thì mục bị BỎ QUA khi ghi (cắt giữa câu là hỏng một sự thật). */
+/**
+ * Trần độ dài NỘI DUNG của một mục nhớ (ký tự) — dài hơn thì mục bị BỎ QUA khi ghi (cắt giữa câu là hỏng một sự thật).
+ * Từ cải tiến 44 đây là GIÁ TRỊ MẶC ĐỊNH của khoá cấu hình
+ * PolicyConfig.memoryWriteMaxEntryChars — nhân truyền giá trị
+ * cấu hình vào planMemoryWrites, và defaultPolicyConfig mang
+ * đúng hằng số này.
+ */
 export const MEMORY_ENTRY_MAX_CHARS = 1_000;
 
-/** Trần số mục một lần chạy agent được ghi vào kho — chống một lần chạy xả rác cả kho. */
+/**
+ * Trần số mục một lần chạy agent được ghi vào kho — chống một lần chạy xả rác cả kho.
+ * Từ cải tiến 44 đây là GIÁ TRỊ MẶC ĐỊNH của khoá cấu hình
+ * PolicyConfig.memoryWriteMaxEntriesPerRun (như
+ * MEMORY_ENTRY_MAX_CHARS ở trên).
+ */
 export const MEMORY_MAX_WRITES_PER_RUN = 5;
 
 /**
@@ -44,9 +55,34 @@ export const MEMORY_MAX_WRITES_PER_RUN = 5;
  * trần nội dung — đủ cho một dự án. Chủ dọn kho bằng lệnh
  * `memory remove <id>` (cải tiến 32): việc GHI vẫn chỉ-ghi-thêm,
  * còn xoá là hành động tường minh của chủ qua CLI, có ghi nhật
- * ký memory.removed để truy vết.
+ * ký memory.removed để truy vết. Từ cải tiến 44 đây là GIÁ TRỊ
+ * MẶC ĐỊNH của khoá cấu hình PolicyConfig.memoryWriteMaxStoreChars
+ * (như hai hằng số ghi ở trên).
  */
 export const MEMORY_STORE_MAX_CHARS = 200_000;
+
+/**
+ * Bộ ba trần GHI bộ nhớ — nhân lấy từ PolicyConfig (cải tiến
+ * 44); planMemoryWrites / describeMemorySkipReason vắng tham
+ * số này thì dùng DEFAULT_MEMORY_WRITE_CAPS (đúng ba hằng số
+ * cũ), nên đường gọi không truyền trần thì hành vi không đổi
+ * một byte.
+ */
+export interface MemoryWriteCaps {
+  /** Số mục tối đa ghi trong một lần chạy (MEMORY_MAX_WRITES_PER_RUN). */
+  maxEntriesPerRun: number;
+  /** Độ dài nội dung tối đa của một mục khi ghi (MEMORY_ENTRY_MAX_CHARS). */
+  maxEntryChars: number;
+  /** Tổng dung lượng kho tối đa, tính bằng ký tự chủ đề + nội dung (MEMORY_STORE_MAX_CHARS). */
+  maxStoreChars: number;
+}
+
+/** Bộ ba trần ghi MẶC ĐỊNH — đúng ba hằng số gốc của cải tiến 28. */
+export const DEFAULT_MEMORY_WRITE_CAPS: MemoryWriteCaps = {
+  maxEntriesPerRun: MEMORY_MAX_WRITES_PER_RUN,
+  maxEntryChars: MEMORY_ENTRY_MAX_CHARS,
+  maxStoreChars: MEMORY_STORE_MAX_CHARS,
+};
 
 /**
  * ĐỊNH DANH ỔN ĐỊNH của một mục nhớ (cải tiến 32): 16 ký tự hex
@@ -94,9 +130,8 @@ export const AGENT_MEMORY_TOTAL_CHARS = 4_000;
 /**
  * Cặp trần TIÊM bộ nhớ (ký tự) — nhân lấy từ PolicyConfig (cải
  * tiến 31); buildMemoryContext vắng tham số này thì dùng hai
- * hằng số mặc định ở trên. Các trần GHI (MEMORY_ENTRY_MAX_CHARS,
- * MEMORY_MAX_WRITES_PER_RUN, MEMORY_STORE_MAX_CHARS) KHÔNG nằm
- * trong cặp này — chúng vẫn là hằng số.
+ * hằng số mặc định ở trên. Các trần GHI có bộ ba riêng
+ * (MemoryWriteCaps, cải tiến 44), không nằm trong cặp này.
  */
 export interface MemoryContextCaps {
   perEntryChars: number;
@@ -302,13 +337,13 @@ export function extractMemoryWrites(output: string): MemoryWriteCandidate[] {
 
 /** Lý do một đề xuất ghi nhớ bị bỏ qua khi lập kế hoạch ghi. */
 export type MemoryWriteSkipReason =
-  /** Nội dung dài hơn MEMORY_ENTRY_MAX_CHARS. */
+  /** Nội dung dài hơn trần ghi mỗi mục hiệu lực (mặc định MEMORY_ENTRY_MAX_CHARS). */
   | "content-too-long"
-  /** Lần chạy này đã ghi đủ MEMORY_MAX_WRITES_PER_RUN mục. */
+  /** Lần chạy này đã ghi đủ trần số mục mỗi lần chạy hiệu lực (mặc định MEMORY_MAX_WRITES_PER_RUN). */
   | "per-run-limit"
   /** Kho đã có đúng mục này (cùng chủ đề + cùng nội dung) — ghi lại là nhân đôi rác. */
   | "duplicate"
-  /** Kho đã chạm trần MEMORY_STORE_MAX_CHARS. */
+  /** Kho đã chạm trần tổng dung lượng hiệu lực (mặc định MEMORY_STORE_MAX_CHARS). */
   | "store-full";
 
 /** Một đề xuất bị bỏ qua, kèm lý do — nguyên liệu cho sự kiện nhật ký job.memory.skipped. */
@@ -338,13 +373,17 @@ function entrySizeChars(entry: MemoryEntry): number {
  * thật, khác nội dung). Các dòng được xét theo đúng thứ tự xuất
  * hiện; dòng bị bỏ qua (bất kỳ lý do nào) KHÔNG tính vào suất
  * mỗi-lần-chạy — chỉ mục THẬT SỰ ghi mới tính, nên một dòng rác
- * ở đầu mẻ không ăn mất suất của các dòng tốt phía sau.
+ * ở đầu mẻ không ăn mất suất của các dòng tốt phía sau. Ba trần
+ * ghi lấy từ tham số `caps` (nhân truyền từ PolicyConfig, cải
+ * tiến 44), vắng tham số thì là DEFAULT_MEMORY_WRITE_CAPS —
+ * đúng ba hằng số gốc của cải tiến 28.
  */
 export function planMemoryWrites(
   existing: readonly MemoryEntry[],
   candidates: readonly MemoryWriteCandidate[],
   source: string,
   at: string,
+  caps: MemoryWriteCaps = DEFAULT_MEMORY_WRITE_CAPS,
 ): MemoryWritePlan {
   const toWrite: MemoryEntry[] = [];
   const skipped: MemoryWriteSkip[] = [];
@@ -360,7 +399,7 @@ export function planMemoryWrites(
       candidate.topic.length > MEMORY_TOPIC_MAX_CHARS
         ? candidate.topic.slice(0, MEMORY_TOPIC_MAX_CHARS)
         : candidate.topic;
-    if (candidate.content.length > MEMORY_ENTRY_MAX_CHARS) {
+    if (candidate.content.length > caps.maxEntryChars) {
       skipped.push({ candidate, reason: "content-too-long" });
       continue;
     }
@@ -369,7 +408,7 @@ export function planMemoryWrites(
       skipped.push({ candidate, reason: "duplicate" });
       continue;
     }
-    if (toWrite.length >= MEMORY_MAX_WRITES_PER_RUN) {
+    if (toWrite.length >= caps.maxEntriesPerRun) {
       skipped.push({ candidate, reason: "per-run-limit" });
       continue;
     }
@@ -379,7 +418,7 @@ export function planMemoryWrites(
       source,
       at,
     };
-    if (storeChars + entrySizeChars(entry) > MEMORY_STORE_MAX_CHARS) {
+    if (storeChars + entrySizeChars(entry) > caps.maxStoreChars) {
       skipped.push({ candidate, reason: "store-full" });
       continue;
     }
@@ -390,16 +429,25 @@ export function planMemoryWrites(
   return { toWrite, skipped };
 }
 
-/** Câu mô tả ngắn một lý do bỏ qua — dùng chung cho nhật ký nhân và thông báo CLI. */
-export function describeMemorySkipReason(reason: MemoryWriteSkipReason): string {
+/**
+ * Câu mô tả ngắn một lý do bỏ qua — dùng chung cho nhật ký nhân
+ * và thông báo CLI. Các con số trong câu là TRẦN HIỆU LỰC đã
+ * áp (tham số `caps`, nhân truyền từ PolicyConfig — cải tiến
+ * 44): vắng tham số thì là ba hằng số mặc định, câu chữ y hệt
+ * trước cải tiến 44.
+ */
+export function describeMemorySkipReason(
+  reason: MemoryWriteSkipReason,
+  caps: MemoryWriteCaps = DEFAULT_MEMORY_WRITE_CAPS,
+): string {
   switch (reason) {
     case "content-too-long":
-      return `nội dung dài hơn trần ${MEMORY_ENTRY_MAX_CHARS} ký tự`;
+      return `nội dung dài hơn trần ${caps.maxEntryChars} ký tự`;
     case "per-run-limit":
-      return `quá trần ${MEMORY_MAX_WRITES_PER_RUN} mục mỗi lần chạy`;
+      return `quá trần ${caps.maxEntriesPerRun} mục mỗi lần chạy`;
     case "duplicate":
       return "trùng hệt một mục đã có trong kho";
     case "store-full":
-      return `kho đã chạm trần ${MEMORY_STORE_MAX_CHARS} ký tự`;
+      return `kho đã chạm trần ${caps.maxStoreChars} ký tự`;
   }
 }

@@ -2876,6 +2876,67 @@ describe("Kernel — bộ nhớ dài hạn cho việc agent (cải tiến 28)", 
     expect(skipped[0]?.message).toContain("Bỏ qua 2 đề xuất");
   });
 
+  it("(cải tiến 44) trần ghi đặt qua cấu hình: nâng memoryWriteMaxEntriesPerRun lên 10 → ghi cả 7 mục, không sự kiện bỏ qua", async () => {
+    const memoryStore = new MemMemoryStore();
+    const output = Array.from(
+      { length: 7 },
+      (_, i) => `AIOS-MEMORY: chủ đề giả ${i} | nội dung giả số ${i}`,
+    ).join("\n");
+    const agentWorker = new FixedOutputAgentWorker(output);
+    const { kernel, journal } = makeMemoryKernel(
+      { ...memoryOn, memoryWriteMaxEntriesPerRun: 10 },
+      { agent: agentWorker },
+      memoryStore,
+    );
+    await kernel.enqueue({
+      title: "Việc nói nhiều",
+      kind: "agent",
+      commandLine: "Làm việc gì đó dài",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect((await kernel.listJobs())[0]?.status).toBe("done");
+    expect(memoryStore.entries).toHaveLength(7);
+    expect(
+      journal.entries.filter((e) => e.event === "job.memory.skipped"),
+    ).toEqual([]);
+  });
+
+  it("(cải tiến 44) hạ trần qua cấu hình cũng có hiệu lực: trần 2 mục + trần nội dung 10 ký tự → sự kiện bỏ qua nêu đúng số hiệu lực", async () => {
+    const memoryStore = new MemMemoryStore();
+    const output = [
+      "AIOS-MEMORY: một | ngắn",
+      "AIOS-MEMORY: hai | ngắn",
+      "AIOS-MEMORY: ba | ngắn",
+      "AIOS-MEMORY: dài | nội dung này dài hơn mười ký tự",
+    ].join("\n");
+    const agentWorker = new FixedOutputAgentWorker(output);
+    const { kernel, journal } = makeMemoryKernel(
+      {
+        ...memoryOn,
+        memoryWriteMaxEntriesPerRun: 2,
+        memoryWriteMaxEntryChars: 10,
+      },
+      { agent: agentWorker },
+      memoryStore,
+    );
+    await kernel.enqueue({
+      title: "Việc bị trần cấu hình chặn",
+      kind: "agent",
+      commandLine: "Làm việc gì đó",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect((await kernel.listJobs())[0]?.status).toBe("done");
+    expect(memoryStore.entries).toHaveLength(2);
+    const skipped = journal.entries.filter(
+      (e) => e.event === "job.memory.skipped",
+    );
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]?.message).toContain("quá trần 2 mục mỗi lần chạy");
+    expect(skipped[0]?.message).toContain("nội dung dài hơn trần 10 ký tự");
+  });
+
   it("(e) công tắc TẮT (mặc định): không tiêm, không trích, không sự kiện bộ nhớ — hành vi như trước", async () => {
     const memoryStore = new MemMemoryStore();
     memoryStore.entries.push({

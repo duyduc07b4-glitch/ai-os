@@ -3,8 +3,10 @@ import {
   defaultPolicyConfig,
   evaluateJob,
   findInvalidInjectionCap,
+  findInvalidMemoryWriteCap,
   findInvalidTracingExport,
   INJECTION_CAP_RANGES,
+  MEMORY_WRITE_CAP_RANGES,
   normalizeTracingExport,
   planCycle,
   TRACING_EXPORT_DEFAULT_TIMEOUT_MS,
@@ -244,6 +246,84 @@ describe("trần tiêm vào prompt agent (cải tiến 31) — mặc định + k
       expect(invalid?.field).toBe(field);
       expect(invalid?.min).toBe(INJECTION_CAP_RANGES[field].min);
       expect(invalid?.max).toBe(INJECTION_CAP_RANGES[field].max);
+    }
+  });
+});
+
+describe("trần ghi bộ nhớ dự án (cải tiến 44) — mặc định + kiểm hợp lệ", () => {
+  it("(a) mặc định trong defaultPolicyConfig đúng bằng các hằng số ghi cũ: 5 / 1.000 / 200.000", () => {
+    expect(defaultPolicyConfig.memoryWriteMaxEntriesPerRun).toBe(5);
+    expect(defaultPolicyConfig.memoryWriteMaxEntryChars).toBe(1_000);
+    expect(defaultPolicyConfig.memoryWriteMaxStoreChars).toBe(200_000);
+  });
+
+  it("(a) cấu hình mặc định và cấu hình đặt trần ghi hợp lệ đều qua kiểm", () => {
+    expect(findInvalidMemoryWriteCap(defaultPolicyConfig)).toBeNull();
+    const custom: PolicyConfig = {
+      ...defaultPolicyConfig,
+      memoryWriteMaxEntriesPerRun: 12,
+      memoryWriteMaxEntryChars: 2_500,
+      memoryWriteMaxStoreChars: 500_000,
+    };
+    expect(findInvalidMemoryWriteCap(custom)).toBeNull();
+    // Hai đầu khoảng đều hợp lệ:
+    const edges: PolicyConfig = {
+      ...defaultPolicyConfig,
+      memoryWriteMaxEntriesPerRun:
+        MEMORY_WRITE_CAP_RANGES.memoryWriteMaxEntriesPerRun.max,
+      memoryWriteMaxEntryChars:
+        MEMORY_WRITE_CAP_RANGES.memoryWriteMaxEntryChars.min,
+      memoryWriteMaxStoreChars:
+        MEMORY_WRITE_CAP_RANGES.memoryWriteMaxStoreChars.max,
+    };
+    expect(findInvalidMemoryWriteCap(edges)).toBeNull();
+  });
+
+  it("(c) sai kiểu (chuỗi), số lẻ, 0, âm, quá khoảng đều bị bắt kèm đúng trường + khoảng", () => {
+    const cases: {
+      patch: Partial<PolicyConfig>;
+      field: keyof typeof MEMORY_WRITE_CAP_RANGES;
+    }[] = [
+      {
+        patch: {
+          memoryWriteMaxEntriesPerRun: "5" as unknown as number,
+        },
+        field: "memoryWriteMaxEntriesPerRun",
+      },
+      {
+        patch: { memoryWriteMaxEntryChars: 1000.5 },
+        field: "memoryWriteMaxEntryChars",
+      },
+      { patch: { memoryWriteMaxStoreChars: 0 }, field: "memoryWriteMaxStoreChars" },
+      {
+        patch: { memoryWriteMaxEntriesPerRun: -1 },
+        field: "memoryWriteMaxEntriesPerRun",
+      },
+      {
+        patch: { memoryWriteMaxEntriesPerRun: 1_001 },
+        field: "memoryWriteMaxEntriesPerRun",
+      },
+      {
+        patch: { memoryWriteMaxEntryChars: 100_001 },
+        field: "memoryWriteMaxEntryChars",
+      },
+      {
+        patch: { memoryWriteMaxStoreChars: 10_000_001 },
+        field: "memoryWriteMaxStoreChars",
+      },
+      {
+        patch: { memoryWriteMaxStoreChars: Number.NaN },
+        field: "memoryWriteMaxStoreChars",
+      },
+    ];
+    for (const { patch, field } of cases) {
+      const invalid = findInvalidMemoryWriteCap({
+        ...defaultPolicyConfig,
+        ...patch,
+      });
+      expect(invalid?.field).toBe(field);
+      expect(invalid?.min).toBe(MEMORY_WRITE_CAP_RANGES[field].min);
+      expect(invalid?.max).toBe(MEMORY_WRITE_CAP_RANGES[field].max);
     }
   });
 });

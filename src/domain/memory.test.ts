@@ -5,16 +5,19 @@ import { createJob, type Job } from "./job.js";
 import {
   AGENT_MEMORY_PER_ENTRY_CHARS,
   AGENT_MEMORY_TOTAL_CHARS,
+  DEFAULT_MEMORY_WRITE_CAPS,
   MEMORY_ENTRY_MAX_CHARS,
   MEMORY_MAX_WRITES_PER_RUN,
   MEMORY_STORE_MAX_CHARS,
   MEMORY_TOPIC_MAX_CHARS,
   buildMemoryContext,
+  describeMemorySkipReason,
   extractMemoryWrites,
   memoryEntryId,
   planMemoryWrites,
   scoreMemoryEntry,
   tokenizeForMatch,
+  type MemoryWriteCaps,
 } from "./memory.js";
 import type { MemoryEntry } from "./ports.js";
 
@@ -323,6 +326,122 @@ describe("memory — planMemoryWrites (các trần ghi)", () => {
     );
     expect(plan.toWrite).toEqual([]);
     expect(plan.skipped[0]?.reason).toBe("store-full");
+  });
+});
+
+describe("memory — trần ghi từ cấu hình (cải tiến 44)", () => {
+  const at = "2026-11-30T00:00:00.000Z";
+
+  it("DEFAULT_MEMORY_WRITE_CAPS đúng bằng ba hằng số gốc của cải tiến 28", () => {
+    expect(DEFAULT_MEMORY_WRITE_CAPS).toEqual({
+      maxEntriesPerRun: MEMORY_MAX_WRITES_PER_RUN,
+      maxEntryChars: MEMORY_ENTRY_MAX_CHARS,
+      maxStoreChars: MEMORY_STORE_MAX_CHARS,
+    });
+  });
+
+  it("(b) nâng trần mỗi lần chạy qua caps → ghi được nhiều hơn mặc định 5 mục", () => {
+    const caps: MemoryWriteCaps = {
+      ...DEFAULT_MEMORY_WRITE_CAPS,
+      maxEntriesPerRun: 10,
+    };
+    const candidates = Array.from({ length: 7 }, (_, i) => ({
+      topic: `mục giả ${i}`,
+      content: `nội dung giả số ${i}`,
+    }));
+    const plan = planMemoryWrites([], candidates, "job-9", at, caps);
+    expect(plan.toWrite).toHaveLength(7);
+    expect(plan.skipped).toEqual([]);
+  });
+
+  it("(b) nâng trần độ dài nội dung → mục dài hơn 1.000 ký tự được ghi; ở mặc định thì bị bỏ", () => {
+    const longContent = "z".repeat(MEMORY_ENTRY_MAX_CHARS + 500);
+    const atDefault = planMemoryWrites(
+      [],
+      [{ topic: "dài", content: longContent }],
+      "job-9",
+      at,
+    );
+    expect(atDefault.toWrite).toEqual([]);
+    expect(atDefault.skipped[0]?.reason).toBe("content-too-long");
+
+    const caps: MemoryWriteCaps = {
+      ...DEFAULT_MEMORY_WRITE_CAPS,
+      maxEntryChars: 2_000,
+    };
+    const raised = planMemoryWrites(
+      [],
+      [{ topic: "dài", content: longContent }],
+      "job-9",
+      at,
+      caps,
+    );
+    expect(raised.skipped).toEqual([]);
+    expect(raised.toWrite).toHaveLength(1);
+    expect(raised.toWrite[0]?.content).toBe(longContent);
+  });
+
+  it("(b) nâng trần tổng kho → ghi được vào kho mà mặc định coi là đã đầy", () => {
+    const filler = entry({
+      topic: "filler",
+      content: "f".repeat(MEMORY_STORE_MAX_CHARS),
+    });
+    const caps: MemoryWriteCaps = {
+      ...DEFAULT_MEMORY_WRITE_CAPS,
+      maxStoreChars: MEMORY_STORE_MAX_CHARS * 2,
+    };
+    const plan = planMemoryWrites(
+      [filler],
+      [{ topic: "mới", content: "nội dung mới" }],
+      "job-9",
+      at,
+      caps,
+    );
+    expect(plan.skipped).toEqual([]);
+    expect(plan.toWrite).toHaveLength(1);
+  });
+
+  it("(b) hạ trần qua caps cũng có hiệu lực: trần mỗi lần chạy 2 → mục thứ ba bị bỏ per-run-limit", () => {
+    const caps: MemoryWriteCaps = {
+      ...DEFAULT_MEMORY_WRITE_CAPS,
+      maxEntriesPerRun: 2,
+    };
+    const candidates = Array.from({ length: 3 }, (_, i) => ({
+      topic: `mục giả ${i}`,
+      content: `nội dung giả số ${i}`,
+    }));
+    const plan = planMemoryWrites([], candidates, "job-9", at, caps);
+    expect(plan.toWrite).toHaveLength(2);
+    expect(plan.skipped.map((skip) => skip.reason)).toEqual(["per-run-limit"]);
+  });
+
+  it("describeMemorySkipReason: mặc định nêu đúng ba hằng số cũ; caps tuỳ chỉnh nêu đúng số hiệu lực", () => {
+    expect(describeMemorySkipReason("content-too-long")).toBe(
+      `nội dung dài hơn trần ${MEMORY_ENTRY_MAX_CHARS} ký tự`,
+    );
+    expect(describeMemorySkipReason("per-run-limit")).toBe(
+      `quá trần ${MEMORY_MAX_WRITES_PER_RUN} mục mỗi lần chạy`,
+    );
+    expect(describeMemorySkipReason("store-full")).toBe(
+      `kho đã chạm trần ${MEMORY_STORE_MAX_CHARS} ký tự`,
+    );
+    const caps: MemoryWriteCaps = {
+      maxEntriesPerRun: 12,
+      maxEntryChars: 2_500,
+      maxStoreChars: 500_000,
+    };
+    expect(describeMemorySkipReason("content-too-long", caps)).toBe(
+      "nội dung dài hơn trần 2500 ký tự",
+    );
+    expect(describeMemorySkipReason("per-run-limit", caps)).toBe(
+      "quá trần 12 mục mỗi lần chạy",
+    );
+    expect(describeMemorySkipReason("store-full", caps)).toBe(
+      "kho đã chạm trần 500000 ký tự",
+    );
+    expect(describeMemorySkipReason("duplicate", caps)).toBe(
+      "trùng hệt một mục đã có trong kho",
+    );
   });
 });
 

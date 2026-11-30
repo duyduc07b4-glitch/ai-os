@@ -41,6 +41,7 @@ import {
   extractMemoryWrites,
   planMemoryWrites,
   type MemoryContext,
+  type MemoryWriteCaps,
 } from "./memory.js";
 import { filterCommandOutput } from "./outputFilter.js";
 import { evaluateJob, planCycle, type PolicyConfig } from "./policy.js";
@@ -717,6 +718,24 @@ export class Kernel {
   }
 
   /**
+   * Bộ ba TRẦN GHI bộ nhớ hiệu lực, lấy từ CẤU HÌNH (cải tiến
+   * 44 — như cách các trần tiêm lấy từ PolicyConfig ở cải tiến
+   * 31): mặc định của PolicyConfig đúng bằng ba hằng số cũ của
+   * domain/memory.ts nên không đặt khoá thì kế hoạch ghi và câu
+   * lý do bỏ qua không đổi một byte. Cả hai đường ghi (thu
+   * hoạch từ việc agent và lệnh `memory add` của chủ) dùng
+   * chung bộ ba này.
+   */
+  private memoryWriteCaps(): MemoryWriteCaps {
+    const config = this.deps.config;
+    return {
+      maxEntriesPerRun: config.memoryWriteMaxEntriesPerRun,
+      maxEntryChars: config.memoryWriteMaxEntryChars,
+      maxStoreChars: config.memoryWriteMaxStoreChars,
+    };
+  }
+
+  /**
    * THU HOẠCH BỘ NHỚ từ đầu ra của một lần chạy agent (cải tiến
    * 28): trích các dòng AIOS-MEMORY: (domain/memory.ts), lập kế
    * hoạch ghi qua các trần so với kho hiện tại, ghi các mục đạt
@@ -739,11 +758,13 @@ export class Kernel {
     }
     try {
       const existing = await store.list();
+      const caps = this.memoryWriteCaps();
       const plan = planMemoryWrites(
         existing,
         candidates,
         job.id,
         this.deps.clock.nowIso(),
+        caps,
       );
       for (const entry of plan.toWrite) {
         await store.append(entry);
@@ -764,7 +785,7 @@ export class Kernel {
           `Bỏ qua ${plan.skipped.length} đề xuất ghi nhớ của việc "${job.title}": ${plan.skipped
             .map(
               (skip) =>
-                `"${skip.candidate.topic}" (${describeMemorySkipReason(skip.reason)})`,
+                `"${skip.candidate.topic}" (${describeMemorySkipReason(skip.reason, caps)})`,
             )
             .join("; ")} — việc vẫn tính kết quả như thường, ghi nhớ trượt trần không phải lỗi của việc.`,
         );
@@ -846,12 +867,13 @@ export class Kernel {
       [{ topic: cleanTopic, content: cleanContent }],
       "cli",
       this.deps.clock.nowIso(),
+      this.memoryWriteCaps(),
     );
     const entry = plan.toWrite[0];
     if (!entry) {
       const skip = plan.skipped[0];
       throw new Error(
-        `Không thêm được mục nhớ "${cleanTopic}": ${skip ? describeMemorySkipReason(skip.reason) : "đề xuất bị từ chối không rõ lý do"}.`,
+        `Không thêm được mục nhớ "${cleanTopic}": ${skip ? describeMemorySkipReason(skip.reason, this.memoryWriteCaps()) : "đề xuất bị từ chối không rõ lý do"}.`,
       );
     }
     await store.append(entry);
