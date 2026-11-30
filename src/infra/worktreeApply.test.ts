@@ -494,6 +494,7 @@ describe("FileWorktreeApplier — an toàn đường dẫn", () => {
         monthlyDay: null,
         monthlyAt: null,
         cronExpr: null,
+        queue: "default",
         nextRunAt: null,
         dependsOn: [],
         worktreeSource: source,

@@ -15,7 +15,7 @@
 // trống" hợp lệ (lần chạy đầu tiên).
 import { readFile, rename } from "node:fs/promises";
 import { basename } from "node:path";
-import type { Job } from "../domain/job.js";
+import { DEFAULT_QUEUE_NAME, type Job } from "../domain/job.js";
 import type { JobStore } from "../domain/ports.js";
 import { writeFileAtomic } from "./atomicWrite.js";
 
@@ -65,10 +65,17 @@ export class FileJobStore implements JobStore {
     }
     // File ghi bởi bản cũ (trước khi có phụ thuộc việc / việc định kỳ /
     // sản phẩm đầu ra / trần thời gian riêng / lịch giờ tường / lịch
-    // cron) thiếu các trường mới — chuẩn hoá về giá trị mặc định
-    // "không có" để domain luôn thấy đủ trường.
+    // cron / hàng đợi có tên) thiếu các trường mới — chuẩn hoá về giá
+    // trị mặc định "không có" để domain luôn thấy đủ trường.
     return (parsed as Job[]).map((job) => ({
       ...job,
+      // Hồ sơ của bản cũ (trước cải tiến 47) không có hàng đợi —
+      // chuẩn hoá về hàng đợi mặc định "default" (mọi việc cũ đều
+      // thuộc hàng đợi duy nhất đó, hành vi không đổi).
+      queue:
+        typeof job.queue === "string" && job.queue.length > 0
+          ? job.queue
+          : DEFAULT_QUEUE_NAME,
       dependsOn: Array.isArray(job.dependsOn) ? job.dependsOn : [],
       everyMs: typeof job.everyMs === "number" ? job.everyMs : null,
       runAt: typeof job.runAt === "string" ? job.runAt : null,

@@ -82,6 +82,10 @@ describe("FileJobStore — hàng đợi lưu bền qua file JSON", () => {
     expect(loaded[0]?.monthlyAt).toBeNull();
     // Bản cũ hơn nữa cũng không có trường cronExpr (trước cải tiến 46).
     expect(loaded[0]?.cronExpr).toBeNull();
+    // Và không có trường queue (trước cải tiến 47): chuẩn hoá về
+    // hàng đợi mặc định "default" — việc cũ thuộc hàng đợi duy
+    // nhất đó, hành vi không đổi.
+    expect(loaded[0]?.queue).toBe("default");
     expect(loaded[0]?.title).toBe("Việc từ bản cũ");
   });
 
@@ -167,6 +171,24 @@ describe("FileJobStore — hàng đợi lưu bền qua file JSON", () => {
     // 28/11/2026 là Thứ bảy — ngoài Thứ hai–Thứ sáu: lần đầu là
     // Thứ hai 30/11 lúc 09:00.
     expect(reloaded[0]?.nextRunAt).toBe("2026-11-30T09:00:00.000Z");
+  });
+
+  it("việc thuộc hàng đợi có tên lưu rồi nạp lại nguyên vẹn trường queue (cải tiến 47)", async () => {
+    const dir = await tempDir();
+    const path = join(dir, "queue.json");
+    const batchJob = createJob({
+      id: "job-batch",
+      title: "Việc lô",
+      kind: "shell",
+      commandLine: "date",
+      cost: 1,
+      createdAt: "2026-11-28T00:00:00.000Z",
+      queue: "batch",
+    });
+    await new FileJobStore(path).save([batchJob]);
+    const reloaded = await new FileJobStore(path).load();
+    expect(reloaded).toEqual([batchJob]);
+    expect(reloaded[0]?.queue).toBe("batch");
   });
 });
 
