@@ -557,6 +557,39 @@ are derived deterministically from the run's identity
 (job id + start time + attempt) — unique per run, not
 cryptographic.
 
+**Exporting traces (OTLP over HTTP, improvement 38):**
+the local JSONL file stays the system of record, but
+with `"tracingExport"` in `config.json` each span is
+*also* POSTed, right after it lands in the trace file,
+to an external OTLP collector (Jaeger, Grafana Tempo,
+the OpenTelemetry Collector, …) as standard OTLP/JSON
+— a real `resourceSpans` / `scopeSpans` / `spans`
+payload with typed `{key, value}` attributes, numeric
+span-kind and status enums, and a minimal resource
+(`service.name = "ai-os"`):
+
+```json
+"tracingExport": { "url": "http://localhost:4318/v1/traces", "timeoutMs": 5000 }
+```
+
+`timeoutMs` is optional (default 5000, valid range
+100–60000); an absent or `null` `tracingExport` (the
+default) disables export entirely — no exporter is
+even constructed, so no network connection is opened
+for traces and behaviour is exactly as in improvement
+29. The config is strictly validated at startup like
+every other key (a malformed URL or an out-of-range
+timeout is a `ConfigFileError`). Export is strictly
+best-effort: **one attempt per span, no silent
+retries**; a network error, a non-2xx reply or a
+timeout only produces a `job.trace.export_failed`
+journal event with a shortened reason — it never
+changes a run's outcome, and the span remains in the
+local trace file regardless. The content-capture rule
+applies unchanged to the export path: the payload
+carries exactly what the span carries — metadata,
+never prompt or output content.
+
 ## CLI reference
 
 ```text
@@ -599,7 +632,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 620 tests
+npm run check   # lint + typecheck + dependency rules + 637 tests
 ```
 
 ## Status
@@ -1040,6 +1073,27 @@ deliberately broken config file). Recognition is
 first-argument only: after a subcommand (e.g.
 `add --version`) the flag keeps that subcommand's
 existing meaning. Tests 612 → 620 passed / 5 skipped.
+Newest (OTLP trace export, improvement 38): spans can
+now also leave the machine. With `"tracingExport":
+{ "url": ..., "timeoutMs": ... }` in `config.json`
+(absent or `null` — the default — means no export and
+no network at all), every span, right after it is
+safely appended to the local trace file, is POSTed to
+the configured collector as a standard OTLP/JSON
+payload (real `resourceSpans` structure, typed
+attributes, numeric kind/status enums — the flat local
+shape is translated by one pure builder in the
+domain). The URL must parse as http/https and the
+timeout (default 5000 ms) must be an integer in
+100–60000, validated at startup like every other
+config key. Export is a strictly secondary concern:
+one attempt per span, no silent retries, and any
+failure — network down, collector refusing, timeout —
+degrades to a `job.trace.export_failed` journal event
+while the run's outcome and the local trace file stay
+exactly as they were. Content capture remains off on
+the export path too: the payload carries only what
+the span carries. Tests 620 → 637 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted

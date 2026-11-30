@@ -9,6 +9,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 38: OTLP trace export over HTTP.**
+  Improvement 29 recorded spans only to the local
+  `<data>/traces.jsonl`; they can now also be shipped
+  to an external observability system. A new optional
+  `tracingExport` policy key — `{ "url": ...,
+  "timeoutMs": ... }`, absent or `null` by default —
+  names an OTLP collector endpoint (for example
+  `http://localhost:4318/v1/traces` of a local
+  OpenTelemetry Collector; Jaeger and Grafana Tempo
+  accept the same protocol). After each span is safely
+  appended to the local trace file, the kernel pushes
+  it through a new `TraceExporter` port (HTTP
+  implementation in infra) as a standard OTLP/JSON
+  payload: one pure builder in the domain translates
+  the flat local span shape into real
+  `resourceSpans` / `scopeSpans` / `spans` with typed
+  `{key, value}` attributes (integers as `intValue`
+  strings, per protobuf JSON), numeric span-kind
+  (SPAN_KIND_INTERNAL) and status enums, and a minimal
+  resource (`service.name = "ai-os"`). The key is
+  validated at startup like every other config key —
+  the URL must parse as http/https and `timeoutMs`
+  (optional, default 5000) must be an integer within
+  100–60000, otherwise startup stops with a
+  `ConfigFileError` naming the field; with the key
+  absent no exporter is constructed and no network
+  connection is opened for traces. Export is strictly
+  secondary: exactly one attempt per span, no silent
+  retries, and any failure (network error, non-2xx
+  reply, timeout) is swallowed into a
+  `job.trace.export_failed` journal event with a
+  shortened reason — a run's outcome never changes and
+  the span stays in the local file. Content capture
+  remains absolutely off on the export path: the
+  payload carries exactly what the span carries
+  (metadata and character lengths, never prompt or
+  output content), asserted by tests at both the kernel
+  and the HTTP layer, the latter against a real local
+  HTTP server. Tests 620 → 637 passed / 5 skipped.
 - **Improvement 36: `--version` flag for the CLI.** The
   CLI had no version flag from v0.1 to v0.4.0 (the
   version showed only as the help banner's release-line
