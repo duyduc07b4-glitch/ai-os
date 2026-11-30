@@ -61,6 +61,16 @@ export interface JobRunRecord {
    * tương thích ngược như hai trường byte ở trên.
    */
   injectedContextBytes?: number;
+  /**
+   * Số byte BỘ NHỚ DỰ ÁN đã được nhân đính kèm vào prompt của lần
+   * chạy này (cải tiến 28 — xem buildMemoryContext ở
+   * domain/memory.ts). Cùng kỷ luật tuỳ chọn như
+   * injectedContextBytes: CHỈ có trên sự kiện kết thúc của một lần
+   * chạy việc AGENT mà bộ nhớ thật sự được tiêm (công tắc
+   * PolicyConfig.agentMemory bật và có mục nhớ khớp prompt); mọi
+   * lần chạy khác vắng trường này.
+   */
+  injectedMemoryBytes?: number;
 }
 
 export interface JournalEntry {
@@ -87,6 +97,49 @@ export interface JournalEntry {
 export interface JobStore {
   load(): Promise<Job[]>;
   save(jobs: Job[]): Promise<void>;
+}
+
+/**
+ * Một MỤC NHỚ trong kho BỘ NHỚ DỰ ÁN (cải tiến 28): một mẩu tri
+ * thức ngắn mà một lần chạy agent (hoặc chủ, qua CLI) để lại cho
+ * các lần chạy sau — chủ đề, nội dung, và NGUỒN GỐC (provenance):
+ * id của việc đã viết ra nó, hoặc "cli" khi chủ thêm bằng lệnh
+ * `memory add`; `at` là mốc thời gian ghi (ISO, do nơi ghi đóng
+ * dấu bằng đồng hồ của OS).
+ */
+export interface MemoryEntry {
+  topic: string;
+  content: string;
+  source: string;
+  at: string;
+}
+
+/**
+ * Kho BỘ NHỚ DỰ ÁN (cải tiến 28): kho ghi nhớ CHUNG theo dự án,
+ * do NHÂN quản lý và nằm NGOÀI hộp cát của mọi việc — việc agent
+ * không bao giờ chạm thẳng vào kho; nó chỉ (a) NHẬN các mục liên
+ * quan được nhân tiêm vào prompt lúc bắt đầu chạy, và (b) ĐỀ XUẤT
+ * mục mới bằng dòng đánh dấu `AIOS-MEMORY:` trong đầu ra, nhân
+ * trích xuất + áp trần + ghi thay. Nhờ vậy kho không thể bị một
+ * lần chạy hỏng ghi đè hay phá định dạng. Chỉ-ghi-thêm như nhật
+ * ký (không sửa, không xoá mục đã ghi — mục sai thì ghi mục mới
+ * đính chính), nhưng KHÔNG mang chuỗi băm: đây là kho làm việc,
+ * không phải sổ kiểm toán; việc ghi/bỏ mục nào đều đã được ghi
+ * vào nhật ký có chuỗi băm (sự kiện job.memory.* / memory.added)
+ * nên truy vết được từ sổ đó.
+ */
+export interface MemoryStore {
+  /** Mọi mục nhớ theo thứ tự ghi (cũ → mới). Kho chưa có mục nào thì mảng rỗng. */
+  list(): Promise<MemoryEntry[]>;
+  /** Ghi thêm một mục vào cuối kho. */
+  append(entry: MemoryEntry): Promise<void>;
+  /**
+   * Cảnh báo của lần đọc gần nhất (tuỳ chọn — như cổng Journal):
+   * khác null khi lần đọc vừa rồi gặp DÒNG CUỐI BỊ CỤT do ghi dở
+   * và đã bỏ qua đoạn cụt đó. Dòng hỏng ở GIỮA kho là lỗi nghiêm
+   * trọng — bộ đọc ném lỗi thay vì đi qua đường cảnh báo này.
+   */
+  readWarning?(): string | null;
 }
 
 /** Trí nhớ của OS: nhật ký chỉ-ghi-thêm (append-only), không sửa không xoá. */

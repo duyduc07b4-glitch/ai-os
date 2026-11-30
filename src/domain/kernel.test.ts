@@ -7,6 +7,8 @@ import type {
   Journal,
   JournalEntry,
   JobStore,
+  MemoryEntry,
+  MemoryStore,
   Sleeper,
   StopSignal,
   WorkerResult,
@@ -2535,5 +2537,280 @@ describe("Kernel — bước kiểm chứng sau khi chạy (cải tiến 27)", (
     expect(jobs[0]?.verified).toBeNull();
     expect(jobs[1]?.status).toBe("done");
     expect(jobs[1]?.verified).toBe(true);
+  });
+});
+
+describe("Kernel — bộ nhớ dài hạn cho việc agent (cải tiến 28)", () => {
+  /** Kho nhớ giả trong bộ nhớ — cài ngay trong test như các kho giả khác. */
+  class MemMemoryStore implements MemoryStore {
+    entries: MemoryEntry[] = [];
+    async list(): Promise<MemoryEntry[]> {
+      return [...this.entries];
+    }
+    async append(entry: MemoryEntry): Promise<void> {
+      this.entries.push(entry);
+    }
+  }
+
+  /** Worker agent giả: ghi lại prompt đã nhận, trả đầu ra cố định do test đặt. */
+  class FixedOutputAgentWorker implements WorkerRunner {
+    readonly receivedPrompts: string[] = [];
+    constructor(private readonly output: string) {}
+    async run(job: Job): Promise<WorkerResult> {
+      this.receivedPrompts.push(job.commandLine);
+      return { ok: true, exitCode: 0, output: this.output };
+    }
+  }
+
+  function makeMemoryKernel(
+    config: PolicyConfig,
+    workers: Partial<Record<JobKind, WorkerRunner>>,
+    memoryStore?: MemMemoryStore,
+  ) {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    const stop = new MemStop();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers,
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config,
+      ...(memoryStore ? { memoryStore } : {}),
+    });
+    return { kernel, journal };
+  }
+
+  const memoryOn: PolicyConfig = { ...defaultPolicyConfig, agentMemory: true };
+
+  it("(a) tiêm đúng mục liên quan vào prompt agent + sự kiện job.memory.injected + sổ injectedMemoryBytes; hồ sơ giữ prompt gốc", async () => {
+    const memoryStore = new MemMemoryStore();
+    memoryStore.entries.push(
+      {
+        topic: "deploy demo-app",
+        content: "Deploy demo-app phải chạy kiểm chứng trước khi phát hành.",
+        source: "job-cu-1",
+        at: "2026-11-29T01:00:00.000Z",
+      },
+      {
+        topic: "thời tiết Okinawa",
+        content: "Mùa mưa kéo dài tới giữa tháng bảy, trời rất ẩm.",
+        source: "job-cu-2",
+        at: "2026-11-29T02:00:00.000Z",
+      },
+    );
+    const agentWorker = new FixedOutputAgentWorker("agent: xong.");
+    const { kernel, journal } = makeMemoryKernel(
+      memoryOn,
+      { agent: agentWorker },
+      memoryStore,
+    );
+    const job = await kernel.enqueue({
+      title: "Deploy bản mới",
+      kind: "agent",
+      commandLine: "Deploy demo-app lên staging giúp tôi",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect(agentWorker.receivedPrompts).toHaveLength(1);
+    const received = agentWorker.receivedPrompts[0] ?? "";
+    expect(received.startsWith("Deploy demo-app lên staging giúp tôi")).toBe(
+      true,
+    );
+    expect(received).toContain("phải chạy kiểm chứng trước khi phát hành");
+    expect(received).not.toContain("Mùa mưa");
+
+    const after = (await kernel.listJobs()).find((j) => j.id === job.id);
+    expect(after?.status).toBe("done");
+    expect(after?.commandLine).toBe("Deploy demo-app lên staging giúp tôi");
+
+    const injected = journal.entries.filter(
+      (e) => e.event === "job.memory.injected",
+    );
+    expect(injected).toHaveLength(1);
+    expect(injected[0]?.jobId).toBe(job.id);
+    const expectedBytes = new TextEncoder().encode(
+      "Deploy demo-app phải chạy kiểm chứng trước khi phát hành.",
+    ).length;
+    expect(injected[0]?.message).toContain(`${expectedBytes} byte`);
+    const done = journal.entries.find(
+      (e) => e.event === "job.done" && e.jobId === job.id,
+    );
+    expect(done?.metrics?.injectedMemoryBytes).toBe(expectedBytes);
+  });
+
+  it("(c) trích dòng AIOS-MEMORY: từ đầu ra vào kho, nguồn = id việc + thời gian của OS, sự kiện job.memory.written", async () => {
+    const memoryStore = new MemMemoryStore();
+    const output = [
+      "Đã deploy xong bản demo.",
+      "AIOS-MEMORY: deploy demo-app | Lần sau nhớ kiểm chứng trước khi phát hành.",
+      "AIOS-MEMORY: staging | Staging ở https://staging.example.invalid",
+      "Hết báo cáo.",
+    ].join("\n");
+    const agentWorker = new FixedOutputAgentWorker(output);
+    const { kernel, journal } = makeMemoryKernel(
+      memoryOn,
+      { agent: agentWorker },
+      memoryStore,
+    );
+    const job = await kernel.enqueue({
+      title: "Deploy thử",
+      kind: "agent",
+      commandLine: "Deploy demo-app thử một lần",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect((await kernel.listJobs())[0]?.status).toBe("done");
+    expect(memoryStore.entries).toHaveLength(2);
+    expect(memoryStore.entries[0]).toEqual({
+      topic: "deploy demo-app",
+      content: "Lần sau nhớ kiểm chứng trước khi phát hành.",
+      source: job.id,
+      at: "2026-11-28T00:00:00.000Z",
+    });
+    expect(memoryStore.entries[1]?.topic).toBe("staging");
+    const written = journal.entries.filter(
+      (e) => e.event === "job.memory.written",
+    );
+    expect(written).toHaveLength(1);
+    expect(written[0]?.jobId).toBe(job.id);
+    // Đầu ra KHÔNG có dòng đánh dấu thì không có sự kiện ghi nào nữa.
+    expect(
+      journal.entries.filter((e) => e.event === "job.memory.skipped"),
+    ).toHaveLength(0);
+  });
+
+  it("(d) quá trần ghi mỗi lần chạy: chỉ ghi 5 mục, sự kiện job.memory.skipped, việc vẫn done", async () => {
+    const memoryStore = new MemMemoryStore();
+    const output = Array.from(
+      { length: 7 },
+      (_, i) => `AIOS-MEMORY: chủ đề giả ${i} | nội dung giả số ${i}`,
+    ).join("\n");
+    const agentWorker = new FixedOutputAgentWorker(output);
+    const { kernel, journal } = makeMemoryKernel(
+      memoryOn,
+      { agent: agentWorker },
+      memoryStore,
+    );
+    await kernel.enqueue({
+      title: "Việc nói nhiều",
+      kind: "agent",
+      commandLine: "Làm việc gì đó dài",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect((await kernel.listJobs())[0]?.status).toBe("done");
+    expect(memoryStore.entries).toHaveLength(5);
+    const skipped = journal.entries.filter(
+      (e) => e.event === "job.memory.skipped",
+    );
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]?.message).toContain("Bỏ qua 2 đề xuất");
+  });
+
+  it("(e) công tắc TẮT (mặc định): không tiêm, không trích, không sự kiện bộ nhớ — hành vi như trước", async () => {
+    const memoryStore = new MemMemoryStore();
+    memoryStore.entries.push({
+      topic: "deploy demo-app",
+      content: "Deploy demo-app phải chạy kiểm chứng trước khi phát hành.",
+      source: "job-cu-1",
+      at: "2026-11-29T01:00:00.000Z",
+    });
+    const output = "Xong.\nAIOS-MEMORY: deploy | Một đề xuất sẽ bị bỏ qua.";
+    const agentWorker = new FixedOutputAgentWorker(output);
+    const { kernel, journal } = makeMemoryKernel(
+      defaultPolicyConfig,
+      { agent: agentWorker },
+      memoryStore,
+    );
+    await kernel.enqueue({
+      title: "Deploy bản mới",
+      kind: "agent",
+      commandLine: "Deploy demo-app lên staging giúp tôi",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect(agentWorker.receivedPrompts).toEqual([
+      "Deploy demo-app lên staging giúp tôi",
+    ]);
+    expect(memoryStore.entries).toHaveLength(1);
+    expect(
+      journal.entries.filter((e) => e.event.startsWith("job.memory")),
+    ).toHaveLength(0);
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.metrics?.injectedMemoryBytes).toBeUndefined();
+  });
+
+  it("(f) việc SHELL: không tiêm, không trích — kể cả khi đầu ra có dòng AIOS-MEMORY:", async () => {
+    const memoryStore = new MemMemoryStore();
+    const output = "shell xong.\nAIOS-MEMORY: shell | Đề xuất từ việc shell.";
+    const shellWorker = new FixedOutputAgentWorker(output);
+    const { kernel, journal } = makeMemoryKernel(
+      memoryOn,
+      { shell: shellWorker },
+      memoryStore,
+    );
+    await kernel.enqueue({
+      title: "Việc shell",
+      kind: "shell",
+      commandLine: "echo deploy demo-app",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect(shellWorker.receivedPrompts).toEqual(["echo deploy demo-app"]);
+    expect(memoryStore.entries).toHaveLength(0);
+    expect(
+      journal.entries.filter((e) => e.event.startsWith("job.memory")),
+    ).toHaveLength(0);
+  });
+
+  it("công tắc bật nhưng kho CHƯA được lắp: việc agent chạy bình thường, prompt nguyên văn", async () => {
+    const agentWorker = new FixedOutputAgentWorker("agent: xong.");
+    const { kernel, journal } = makeMemoryKernel(memoryOn, {
+      agent: agentWorker,
+    });
+    await kernel.enqueue({
+      title: "Deploy bản mới",
+      kind: "agent",
+      commandLine: "Deploy demo-app lên staging giúp tôi",
+    });
+    await kernel.runHeartbeat(1);
+    expect(agentWorker.receivedPrompts).toEqual([
+      "Deploy demo-app lên staging giúp tôi",
+    ]);
+    expect((await kernel.listJobs())[0]?.status).toBe("done");
+    expect(
+      journal.entries.filter((e) => e.event.startsWith("job.memory")),
+    ).toHaveLength(0);
+  });
+
+  it("addMemory (đường CLI): ghi nguồn 'cli' + sự kiện memory.added; trùng hệt thì ném lỗi rõ", async () => {
+    const memoryStore = new MemMemoryStore();
+    const { kernel, journal } = makeMemoryKernel(
+      defaultPolicyConfig,
+      {},
+      memoryStore,
+    );
+    const entry = await kernel.addMemory(
+      "deploy demo-app",
+      "Chủ dặn: luôn kiểm chứng trước khi phát hành.",
+    );
+    expect(entry.source).toBe("cli");
+    expect(entry.at).toBe("2026-11-28T00:00:00.000Z");
+    expect(memoryStore.entries).toEqual([entry]);
+    expect(journal.entries.map((e) => e.event)).toContain("memory.added");
+    await expect(
+      kernel.addMemory(
+        "deploy demo-app",
+        "Chủ dặn: luôn kiểm chứng trước khi phát hành.",
+      ),
+    ).rejects.toThrow("trùng hệt");
+    expect(await kernel.searchMemory("KIỂM CHỨNG")).toEqual([entry]);
+    expect(await kernel.searchMemory("không-tồn-tại")).toEqual([]);
   });
 });

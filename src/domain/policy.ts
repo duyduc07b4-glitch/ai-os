@@ -153,6 +153,23 @@ export interface PolicyConfig {
    * không ghi số byte lọc — hành vi y như trước cải tiến 24.
    */
   outputFilter: boolean;
+  /**
+   * Công tắc BỘ NHỚ DỰ ÁN cho việc agent (cải tiến 28 — xem
+   * domain/memory.ts): true = khi một việc AGENT chạy, nhân tiêm
+   * các mục nhớ liên quan (khớp từ khoá với prompt) vào prompt
+   * của nó, và sau khi nó chạy xong, nhân trích các dòng đầu ra
+   * bắt đầu bằng `AIOS-MEMORY: <chủ đề> | <nội dung>` vào kho nhớ
+   * chung (kèm nguồn là id việc + thời gian, qua các trần ghi).
+   * Mặc định FALSE (tắt): không tiêm, không trích — hành vi y hệt
+   * trước cải tiến 28. Đây là công tắc đổi hành vi prompt của
+   * agent nên mặc định tắt và phải là boolean tường minh trong
+   * config.json (điểm lắp ráp kiểm — giá trị lạ là lỗi cấu hình
+   * dừng khởi động, cùng kỷ luật với outputFilter). Lệnh CLI
+   * `memory` của chủ KHÔNG lệ thuộc công tắc này: chủ thêm/xem
+   * kho nhớ lúc nào cũng được; công tắc chỉ cai việc agent tự
+   * đọc/ghi. Việc shell không bao giờ được tiêm hay trích nhớ.
+   */
+  agentMemory: boolean;
 }
 
 export const defaultPolicyConfig: PolicyConfig = {
@@ -185,6 +202,7 @@ export const defaultPolicyConfig: PolicyConfig = {
   workerMicroVmCpus: 1,
   cycleDelayMs: 0,
   outputFilter: true,
+  agentMemory: false,
 };
 
 export type PolicyDecision =

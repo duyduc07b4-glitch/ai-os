@@ -21,6 +21,8 @@ import type {
   JobRunRecord,
   Journal,
   JobStore,
+  MemoryEntry,
+  MemoryStore,
   Sleeper,
   StopSignal,
   WorkerResult,
@@ -29,6 +31,13 @@ import type {
   WorktreeApplyEntry,
   WorktreeInventory,
 } from "./ports.js";
+import {
+  buildMemoryContext,
+  describeMemorySkipReason,
+  extractMemoryWrites,
+  planMemoryWrites,
+  type MemoryContext,
+} from "./memory.js";
 import { filterCommandOutput } from "./outputFilter.js";
 import { evaluateJob, planCycle, type PolicyConfig } from "./policy.js";
 import {
@@ -86,6 +95,21 @@ export interface KernelDeps {
    * cho loại việc" của nhân.
    */
   verifyWorker?: WorkerRunner;
+  /**
+   * Kho BỘ NHỚ DỰ ÁN (tuỳ chọn — cải tiến 28): khi được lắp VÀ
+   * công tắc PolicyConfig.agentMemory đang bật, nhân (a) tiêm
+   * các mục nhớ liên quan vào prompt của việc AGENT trước khi
+   * chạy (xem buildMemoryContext ở domain/memory.ts), và (b)
+   * trích các dòng `AIOS-MEMORY:` trong đầu ra của việc agent
+   * vào kho sau khi nó chạy xong, qua các trần ghi. Kho do nhân
+   * quản lý và nằm ngoài hộp cát của việc — việc không bao giờ
+   * chạm thẳng vào nó. Không lắp kho, hoặc công tắc tắt, thì
+   * hành vi y hệt trước cải tiến 28. Lỗi đọc/ghi kho trong chu
+   * kỳ KHÔNG làm hỏng chu kỳ (tiền lệ sổ sách worktree): ghi
+   * sự kiện job.memory.error rồi đi tiếp — bộ nhớ là lớp làm
+   * giàu, không phải cổng an toàn.
+   */
+  memoryStore?: MemoryStore;
   /**
    * KHOÁ thư mục dữ liệu (tuỳ chọn): khi được lắp, mọi thao tác SỬA
    * trạng thái của nhân (nạp việc, huỷ việc, chạy lại việc, gộp
@@ -421,6 +445,7 @@ export class Kernel {
     result: WorkerResult,
     outputStats?: { rawBytes: number; filteredBytes: number },
     injectedContextBytes?: number,
+    injectedMemoryBytes?: number,
   ): JobRunRecord {
     const startMs = startedAt !== null ? Date.parse(startedAt) : Number.NaN;
     const endMs = finishedAt !== null ? Date.parse(finishedAt) : Number.NaN;
@@ -447,6 +472,9 @@ export class Kernel {
       // chỉ ghi khi lần chạy này là việc agent và ngữ cảnh thật sự
       // được đính kèm; không tiêm thì trường vắng hẳn như trên.
       ...(injectedContextBytes !== undefined ? { injectedContextBytes } : {}),
+      // Số byte BỘ NHỚ DỰ ÁN đã tiêm vào prompt (cải tiến 28):
+      // cùng kỷ luật vắng-khi-không-tiệm như injectedContextBytes.
+      ...(injectedMemoryBytes !== undefined ? { injectedMemoryBytes } : {}),
     };
   }
 
@@ -541,6 +569,153 @@ export class Kernel {
 
   async listJobs(): Promise<Job[]> {
     return this.deps.store.load();
+  }
+
+  /**
+   * THU HOẠCH BỘ NHỚ từ đầu ra của một lần chạy agent (cải tiến
+   * 28): trích các dòng AIOS-MEMORY: (domain/memory.ts), lập kế
+   * hoạch ghi qua các trần so với kho hiện tại, ghi các mục đạt
+   * vào kho với nguồn = id việc này và thời gian = đồng hồ của
+   * OS, rồi ghi sự kiện job.memory.written (mục đã ghi) và/hoặc
+   * job.memory.skipped (mục bị bỏ qua kèm lý do từng mục). Không
+   * có dòng đánh dấu nào → không làm gì cả, không sự kiện. Mọi
+   * lỗi đọc/ghi kho đều bị nuốt thành sự kiện job.memory.error:
+   * thu hoạch là sổ sách phụ, KHÔNG BAO GIỜ được đổi kết cục
+   * của lần chạy hay làm hỏng chu kỳ (tiền lệ sổ sách worktree).
+   */
+  private async harvestMemory(job: Job, output: string): Promise<void> {
+    const store = this.deps.memoryStore;
+    if (!store) {
+      return;
+    }
+    const candidates = extractMemoryWrites(output);
+    if (candidates.length === 0) {
+      return;
+    }
+    try {
+      const existing = await store.list();
+      const plan = planMemoryWrites(
+        existing,
+        candidates,
+        job.id,
+        this.deps.clock.nowIso(),
+      );
+      for (const entry of plan.toWrite) {
+        await store.append(entry);
+      }
+      if (plan.toWrite.length > 0) {
+        await this.log(
+          "job.memory.written",
+          job.id,
+          `Việc agent "${job.title}" để lại ${plan.toWrite.length} mục nhớ mới trong kho bộ nhớ dự án: ${plan.toWrite
+            .map((entry) => `"${entry.topic}"`)
+            .join(", ")}.`,
+        );
+      }
+      if (plan.skipped.length > 0) {
+        await this.log(
+          "job.memory.skipped",
+          job.id,
+          `Bỏ qua ${plan.skipped.length} đề xuất ghi nhớ của việc "${job.title}": ${plan.skipped
+            .map(
+              (skip) =>
+                `"${skip.candidate.topic}" (${describeMemorySkipReason(skip.reason)})`,
+            )
+            .join("; ")} — việc vẫn tính kết quả như thường, ghi nhớ trượt trần không phải lỗi của việc.`,
+        );
+      }
+    } catch (err) {
+      await this.log(
+        "job.memory.error",
+        job.id,
+        `Không thu hoạch được bộ nhớ từ đầu ra của việc "${job.title}": ${err instanceof Error ? err.message : String(err)} — việc vẫn tính kết quả như thường.`,
+      );
+    }
+  }
+
+  /**
+   * Toàn bộ kho BỘ NHỚ DỰ ÁN theo thứ tự ghi (cũ → mới) — phục
+   * vụ lệnh CLI `memory list`. Kho chưa được lắp ở điểm lắp ráp
+   * thì ném lỗi rõ ràng để CLI báo lại (không lặng lẽ hiện kho
+   * trống giả). Việc ĐỌC kho của chủ KHÔNG lệ thuộc công tắc
+   * agentMemory — công tắc chỉ cai việc agent tự đọc/ghi.
+   */
+  async listMemory(): Promise<MemoryEntry[]> {
+    if (!this.deps.memoryStore) {
+      throw new Error(
+        "Kho bộ nhớ dự án chưa được lắp ở điểm lắp ráp — lệnh memory không khả dụng trong cấu hình chạy này.",
+      );
+    }
+    return this.deps.memoryStore.list();
+  }
+
+  /**
+   * Tìm trong kho bộ nhớ theo MỘT từ khoá (không phân biệt hoa
+   * thường, khớp chuỗi con trong chủ đề + nội dung) — phục vụ
+   * lệnh CLI `memory search`. Từ khoá rỗng = toàn bộ kho.
+   */
+  async searchMemory(keyword: string): Promise<MemoryEntry[]> {
+    const entries = await this.listMemory();
+    const needle = keyword.trim().toLowerCase();
+    if (needle === "") {
+      return entries;
+    }
+    return entries.filter((entry) =>
+      `${entry.topic}\n${entry.content}`.toLowerCase().includes(needle),
+    );
+  }
+
+  /**
+   * Chủ THÊM một mục nhớ bằng tay (lệnh CLI `memory add`): nguồn
+   * ghi là "cli". Đi qua ĐÚNG các trần ghi như đề xuất của agent
+   * (planMemoryWrites) — nhưng khác agent ở chỗ bị trần chặn là
+   * LỖI ném ra rõ lý do để người gõ lệnh biết ngay, thay vì bỏ
+   * qua lặng lẽ: đây là hành động tường minh của chủ, không phải
+   * sổ sách phụ của một lần chạy. Ghi thành công được ghi vào
+   * nhật ký bằng sự kiện memory.added.
+   */
+  async addMemory(topic: string, content: string): Promise<MemoryEntry> {
+    return this.withDataLock(() => this.addMemoryLocked(topic, content));
+  }
+
+  private async addMemoryLocked(
+    topic: string,
+    content: string,
+  ): Promise<MemoryEntry> {
+    const store = this.deps.memoryStore;
+    if (!store) {
+      throw new Error(
+        "Kho bộ nhớ dự án chưa được lắp ở điểm lắp ráp — lệnh memory không khả dụng trong cấu hình chạy này.",
+      );
+    }
+    const cleanTopic = topic.trim();
+    const cleanContent = content.trim();
+    if (cleanTopic === "" || cleanContent === "") {
+      throw new Error(
+        "Không thêm được mục nhớ: chủ đề và nội dung đều phải khác rỗng.",
+      );
+    }
+    const existing = await store.list();
+    const plan = planMemoryWrites(
+      existing,
+      [{ topic: cleanTopic, content: cleanContent }],
+      "cli",
+      this.deps.clock.nowIso(),
+    );
+    const entry = plan.toWrite[0];
+    if (!entry) {
+      const skip = plan.skipped[0];
+      throw new Error(
+        `Không thêm được mục nhớ "${cleanTopic}": ${skip ? describeMemorySkipReason(skip.reason) : "đề xuất bị từ chối không rõ lý do"}.`,
+      );
+    }
+    await store.append(entry);
+    await this.log(
+      "memory.added",
+      null,
+      `Chủ thêm mục nhớ vào kho bộ nhớ dự án: chủ đề "${entry.topic}" (nguồn: cli).`,
+    );
+    return entry;
   }
 
   /**
@@ -912,6 +1087,55 @@ export class Kernel {
           );
         }
       }
+      // TIÊM BỘ NHỚ DỰ ÁN (cải tiến 28): việc AGENT, khi công tắc
+      // agentMemory bật và kho nhớ được lắp, nhận thêm KHỐI BỘ NHỚ
+      // gồm các mục kho liên quan tới prompt của nó (khớp từ khoá —
+      // xem buildMemoryContext ở domain/memory.ts) nối vào SAU
+      // prompt hiệu lực (sau khối ngữ cảnh phụ thuộc nếu có). Khớp
+      // luôn tính trên PROMPT GỐC (running.commandLine), không
+      // tính trên bản đã tiêm ngữ cảnh — liên quan là chuyện của
+      // việc này với kho, không phải của đầu ra phụ thuộc. Kỷ luật
+      // như cải tiến 25: hồ sơ lưu giữ prompt gốc, việc tiêm ghi
+      // bằng sự kiện RIÊNG "job.memory.injected" kèm số byte từng
+      // mục, tổng số byte đi vào sổ công sức (injectedMemoryBytes).
+      // Việc không phải agent / công tắc tắt / kho trống hoặc
+      // không mục nào liên quan → chạy đúng như trước. Lỗi ĐỌC
+      // kho không chặn việc: ghi job.memory.error và chạy không
+      // tiêm (bộ nhớ là lớp làm giàu, không phải cổng an toàn —
+      // cùng tiền lệ lỗi sổ sách worktree không làm hỏng chu kỳ).
+      let memoryContext: MemoryContext | null = null;
+      if (
+        planned.kind === "agent" &&
+        config.agentMemory &&
+        this.deps.memoryStore
+      ) {
+        try {
+          const entries = await this.deps.memoryStore.list();
+          memoryContext = buildMemoryContext(running, entries);
+        } catch (err) {
+          await this.log(
+            "job.memory.error",
+            planned.id,
+            `Không đọc được kho bộ nhớ dự án cho việc "${planned.title}": ${err instanceof Error ? err.message : String(err)} — việc chạy KHÔNG có bộ nhớ tiêm.`,
+          );
+        }
+        if (memoryContext !== null) {
+          runJob = {
+            ...runJob,
+            commandLine: `${runJob.commandLine}\n\n${memoryContext.block}`,
+          };
+          await this.log(
+            "job.memory.injected",
+            planned.id,
+            `Đã đính kèm ${memoryContext.parts.length} mục bộ nhớ dự án vào prompt của việc agent "${planned.title}" (tổng ${memoryContext.injectedBytes} byte): ${memoryContext.parts
+              .map(
+                (part) =>
+                  `"${part.topic}" ${part.bytes} byte${part.truncated ? " (đã cắt cho vừa trần)" : ""}`,
+              )
+              .join(", ")}${memoryContext.omitted > 0 ? `; ${memoryContext.omitted} mục liên quan có nhưng không đính kèm vì đã chạm trần tổng bộ nhớ` : ""}.`,
+          );
+        }
+      }
       const result = worker
         ? await worker.run(runJob)
         : {
@@ -1051,6 +1275,7 @@ export class Kernel {
               }
             : undefined,
           dependencyContext?.injectedBytes,
+          memoryContext?.injectedBytes,
         ),
       );
       // Mức CÁCH LY mức hệ điều hành của lần chạy (worker báo qua kết
@@ -1081,6 +1306,24 @@ export class Kernel {
           planned.id,
           `Lệnh agent đã chạy cho việc "${planned.title}": ${result.agentCommand} (đã che giấu giá trị giống bí mật; lệnh này do chủ cấu hình — chỉ chạy lệnh agent đáng tin).`,
         );
+      }
+      // THU HOẠCH BỘ NHỚ (cải tiến 28): đầu ra THÔ TOÀN BỘ của
+      // lần chạy việc AGENT (trước cắt ngắn của hồ sơ) được quét
+      // tìm dòng đánh dấu AIOS-MEMORY: — việc agent ĐỀ XUẤT mục
+      // nhớ bằng các dòng đó, nhân trích xuất + áp trần + đóng
+      // dấu nguồn rồi ghi thay vào kho (xem harvestMemory). Áp
+      // cho MỌI lần chạy agent đã thật sự chạy (xong hay lỗi —
+      // bài học của một lần chạy lỗi vẫn là tri thức, và dòng
+      // đánh dấu là hành động tường minh của agent, không phải
+      // thứ nhân tự suy ra từ đầu ra). Thu hoạch lỗi KHÔNG đổi
+      // kết cục của việc (harvestMemory tự nuốt lỗi thành sự
+      // kiện job.memory.error).
+      if (
+        planned.kind === "agent" &&
+        config.agentMemory &&
+        this.deps.memoryStore
+      ) {
+        await this.harvestMemory(planned, result.output);
       }
       ran += 1;
       if (effectiveOk && this.deps.artifactInventory) {
