@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Improvement 32: memory remove command.** The project
+  memory store (improvement 28) was append-only: a wrong
+  entry could only be corrected by appending a newer one.
+  Entries now carry a **stable id** — `memoryEntryId` in
+  `domain/memory.ts`, 16 lowercase hex characters derived
+  purely from the entry itself (`at + source + topic +
+  content`, FNV-1a 64-bit). The id is never stored on
+  disk, so entries written before ids existed have one
+  the moment they are read, the `entries.jsonl` format is
+  byte-for-byte unchanged, old stores read and prune
+  exactly as new ones, and an entry's id does not move
+  when other entries are removed. `memory list` (and
+  `memory search`) now print each entry's id, and the
+  new `memory remove "<id>"` command deletes that entry
+  through the kernel (`Kernel.removeMemory`, a new
+  `remove(id)` method on the `MemoryStore` port): the
+  entry is never injected into an agent prompt again,
+  and the removal is recorded in the hash-chained
+  journal as `memory.removed` with the id, the topic, an
+  80-character content preview and the entry's
+  provenance — the audit trail lives in the journal, not
+  in the store file. An unknown or missing id is a loud
+  error and the store is left unchanged, mirroring
+  `memory add`'s operator discipline; like the other
+  `memory` commands, removal works whether or not the
+  `agentMemory` switch is on, and agent jobs never reach
+  this path — their writes stay append-only proposals.
+  Underneath, `FileMemoryStore.remove` rewrites the
+  store file **atomically** under the data lock (temp
+  file + fsync + rename + directory fsync via the shared
+  `writeFileAtomic`, the queue store's discipline),
+  deliberately *not* via tombstone lines: a tombstone
+  would add a second line shape every reader must carry
+  forever, and a tombstone truncated by a crashed append
+  would be skipped by the reader — silently resurrecting
+  the removed entry. The rewritten file stays plain
+  entry-only JSONL under the existing corruption
+  discipline, and a crash mid-removal leaves either the
+  old or the new file whole. Tests 573 → 587 passed /
+  5 skipped.
+
 ## [0.4.0] — 2026-11-30
 
 ### Added

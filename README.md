@@ -414,8 +414,9 @@ job's files rather than read its stdin.
 **Project memory (long-term memory for agent jobs):** with
 `"agentMemory": true` in `config.json` (default **off**), agent
 jobs stop starting from a blank slate. The kernel keeps a
-shared, per-project memory store — an append-only JSONL file
-at `<data>/memory/entries.jsonl`, managed by the kernel and
+shared, per-project memory store — a JSONL file
+at `<data>/memory/entries.jsonl` (writes append; operator
+removal rewrites it atomically, improvement 32), managed by the kernel and
 **outside every job's sandbox** (the journal's storage
 discipline without its hash chain: this is a working store,
 not the audit log, and every write/skip is already recorded
@@ -443,14 +444,20 @@ journal event and **never fails the job**. The operator
 manages the store directly with `memory list`,
 `memory add "<topic>" "<content>"` (source recorded as
 `cli`, same caps — but a refused add is a loud error, not a
-silent skip) and `memory search "<keyword>"`; those work
+silent skip), `memory search "<keyword>"` and
+`memory remove "<id>"` (improvement 32: every entry has a
+stable id derived from the entry itself, `memory list`
+prints it, and removal — journaled as `memory.removed` —
+is an atomic rewrite of the store file; an unknown id is
+a loud error and changes nothing); those work
 whether or not the switch is on — the switch only governs
 the agent jobs themselves. Shell jobs are never injected
 into and never harvested. Honest limits: relevance is plain
 keyword matching (no embeddings, no semantic ranking), and
-there is no delete command yet — a wrong entry is corrected
-by appending a newer one, which is also the one preferred on
-equal relevance.
+removal is by exact id only — there is no bulk delete or
+edit-in-place; a wrong entry is either removed by id or
+corrected by appending a newer one, which is also the one
+preferred on equal relevance.
 
 **Tracing (OpenTelemetry GenAI spans):** with
 `"tracing": true` in `config.json` (default **off**, strictly
@@ -529,9 +536,10 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 | `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. For agent jobs whose latest run had context injected, one extra line per job: `ngữ cảnh đã tiêm: X byte (phụ thuộc) + Y byte (bộ nhớ)` (each side shown only when that side was actually injected; the dashboard's outputs section shows the same figures). |
 | `stats` | Effort ledger aggregated from the journal (not the live queue): per job — run count, done/failed/timeout split, total + average + last-run duration, total CPU time and peak memory; plus system totals and the failure rate. Every finished run is recorded in its journal end event (`job.done` / `job.failed` / `job.timeout`) as a hash-protected `metrics` record: wall duration (monotonic clock in the worker; a timed-out job records the real time until it was killed), exit code, killing signal, and CPU time + peak RSS of the job's process tree sampled from `/proc` on Linux. Whatever cannot be measured (mock workers, no `/proc`) is recorded as `null` and shown as `—`, never invented; runs from journals written before this feature are counted but reported as unmeasured. When the trace file (see `trace`) has spans, a per-job **token** section aggregated from it is appended, stating its coverage (runs that reported token counts / runs traced). |
 | `dashboard [--port <n>]` | Authenticated web dashboard at `http://127.0.0.1:<port>` (default 8420), auto-refreshing every 10 s. **Requires a token** — env `AI_OS_DASHBOARD_TOKEN` or the `dashboardToken` field in `<data>/config.json`; with no token it refuses to start. After login (form at `/login`) you can add shell jobs, cancel queued jobs, re-run failed jobs and engage STOP; every POST needs the session CSRF token and logs its own `dashboard.*` journal event. Localhost only — use an SSH tunnel for remote access, there is no HTTPS yet. |
-| `memory list` | List the project memory store (improvement 28): every entry with topic, provenance (writing job id or `cli`) and timestamp, oldest first. |
+| `memory list` | List the project memory store (improvement 28): every entry with topic, provenance (writing job id or `cli`), timestamp and its stable id (improvement 32), oldest first. |
 | `memory add "<topic>" "<content>"` | Add a memory entry by hand (source `cli`, journaled as `memory.added`). Same write caps as agent-proposed entries (content ≤ 1,000 chars, topic ≤ 120, store ≤ 200,000 chars, exact duplicates refused) — a refused add is an error with the reason, nothing written. Works regardless of the `agentMemory` switch. |
 | `memory search "<keyword>"` | Case-insensitive substring search over topic + content of the memory store. |
+| `memory remove "<id>"` | Remove one entry from the memory store by its stable id (improvement 32; ids are printed by `memory list`). The entry is never injected again; the removal is journaled as `memory.removed` (id + topic + content preview + provenance). An unknown id is an error and the store is left unchanged. Works regardless of the `agentMemory` switch. |
 | `trace <jobId>` | Print the run timeline of one job from the trace file (`<data>/traces.jsonl`, improvement 29): one trace per run — the root span (`invoke_agent` for agent jobs, `execute_tool` for shell/mock jobs, per the OpenTelemetry GenAI conventions) plus a child span for the verification step when it ran — each with duration, OK/ERROR status, and model/token figures only when the worker reported them. Traces are only *written* while the `tracing` switch in `config.json` is on (default **off**); reading works regardless. Spans never contain prompt/output content — metadata and character lengths only. When the trace file has spans, `stats` also prints a per-job token section aggregated from it, stating how many runs actually reported token counts. |
 | `verify` | Verify the journal's hash chain: reports "intact" or the first broken entry (exit 1 on a break). |
 | `stop` / `resume` | Engage / release the emergency STOP file. |
@@ -551,7 +559,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 573 tests
+npm run check   # lint + typecheck + dependency rules + 587 tests
 ```
 
 ## Status
@@ -863,6 +871,32 @@ line for jobs that have them, and the dashboard's outputs
 section shows the same line; jobs without injection
 render exactly as before. Tests 559 → 573 passed /
 5 skipped.
+Newest (memory remove command, improvement 32): the
+project memory store can now be pruned by hand. Every
+entry carries a **stable id** — 16 lowercase hex
+characters derived purely from the entry itself
+(`at + source + topic + content`, FNV-1a 64-bit) — so
+entries written before ids existed have one the moment
+they are read, the on-disk format is unchanged, and an
+entry's id does not move when other entries are
+removed. `memory list` prints each entry's id, and
+`memory remove "<id>"` deletes that entry through the
+kernel: a removed entry is never injected again, the
+removal is journaled as `memory.removed` (id, topic, an
+80-character content preview and the entry's
+provenance — the audit trail lives in the hash-chained
+journal, not in the store), and an unknown id is a loud
+error that changes nothing. Underneath, the store
+rewrites its file atomically (temp file + fsync +
+rename + directory fsync, the queue store's discipline)
+under the data lock — no tombstone lines, so the file
+stays plain entry-only JSONL with its existing
+corruption discipline, and a crash mid-removal leaves
+either the old or the new file whole. Writes stay
+append-only; removal is an operator-only path that
+agent jobs never reach, and like the other `memory`
+commands it works whether or not the `agentMemory`
+switch is on. Tests 573 → 587 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
