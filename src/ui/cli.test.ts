@@ -404,14 +404,19 @@ describe("CLI — việc worktree (--worktree + artifacts)", () => {
 });
 
 describe("CLI — apply-worktree (gộp bảng kê worktree về nguồn)", () => {
-  /** Bộ gộp GIẢ: mọi dòng đều "sẵn sàng", gộp trả số đếm cố định — test chỉ soi đường CLI + nhân. */
+  /** Bộ gộp GIẢ: mọi dòng đều "sẵn sàng", gộp trả số đếm cố định — test chỉ soi đường CLI + nhân. Có danh sách chọn (gộp chọn lọc) thì kế hoạch chỉ gồm các dòng được chọn, như bộ gộp thật. */
   const fakeApplier: WorktreeApplier = {
-    async plan(job: Job) {
-      return job.worktreeChanges.map((change) => ({
-        change,
-        status: "ready" as const,
-        reason: null,
-      }));
+    async plan(job: Job, onlyPaths?: readonly string[]) {
+      return job.worktreeChanges
+        .filter(
+          (change) =>
+            onlyPaths === undefined || onlyPaths.includes(change.path),
+        )
+        .map((change) => ({
+          change,
+          status: "ready" as const,
+          reason: null,
+        }));
     },
     async apply() {
       return { written: 1, symlinks: 0, deleted: 1 };
@@ -545,6 +550,72 @@ describe("CLI — apply-worktree (gộp bảng kê worktree về nguồn)", () =
       1,
     );
     expect(unknown.text()).toContain("không tồn tại");
+  });
+
+  it("--files: gộp chọn lọc chỉ in dòng được chọn + ghi chú chọn lọc; gộp nốt phần còn lại thì đánh dấu đã gộp", async () => {
+    const { deps, store } = makeApplyDeps();
+    const jobId = await seedAppliedCandidate(deps, store);
+
+    const sink = collect();
+    const code = await runCli(
+      ["apply-worktree", jobId, "--files", "moi.txt"],
+      deps,
+      sink.out,
+    );
+    expect(code).toBe(0);
+    const text = sink.text();
+    expect(text).toContain("Gộp chọn lọc: chỉ 1/2 dòng bảng kê được chọn");
+    expect(text).toContain("Kiểm chứng xung đột CHỈ áp cho các file được chọn");
+    expect(text).toContain("[thêm] moi.txt — sẵn sàng");
+    expect(text).not.toContain("[xoá] data.txt");
+    expect(text).toContain("Đã gộp chọn lọc về nguồn");
+    expect(text).toContain("Còn 1 thay đổi chưa gộp");
+    expect((await store.load())[0]?.worktreeAppliedAt).toBeNull();
+    expect((await store.load())[0]?.worktreeAppliedFiles).toEqual(["moi.txt"]);
+
+    const sink2 = collect();
+    const code2 = await runCli(
+      ["apply-worktree", jobId, "--files", "data.txt"],
+      deps,
+      sink2.out,
+    );
+    expect(code2).toBe(0);
+    expect(sink2.text()).toContain("đã gộp đủ mọi đường");
+    expect((await store.load())[0]?.worktreeAppliedAt).not.toBeNull();
+  });
+
+  it("--files sai dạng / thiếu giá trị: mã 1 kèm lý do, không gộp gì cả", async () => {
+    const { deps, store } = makeApplyDeps();
+    const jobId = await seedAppliedCandidate(deps, store);
+
+    const bad = collect();
+    expect(
+      await runCli(
+        ["apply-worktree", jobId, "--files", "../evil.txt"],
+        deps,
+        bad.out,
+      ),
+    ).toBe(1);
+    expect(bad.text()).toContain("thoát khỏi cây");
+
+    const unknownPath = collect();
+    expect(
+      await runCli(
+        ["apply-worktree", jobId, "--files", "khong-co.txt"],
+        deps,
+        unknownPath.out,
+      ),
+    ).toBe(1);
+    expect(unknownPath.text()).toContain("không có trong bảng kê");
+
+    const missing = collect();
+    expect(
+      await runCli(["apply-worktree", jobId, "--files"], deps, missing.out),
+    ).toBe(1);
+    expect(missing.text()).toContain("Thiếu giá trị cho --files");
+
+    expect((await store.load())[0]?.worktreeAppliedAt).toBeNull();
+    expect((await store.load())[0]?.worktreeAppliedFiles).toEqual([]);
   });
 });
 

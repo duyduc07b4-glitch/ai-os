@@ -148,7 +148,7 @@ Lệnh:
                                   + SHA-256 của tệp thêm/sửa) — kể cả khi
                                   việc failed, vì bảng kê là căn cứ để chủ
                                   quyết gộp hay bỏ
-  apply-worktree <jobId> [--dry-run]
+  apply-worktree <jobId> [--dry-run] [--files <đường1,đường2,...>]
                                   GỘP bảng kê worktree của lần chạy gần
                                   nhất về thư mục nguồn — lệnh của chủ,
                                   OS không bao giờ tự gộp. Trước khi ghi,
@@ -167,7 +167,17 @@ Lệnh:
                                   hai bị từ chối) và ghi nhật ký
                                   job.worktree.applied. --dry-run chỉ in
                                   kế hoạch gộp + kết quả kiểm chứng,
-                                  không đụng vào nguồn
+                                  không đụng vào nguồn. --files <danh
+                                  sách cách nhau bằng dấu phẩy> = GỘP
+                                  CHỌN LỌC: chỉ các đường tương đối
+                                  được liệt kê mới được kiểm chứng +
+                                  gộp (xung đột ở file không chọn
+                                  không chặn); phần còn lại giữ
+                                  nguyên ở nguồn, bảng kê KHÔNG bị
+                                  đánh dấu đã gộp để gộp tiếp sau;
+                                  đường tuyệt đối, đường chứa ".."
+                                  hay đường không có trong bảng kê
+                                  đều bị từ chối và không gộp gì cả
   run [--cycles <n>]              Chạy heartbeat n chu kỳ (mặc định 1)
   serve [--interval <giây>] [--max-cycles <n>]
                                   Chạy nền: heartbeat lặp liên tục, mỗi chu
@@ -736,6 +746,11 @@ async function cmdArtifacts(
         out(
           "OS không tự gộp về thư mục nguồn — gộp bằng lệnh apply-worktree <jobId> (thêm --dry-run để xem kế hoạch trước), hoặc bỏ qua nếu không ưng.\n",
         );
+        if (job.worktreeAppliedFiles.length > 0) {
+          out(
+            `Đã gộp chọn lọc trước đó: ${job.worktreeAppliedFiles.join(", ")} — các đường còn lại chưa gộp, gộp tiếp bằng apply-worktree <jobId> --files <các đường còn lại>.\n`,
+          );
+        }
       }
     }
   }
@@ -743,12 +758,17 @@ async function cmdArtifacts(
 }
 
 /**
- * Lệnh `apply-worktree <jobId> [--dry-run]` — in KẾ HOẠCH GỘP từng
- * dòng bảng kê (sẵn sàng / xung đột / không gộp được kèm lý do) rồi,
- * khi không phải dry-run và mọi dòng đều sẵn sàng, kết quả gộp thật.
- * Các từ chối ở mức hồ sơ việc (không phải việc worktree, chưa có
- * bảng kê, đã gộp rồi...) do nhân ném lỗi — in nguyên văn, mã 1.
+ * Lệnh `apply-worktree <jobId> [--dry-run] [--files <đường1,đường2,...>]`
+ * — in KẾ HOẠCH GỘP từng dòng bảng kê (sẵn sàng / xung đột / không
+ * gộp được kèm lý do) rồi, khi không phải dry-run và mọi dòng đều
+ * sẵn sàng, kết quả gộp thật. Các từ chối ở mức hồ sơ việc (không
+ * phải việc worktree, chưa có bảng kê, đã gộp rồi...) và lỗi kiểm
+ * dạng danh sách --files do nhân ném lỗi — in nguyên văn, mã 1.
  * Có dòng bị chặn: in rõ và mã 1, nguồn không bị đụng vào.
+ * --files = GỘP CHỌN LỌC (cải tiến 35): chỉ các đường được liệt
+ * kê (tương đối, cách nhau bằng dấu phẩy) mới được kiểm chứng +
+ * gộp; phần còn lại của bảng kê giữ nguyên ở nguồn, bảng kê
+ * không bị đánh dấu đã gộp để gộp tiếp sau.
  */
 async function cmdApplyWorktree(
   args: string[],
@@ -758,14 +778,25 @@ async function cmdApplyWorktree(
   const jobId = args[0];
   if (!jobId || jobId.startsWith("--")) {
     out(
-      "Thiếu tham số: cần <jobId>. Cách dùng: ai-os apply-worktree <jobId> [--dry-run].\n",
+      "Thiếu tham số: cần <jobId>. Cách dùng: ai-os apply-worktree <jobId> [--dry-run] [--files <đường1,đường2,...>].\n",
     );
     return 1;
   }
   const dryRun = args.includes("--dry-run");
+  let files: string[] | undefined;
+  if (args.includes("--files")) {
+    const filesRaw = flagValue(args, "--files");
+    if (filesRaw === null || filesRaw.startsWith("--")) {
+      out(
+        "Thiếu giá trị cho --files: cần danh sách đường dẫn tương đối cách nhau bằng dấu phẩy, ví dụ --files data.txt,sub/code.txt.\n",
+      );
+      return 1;
+    }
+    files = filesRaw.split(",");
+  }
   let outcome;
   try {
-    outcome = await deps.kernel.applyWorktree(jobId, { dryRun });
+    outcome = await deps.kernel.applyWorktree(jobId, { dryRun, files });
   } catch (err) {
     out(`${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
@@ -774,6 +805,11 @@ async function cmdApplyWorktree(
   out(
     `Kế hoạch gộp worktree của việc ${job.id} — "${job.title}" về nguồn ${job.worktreeSource ?? ""}:\n`,
   );
+  if (outcome.selectedFiles !== null) {
+    out(
+      `Gộp chọn lọc: chỉ ${entries.length}/${entries.length + outcome.skippedChanges} dòng bảng kê được chọn (các file: ${outcome.selectedFiles.join(", ")}); ${outcome.skippedChanges} thay đổi còn lại bị bỏ qua, giữ nguyên ở nguồn. Kiểm chứng xung đột CHỈ áp cho các file được chọn — xung đột ở file không chọn không chặn lần gộp này.\n`,
+    );
+  }
   for (const entry of entries) {
     const label =
       entry.change.kind === "added"
@@ -805,6 +841,14 @@ async function cmdApplyWorktree(
       `KHÔNG gộp gì cả (all-or-nothing): ${blockers.length}/${entries.length} dòng bị chặn — nguồn giữ nguyên. Xử lý các dòng trên rồi gọi lại.\n`,
     );
     return 1;
+  }
+  if (outcome.selectedFiles !== null) {
+    out(
+      outcome.job.worktreeAppliedAt !== null
+        ? `Đã gộp chọn lọc về nguồn: ${outcome.written} tệp ghi, ${outcome.symlinks} liên kết mềm, ${outcome.deleted} mục xoá (các file: ${outcome.selectedFiles.join(", ")}). Bảng kê nay đã gộp đủ mọi đường — đã đánh dấu đã gộp, không gộp lại lần hai.\n`
+        : `Đã gộp chọn lọc về nguồn: ${outcome.written} tệp ghi, ${outcome.symlinks} liên kết mềm, ${outcome.deleted} mục xoá (các file: ${outcome.selectedFiles.join(", ")}). Còn ${outcome.skippedChanges} thay đổi chưa gộp — bảng kê CHƯA được đánh dấu đã gộp toàn bộ; gộp tiếp phần còn lại bằng --files với các đường còn lại.\n`,
+    );
+    return 0;
   }
   out(
     `Đã gộp về nguồn: ${outcome.written} tệp ghi, ${outcome.symlinks} liên kết mềm, ${outcome.deleted} mục xoá. Bảng kê đã được đánh dấu đã gộp — không gộp lại lần hai.\n`,
