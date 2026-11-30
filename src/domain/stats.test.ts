@@ -209,6 +209,85 @@ describe("computeRunStats — tổng hợp sổ công sức từ nhật ký", ()
     expect(later.jobs[0]?.lastInjectedMemoryBytes).toBeNull();
   });
 
+  it("thời lượng kiểm chứng (cải tiến 34): đếm lần bước kiểm chứng đã chạy, cộng tổng chỉ trên lần đo được, null = có chạy không đo được", () => {
+    const jobs = [job("job-a", "Việc A"), job("job-b", "Việc B")];
+    const entries: JournalEntry[] = [
+      // Việc A: 4 lần chạy — kiểm chứng đo được 100, kiểm chứng
+      // trượt đo được 250, kiểm chứng chạy nhưng không đo được
+      // (null), và một lần không qua kiểm chứng (trường vắng).
+      endEvent(
+        "2026-11-30T01:00:01.000Z",
+        "job.done",
+        "job-a",
+        record({ durationMs: 1000, verifyDurationMs: 100 }),
+      ),
+      endEvent(
+        "2026-11-30T01:00:02.000Z",
+        "job.failed",
+        "job-a",
+        record({ durationMs: 1000, exitCode: 1, verifyDurationMs: 250 }),
+      ),
+      endEvent(
+        "2026-11-30T01:00:03.000Z",
+        "job.done",
+        "job-a",
+        record({ durationMs: 1000, verifyDurationMs: null }),
+      ),
+      endEvent(
+        "2026-11-30T01:00:04.000Z",
+        "job.done",
+        "job-a",
+        record({ durationMs: 1000 }),
+      ),
+      // Việc B: một lần kiểm chứng đo được 50.
+      endEvent(
+        "2026-11-30T01:00:05.000Z",
+        "job.done",
+        "job-b",
+        record({ durationMs: 500, verifyDurationMs: 50 }),
+      ),
+    ];
+    const report = computeRunStats(entries, jobs);
+    const a = report.jobs.find((s) => s.jobId === "job-a");
+    // Trường CÓ MẶT (kể cả null) mới tính là bước đã chạy: 3 lần.
+    expect(a?.verifiedRuns).toBe(3);
+    // Chỉ 2 lần có số đo; tổng = 100 + 250, lần null không kéo về 0.
+    expect(a?.measuredVerifiedRuns).toBe(2);
+    expect(a?.totalVerifyDurationMs).toBe(350);
+    // Thời lượng kiểm chứng KHÔNG gộp vào tổng thời lượng lần chạy:
+    expect(a?.totalDurationMs).toBe(4000);
+
+    const b = report.jobs.find((s) => s.jobId === "job-b");
+    expect(b?.verifiedRuns).toBe(1);
+    expect(b?.measuredVerifiedRuns).toBe(1);
+    expect(b?.totalVerifyDurationMs).toBe(50);
+
+    const t = report.totals;
+    expect(t.verifiedRuns).toBe(4);
+    expect(t.measuredVerifiedRuns).toBe(3);
+    expect(t.totalVerifyDurationMs).toBe(400);
+  });
+
+  it("không lần chạy nào qua kiểm chứng (cải tiến 34): verifiedRuns = 0 và tổng thời lượng kiểm chứng là null, không phải 0", () => {
+    const jobs = [job("job-a", "Việc A")];
+    const entries: JournalEntry[] = [
+      endEvent(
+        "2026-11-30T01:00:01.000Z",
+        "job.done",
+        "job-a",
+        record({ durationMs: 400 }),
+      ),
+      // Nhật ký cũ: không có cả trường metrics.
+      endEvent("2026-11-20T01:00:01.000Z", "job.done", "job-a"),
+    ];
+    const report = computeRunStats(entries, jobs);
+    expect(report.jobs[0]?.verifiedRuns).toBe(0);
+    expect(report.jobs[0]?.measuredVerifiedRuns).toBe(0);
+    expect(report.jobs[0]?.totalVerifyDurationMs).toBeNull();
+    expect(report.totals.verifiedRuns).toBe(0);
+    expect(report.totals.totalVerifyDurationMs).toBeNull();
+  });
+
   it("nhật ký trống: báo cáo rỗng, tỉ lệ lỗi 0, không chia cho 0", () => {
     const report = computeRunStats([], []);
     expect(report.jobs).toEqual([]);

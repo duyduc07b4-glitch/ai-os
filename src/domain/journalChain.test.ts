@@ -3,7 +3,7 @@ import {
   GENESIS_PREV_HASH,
   verifyChain,
 } from "./journalChain.js";
-import type { Hasher, JournalEntry } from "./ports.js";
+import type { Hasher, JournalEntry, JobRunRecord } from "./ports.js";
 
 // Bộ băm giả xác định cho test tầng domain (domain không chạm node:crypto):
 // băm = hàm của toàn bộ chuỗi đầu vào nên sửa nội dung là băm đổi ngay.
@@ -180,5 +180,58 @@ describe("journalChain — chuỗi băm toàn vẹn nhật ký", () => {
     const report = verifyChain(tampered, fakeHasher);
     expect(report.ok).toBe(false);
     expect(report.brokenAt).toBe(2);
+  });
+
+  it("verifyDurationMs (cải tiến 34) nằm NGOÀI dạng canonical: nhật ký cũ không có trường và nhật ký mới có trường đều verify nguyên vẹn, lẫn nhau trong một chuỗi cũng vậy", () => {
+    const baseMetrics = {
+      durationMs: 1500,
+      exitCode: 0,
+      signal: null,
+      cpuMs: 320,
+      peakMemoryBytes: 12_582_912,
+    };
+    // Mục kiểu CŨ (trước cải tiến 34): metrics không có
+    // verifyDurationMs. Mục kiểu MỚI: có trường, kèm cả các trường
+    // byte của cải tiến 24/25/28 (cùng kỷ luật ngoài-canonical).
+    const oldStyle: JournalEntry = {
+      ...entry(2),
+      event: "job.done",
+      jobId: "job-1",
+      metrics: { ...baseMetrics },
+    };
+    const newMetrics: JobRunRecord = {
+      ...baseMetrics,
+      outputBytes: 4000,
+      filteredOutputBytes: 900,
+      injectedContextBytes: 1200,
+      verifyDurationMs: 250,
+    };
+    const newStyle: JournalEntry = {
+      ...entry(3),
+      event: "job.done",
+      jobId: "job-1",
+      metrics: newMetrics,
+    };
+    const entries = chained([entry(1), oldStyle, newStyle, entry(4)]);
+    const report = verifyChain(entries, fakeHasher);
+    expect(report.ok).toBe(true);
+    expect(report.protectedCount).toBe(4);
+    // Đổi GIÁ TRỊ verifyDurationMs không đổi băm: trường này không
+    // nằm trong nội dung canonical (chỉ 5 số đo lõi mới được bảo
+    // vệ) — nên sổ cũ ghi trước cải tiến 34 không thể gãy oan.
+    const changedValue: JournalEntry = {
+      ...newStyle,
+      metrics: { ...newMetrics, verifyDurationMs: 999 },
+    };
+    expect(
+      computeEntryHash(fakeHasher, GENESIS_PREV_HASH, changedValue),
+    ).toBe(computeEntryHash(fakeHasher, GENESIS_PREV_HASH, newStyle));
+    const absentField: JournalEntry = {
+      ...newStyle,
+      metrics: { ...baseMetrics },
+    };
+    expect(
+      computeEntryHash(fakeHasher, GENESIS_PREV_HASH, absentField),
+    ).toBe(computeEntryHash(fakeHasher, GENESIS_PREV_HASH, newStyle));
   });
 });

@@ -492,6 +492,7 @@ export class Kernel {
     outputStats?: { rawBytes: number; filteredBytes: number },
     injectedContextBytes?: number,
     injectedMemoryBytes?: number,
+    verifyDurationMs?: number | null,
   ): JobRunRecord {
     const startMs = startedAt !== null ? Date.parse(startedAt) : Number.NaN;
     const endMs = finishedAt !== null ? Date.parse(finishedAt) : Number.NaN;
@@ -521,6 +522,11 @@ export class Kernel {
       // Số byte BỘ NHỚ DỰ ÁN đã tiêm vào prompt (cải tiến 28):
       // cùng kỷ luật vắng-khi-không-tiệm như injectedContextBytes.
       ...(injectedMemoryBytes !== undefined ? { injectedMemoryBytes } : {}),
+      // Thời lượng của riêng BƯỚC KIỂM CHỨNG (cải tiến 34): chỉ
+      // ghi khi bước kiểm chứng thật sự đã chạy ở lần chạy này
+      // (điểm gọi truyền số đo vào); không chạy thì trường vắng
+      // hẳn. durationMs ở trên vẫn là số đo của lần chạy VIỆC.
+      ...(verifyDurationMs !== undefined ? { verifyDurationMs } : {}),
     };
   }
 
@@ -1369,11 +1375,18 @@ export class Kernel {
       // trạng thái cuối, kiểm kê sản phẩm đầu ra, xếp lịch và thử
       // lại đều xét trên kết cục hiệu lực này — lần thử lại chạy
       // lại CẢ việc lẫn lệnh kiểm chứng. Sổ công sức của sự kiện
-      // kết thúc vẫn là số đo của lần chạy VIỆC (thời lượng của
-      // lần chạy kiểm chứng chưa vào sổ — giới hạn ghi ở README).
+      // kết thúc: durationMs vẫn là số đo của lần chạy VIỆC;
+      // thời lượng của riêng bước kiểm chứng được đo và ghi RIÊNG
+      // ở trường verifyDurationMs của cùng sổ đó (cải tiến 34 —
+      // xem ngay dưới), không gộp vào durationMs.
       // Bộ chạy kiểm chứng chưa được lắp thì kiểm chứng tính là
       // TRƯỢT với lý do rõ ràng — không lặng lẽ cho qua.
       let verified: boolean | null = null;
+      // Thời lượng của riêng BƯỚC KIỂM CHỨNG (cải tiến 34), chỉ
+      // được gán khi bước kiểm chứng thật sự chạy ở lần chạy này;
+      // ở ngoài khối kiểm chứng nó ở yên undefined = "không có
+      // bước kiểm chứng" và sổ công sức không mang trường này.
+      let verifyDurationMs: number | null | undefined;
       // Mốc thời gian của BƯỚC KIỂM CHỨNG đo quanh lời gọi bộ
       // chạy kiểm chứng — nguyên liệu cho span con của file vết
       // (cải tiến 29); chỉ có khi bước kiểm chứng thật sự chạy.
@@ -1401,6 +1414,24 @@ export class Kernel {
           ok: verifyResult.ok,
           exitCode: verifyResult.exitCode,
         };
+        // Số đo thời lượng kiểm chứng (cải tiến 34) theo đúng thứ
+        // tự ưu tiên của sổ công sức lần chạy chính: (1) số bộ
+        // chạy kiểm chứng tự đo (đồng hồ đơn điệu quanh vòng đời
+        // tiến trình kiểm chứng); (2) hiệu hai mốc đồng hồ OS đã
+        // ghi cho span con ở trên; (3) cả hai đều không có thì
+        // null — bước có chạy nhưng không đo được, không bịa 0.
+        // Trường hợp chưa lắp bộ chạy kiểm chứng: kết quả là bản
+        // tổng hợp tức thời của nhân, không mang số đo — số lùi
+        // về của đường (2) là thời gian nhân tự xử lý, xấp xỉ 0
+        // một cách trung thực.
+        const verifyStartMs = Date.parse(verifySpanTiming.startedAt);
+        const verifyEndMs = Date.parse(verifySpanTiming.finishedAt);
+        const verifyClockDurationMs =
+          Number.isFinite(verifyStartMs) && Number.isFinite(verifyEndMs)
+            ? Math.max(0, verifyEndMs - verifyStartMs)
+            : null;
+        verifyDurationMs =
+          verifyResult.metrics?.durationMs ?? verifyClockDurationMs;
         verified = verifyResult.ok;
         if (verifyResult.ok) {
           await this.log(
@@ -1482,6 +1513,7 @@ export class Kernel {
             : undefined,
           dependencyContext?.injectedBytes,
           memoryContext?.injectedBytes,
+          verifyDurationMs,
         ),
       );
       // GHI VẾT (cải tiến 29): lần chạy vừa kết thúc được ghi

@@ -2543,6 +2543,154 @@ describe("Kernel — bước kiểm chứng sau khi chạy (cải tiến 27)", (
   });
 });
 
+describe("Kernel — thời lượng kiểm chứng vào sổ công sức (cải tiến 34)", () => {
+  /** Worker việc TỰ ĐO thời lượng (như worker thật): trả metrics cố định. */
+  class MeasuredJobWorker implements WorkerRunner {
+    async run(): Promise<WorkerResult> {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: "measured: đã chạy.",
+        metrics: { durationMs: 1000, cpuMs: 100, peakMemoryBytes: 2048 },
+      };
+    }
+  }
+
+  it("(a) kiểm chứng đạt, bộ chạy kiểm chứng tự đo: sổ của job.done mang verifyDurationMs của worker, durationMs của lần chạy chính KHÔNG đổi", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: đạt.",
+      metrics: { durationMs: 250, cpuMs: null, peakMemoryBytes: null },
+    }));
+    const { kernel, journal } = makeVerifyKernel(
+      verifyWorker,
+      new MeasuredJobWorker(),
+    );
+    await kernel.enqueue({
+      title: "Việc đo thời lượng kiểm chứng",
+      kind: "shell",
+      commandLine: "tao bao cao",
+      verifyCommand: "grep -q ok",
+    });
+    await kernel.runHeartbeat(1);
+
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.metrics?.verifyDurationMs).toBe(250);
+    // Thời lượng chính vẫn là số đo của lần chạy VIỆC (1.000ms do
+    // worker việc tự đo) — KHÔNG gộp 250ms của bước kiểm chứng.
+    expect(done?.metrics?.durationMs).toBe(1000);
+    expect(done?.metrics?.cpuMs).toBe(100);
+  });
+
+  it("(a) bộ chạy kiểm chứng KHÔNG tự đo: verifyDurationMs lùi về hiệu mốc đồng hồ OS quanh lời gọi kiểm chứng", async () => {
+    // Đồng hồ TIẾN 30ms mỗi lần đọc: hai mốc quanh lời gọi kiểm
+    // chứng (ghi cho span con) cách nhau đúng một bước tiến vì
+    // worker giả không đọc đồng hồ — hiệu đó là số lùi về.
+    let tick = 0;
+    const baseMs = Date.parse("2026-11-30T00:00:00.000Z");
+    const tickingClock: Clock = {
+      nowIso: () =>
+        new Date(baseMs + (tick += 30)).toISOString(),
+    };
+    const store = new MemStore();
+    const journal = new MemJournal();
+    const stop = new MemStop();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const worker = new FakeWorker();
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: đạt, không số đo.",
+    }));
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers: { shell: worker, mock: worker },
+      verifyWorker,
+      clock: tickingClock,
+      idGen,
+      sleeper: noSleep,
+      config: defaultPolicyConfig,
+    });
+    await kernel.enqueue({
+      title: "Việc kiểm chứng không số đo",
+      kind: "shell",
+      commandLine: "tao bao cao",
+      verifyCommand: "grep -q ok",
+    });
+    await kernel.runHeartbeat(1);
+
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.metrics?.verifyDurationMs).toBe(30);
+  });
+
+  it("(b) kiểm chứng TRƯỢT: sổ của job.failed cũng mang verifyDurationMs (bước có chạy thì có số)", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: false,
+      exitCode: 1,
+      output: "verify-fake: trượt.",
+      metrics: { durationMs: 90, cpuMs: null, peakMemoryBytes: null },
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker);
+    await kernel.enqueue({
+      title: "Việc kiểm chứng trượt có số đo",
+      kind: "shell",
+      commandLine: "tao bao cao",
+      verifyCommand: "grep -q tong",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect(
+      journal.entries.some((e) => e.event === "job.done"),
+    ).toBe(false);
+    const failed = journal.entries.find((e) => e.event === "job.failed");
+    expect(failed?.metrics?.verifyDurationMs).toBe(90);
+  });
+
+  it("(c) không đặt lệnh kiểm chứng: sổ của sự kiện kết thúc KHÔNG có trường verifyDurationMs", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: không được gọi.",
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker);
+    await kernel.enqueue({
+      title: "Việc thường, không kiểm chứng",
+      kind: "shell",
+      commandLine: "tao bao cao",
+    });
+    await kernel.runHeartbeat(1);
+
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.metrics).toBeDefined();
+    expect(done?.metrics).not.toHaveProperty("verifyDurationMs");
+  });
+
+  it("(c) việc chính HỎNG trước kiểm chứng (dù có đặt lệnh): bước không chạy, sổ của job.failed không có verifyDurationMs", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: không được gọi.",
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker);
+    await kernel.enqueue({
+      title: "Việc hỏng trước kiểm chứng",
+      kind: "shell",
+      commandLine: "mock-fail ngay",
+      verifyCommand: "grep -q ok",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect(verifyWorker.calls).toHaveLength(0);
+    const failed = journal.entries.find((e) => e.event === "job.failed");
+    expect(failed?.metrics).toBeDefined();
+    expect(failed?.metrics).not.toHaveProperty("verifyDurationMs");
+  });
+});
+
 describe("Kernel — bộ nhớ dài hạn cho việc agent (cải tiến 28)", () => {
   /** Kho nhớ giả trong bộ nhớ — cài ngay trong test như các kho giả khác. */
   class MemMemoryStore implements MemoryStore {

@@ -71,6 +71,26 @@ export interface JobRunRecord {
    * lần chạy khác vắng trường này.
    */
   injectedMemoryBytes?: number;
+  /**
+   * Thời lượng của riêng BƯỚC KIỂM CHỨNG (cải tiến 34 — bước của
+   * cải tiến 27, xem Job.verifyCommand) của lần chạy này, mili-giây.
+   * Kỷ luật tuỳ chọn như các trường byte ở trên: CHỈ có trên sự
+   * kiện kết thúc của lần chạy mà bước kiểm chứng THẬT SỰ đã chạy
+   * (việc có lệnh kiểm chứng và lần chạy chính thành công — đạt
+   * hay trượt đều có); lần chạy không qua kiểm chứng (không đặt
+   * lệnh, hoặc việc chính đã hỏng trước) thì trường VẮNG hẳn.
+   * Giá trị là số worker kiểm chứng tự đo (đồng hồ đơn điệu của
+   * bộ chạy — ở điểm lắp ráp là chính worker shell), nhân lùi về
+   * hiệu mốc đồng hồ OS quanh lời gọi khi worker không đo; cả
+   * hai nguồn đều không có thì null — bước có chạy nhưng không
+   * đo được, KHÔNG bịa 0. durationMs của lần chạy vẫn chỉ là số
+   * đo của lần chạy VIỆC, không gộp thời lượng kiểm chứng.
+   * Như các trường byte, trường này KHÔNG nằm trong dạng
+   * canonical của chuỗi băm nhật ký (xem
+   * domain/journalChain.ts) nên nhật ký cũ vẫn kiểm chứng
+   * nguyên vẹn.
+   */
+  verifyDurationMs?: number | null;
 }
 
 export interface JournalEntry {

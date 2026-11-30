@@ -16,6 +16,11 @@
 // - CPU/bộ nhớ: chỉ cộng/đỉnh trên các lần chạy ĐO ĐƯỢC (số đo null là
 //   "không đo được", không phải 0) — tổng CPU là null khi không lần
 //   chạy nào đo được CPU, thay vì nói dối là 0ms.
+// - Thời lượng KIỂM CHỨNG (cải tiến 34) theo đúng kỷ luật đó: lần
+//   chạy có trường verifyDurationMs trong sổ là lần bước kiểm chứng
+//   đã chạy (verifiedRuns); giá trị null là "có chạy, không đo
+//   được" — đếm số lần nhưng không vào tổng, và tổng là null khi
+//   không lần kiểm chứng nào đo được.
 import type { Job } from "./job.js";
 import type { JournalEntry } from "./ports.js";
 
@@ -62,6 +67,29 @@ export interface JobRunStats {
    * vắng = null" như lastInjectedContextBytes ở trên.
    */
   lastInjectedMemoryBytes: number | null;
+  /**
+   * Số lần chạy mà BƯỚC KIỂM CHỨNG thật sự đã chạy (cải tiến 34 —
+   * nguồn là trường verifyDurationMs CÓ MẶT trong sổ của sự kiện
+   * kết thúc lần chạy: việc có lệnh kiểm chứng và lần chạy chính
+   * thành công, đạt hay trượt đều tính). Lần chạy không qua kiểm
+   * chứng — không đặt lệnh, việc chính hỏng trước, hoặc nhật ký
+   * cũ — không đóng góp.
+   */
+  verifiedRuns: number;
+  /**
+   * Số lần chạy kiểm chứng CÓ số đo thời lượng — mẫu số của
+   * totalVerifyDurationMs, để người đọc biết độ phủ của tổng.
+   */
+  measuredVerifiedRuns: number;
+  /**
+   * Tổng thời lượng KIỂM CHỨNG (mili-giây) trên các lần chạy đo
+   * được; null khi không lần chạy kiểm chứng nào đo được — cùng
+   * kỷ luật như totalCpuMs: "không đo được" không nói dối là 0.
+   * Thời lượng này KHÔNG nằm trong totalDurationMs (sổ của lần
+   * chạy việc) — hai con số cộng lại mới là toàn bộ thời gian
+   * máy của lần chạy có kiểm chứng.
+   */
+  totalVerifyDurationMs: number | null;
 }
 
 export interface RunStatsTotals {
@@ -78,6 +106,12 @@ export interface RunStatsTotals {
   failureRate: number;
   totalCpuMs: number | null;
   peakMemoryBytes: number | null;
+  /** Tổng số lần chạy mà bước kiểm chứng thật sự đã chạy (cải tiến 34). */
+  verifiedRuns: number;
+  /** Số lần chạy kiểm chứng có số đo thời lượng (cải tiến 34). */
+  measuredVerifiedRuns: number;
+  /** Tổng thời lượng kiểm chứng đo được (mili-giây); null khi không lần nào đo được (cải tiến 34). */
+  totalVerifyDurationMs: number | null;
 }
 
 export interface RunStatsReport {
@@ -148,6 +182,9 @@ function emptyJobStats(jobId: string, title: string): JobRunStats {
     peakMemoryBytes: null,
     lastInjectedContextBytes: null,
     lastInjectedMemoryBytes: null,
+    verifiedRuns: 0,
+    measuredVerifiedRuns: 0,
+    totalVerifyDurationMs: null,
   };
 }
 
@@ -209,6 +246,19 @@ export function computeRunStats(
     // lần chạy gần nhất, không phải lần tiêm gần nhất.
     stats.lastInjectedContextBytes = metrics?.injectedContextBytes ?? null;
     stats.lastInjectedMemoryBytes = metrics?.injectedMemoryBytes ?? null;
+    // Thời lượng KIỂM CHỨNG (cải tiến 34): trường verifyDurationMs
+    // CÓ MẶT trong sổ = bước kiểm chứng đã chạy ở lần chạy này
+    // (đạt hay trượt). Giá trị null = có chạy nhưng không đo được
+    // — đếm vào verifiedRuns nhưng không đóng góp vào tổng, đúng
+    // kỷ luật "không đo được ≠ 0" của CPU ở trên.
+    if (metrics?.verifyDurationMs !== undefined) {
+      stats.verifiedRuns += 1;
+      if (metrics.verifyDurationMs !== null) {
+        stats.measuredVerifiedRuns += 1;
+        stats.totalVerifyDurationMs =
+          (stats.totalVerifyDurationMs ?? 0) + metrics.verifyDurationMs;
+      }
+    }
   }
 
   const jobList = [...byJob.values()];
@@ -237,6 +287,9 @@ export function computeRunStats(
     failureRate: 0,
     totalCpuMs: null,
     peakMemoryBytes: null,
+    verifiedRuns: 0,
+    measuredVerifiedRuns: 0,
+    totalVerifyDurationMs: null,
   };
   for (const stats of jobList) {
     totals.runs += stats.runs;
@@ -245,6 +298,12 @@ export function computeRunStats(
     totals.timeouts += stats.timeouts;
     totals.measuredRuns += stats.measuredRuns;
     totals.totalDurationMs += stats.totalDurationMs;
+    totals.verifiedRuns += stats.verifiedRuns;
+    totals.measuredVerifiedRuns += stats.measuredVerifiedRuns;
+    if (stats.totalVerifyDurationMs !== null) {
+      totals.totalVerifyDurationMs =
+        (totals.totalVerifyDurationMs ?? 0) + stats.totalVerifyDurationMs;
+    }
     if (stats.totalCpuMs !== null) {
       totals.totalCpuMs = (totals.totalCpuMs ?? 0) + stats.totalCpuMs;
     }
