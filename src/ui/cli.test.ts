@@ -11,6 +11,8 @@ import type {
   Journal,
   JournalEntry,
   JobStore,
+  MemoryEntry,
+  MemoryStore,
   Sleeper,
   StopSignal,
   WorkerResult,
@@ -729,5 +731,124 @@ describe("CLI — bước kiểm chứng: add --verify + dòng trạng thái ở
     const statusSink = collect();
     await runCli(["status"], deps, statusSink.out);
     expect(statusSink.text()).not.toContain("kiểm chứng:");
+  });
+});
+
+describe("CLI — lệnh memory: kho bộ nhớ dự án (cải tiến 28)", () => {
+  /** Kho nhớ giả trong bộ nhớ cho đường CLI (ui không import infra). */
+  class MemMemoryStore implements MemoryStore {
+    entries: MemoryEntry[] = [];
+    async list(): Promise<MemoryEntry[]> {
+      return [...this.entries];
+    }
+    async append(entry: MemoryEntry): Promise<void> {
+      this.entries.push(entry);
+    }
+  }
+
+  function makeMemoryDeps() {
+    const journal = new MemJournal();
+    const memoryStore = new MemMemoryStore();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const stop: StopSignal = { isStopped: async () => false };
+    const kernel = new Kernel({
+      store: new MemStore(),
+      journal,
+      stopSignal: stop,
+      workers: {},
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: defaultPolicyConfig,
+      memoryStore,
+    });
+    const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+    const deps: CliDeps = {
+      kernel,
+      journal,
+      hasher,
+      config: defaultPolicyConfig,
+      isStopped: async () => false,
+      engageStop: async () => {},
+      releaseStop: async () => {},
+      dashboardToken: null,
+    };
+    return { deps, memoryStore, journal };
+  }
+
+  it("(f) add → list thấy mục với nguồn cli; search khớp từ khoá trong nội dung, không phân biệt hoa thường", async () => {
+    const { deps, memoryStore } = makeMemoryDeps();
+    const addOut = collect();
+    const addCode = await runCli(
+      [
+        "memory",
+        "add",
+        "deploy demo-app",
+        "Luôn kiểm chứng trước khi phát hành bản demo.",
+      ],
+      deps,
+      addOut.out,
+    );
+    expect(addCode).toBe(0);
+    expect(addOut.text()).toContain("Đã thêm mục nhớ");
+    expect(memoryStore.entries).toHaveLength(1);
+    expect(memoryStore.entries[0]?.source).toBe("cli");
+
+    const listOut = collect();
+    const listCode = await runCli(["memory", "list"], deps, listOut.out);
+    expect(listCode).toBe(0);
+    expect(listOut.text()).toContain("1 mục");
+    expect(listOut.text()).toContain("[deploy demo-app]");
+    expect(listOut.text()).toContain("nguồn: cli");
+
+    const searchOut = collect();
+    const searchCode = await runCli(
+      ["memory", "search", "KIỂM CHỨNG"],
+      deps,
+      searchOut.out,
+    );
+    expect(searchCode).toBe(0);
+    expect(searchOut.text()).toContain("1 mục nhớ khớp");
+
+    const missOut = collect();
+    const missCode = await runCli(
+      ["memory", "search", "không-có-đâu"],
+      deps,
+      missOut.out,
+    );
+    expect(missCode).toBe(0);
+    expect(missOut.text()).toContain("Không có mục nhớ nào khớp");
+  });
+
+  it("(f) list trên kho trống báo trống; add thiếu tham số và lệnh con lạ đều mã 1", async () => {
+    const { deps } = makeMemoryDeps();
+    const listOut = collect();
+    expect(await runCli(["memory", "list"], deps, listOut.out)).toBe(0);
+    expect(listOut.text()).toContain("Kho bộ nhớ dự án trống");
+
+    const shortOut = collect();
+    expect(
+      await runCli(["memory", "add", "chỉ-một-phía"], deps, shortOut.out),
+    ).toBe(1);
+    expect(shortOut.text()).toContain("Thiếu tham số");
+
+    const weirdOut = collect();
+    expect(await runCli(["memory", "xoá"], deps, weirdOut.out)).toBe(1);
+    expect(weirdOut.text()).toContain("Không rõ lệnh con");
+  });
+
+  it("(f) add nội dung quá trần 1000 ký tự → mã 1 kèm lý do trần, kho không đổi", async () => {
+    const { deps, memoryStore } = makeMemoryDeps();
+    const out = collect();
+    const code = await runCli(
+      ["memory", "add", "mục dài", "z".repeat(1001)],
+      deps,
+      out.out,
+    );
+    expect(code).toBe(1);
+    expect(out.text()).toContain("Không thêm được mục nhớ");
+    expect(out.text()).toContain("1000");
+    expect(memoryStore.entries).toHaveLength(0);
   });
 });

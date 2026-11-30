@@ -181,6 +181,30 @@ Lệnh:
                                   và tỉ lệ lỗi. Lần chạy thuộc nhật ký cũ
                                   (chưa có số đo) vẫn được đếm vào số lần
                                   chạy và được báo riêng là "chưa có số đo"
+  memory list                     Liệt kê KHO BỘ NHỚ DỰ ÁN (cải tiến 28):
+                                  các mục nhớ do các lần chạy agent trước
+                                  để lại và mục chủ thêm tay — chủ đề,
+                                  nguồn (id việc hoặc "cli"), thời gian ghi,
+                                  nội dung. Kho do OS quản lý ngoài hộp cát
+                                  của việc: việc agent chỉ NHẬN mục liên
+                                  quan được tiêm vào prompt và ĐỀ XUẤT mục
+                                  mới bằng dòng "AIOS-MEMORY: <chủ đề> |
+                                  <nội dung>" trong đầu ra của nó
+  memory add "<chủ đề>" "<nội dung>"
+                                  Chủ thêm một mục nhớ vào kho (nguồn ghi
+                                  là "cli", ghi nhật ký memory.added). Qua
+                                  đúng các trần ghi như mục agent đề xuất
+                                  (nội dung tối đa 1000 ký tự, chủ đề tối
+                                  đa 120 ký tự, kho tối đa 200.000 ký tự,
+                                  trùng hệt mục đã có thì từ chối) — vượt
+                                  trần là báo lỗi rõ lý do, không ghi
+  memory search "<từ khoá>"       Tìm trong kho theo từ khoá (không phân
+                                  biệt hoa thường, khớp chuỗi con trong
+                                  chủ đề + nội dung). Việc agent TỰ đọc/
+                                  ghi kho chỉ khi công tắc "agentMemory":
+                                  true trong config.json (mặc định TẮT) —
+                                  lệnh memory của chủ lúc nào cũng dùng
+                                  được, không lệ thuộc công tắc
   dashboard [--port <n>]          Mở bảng ĐIỀU KHIỂN web tại
                                   http://127.0.0.1:<port> (mặc định 8420): số
                                   việc theo trạng thái, việc gần nhất, nhật ký,
@@ -250,6 +274,8 @@ async function dispatchCli(
       return cmdStatus(rest, deps, out);
     case "stats":
       return cmdStats(deps, out);
+    case "memory":
+      return cmdMemory(rest, deps, out);
     case "dashboard":
       return cmdDashboard(rest, deps, out);
     case "verify":
@@ -806,6 +832,81 @@ async function cmdServe(
       : `Serve kết thúc: đủ ${summary.cyclesRun} chu kỳ (max-cycles) — ${totals}.\n`,
   );
   return 0;
+}
+
+/**
+ * Lệnh `memory` — mặt CLI của KHO BỘ NHỚ DỰ ÁN (cải tiến 28), đi
+ * qua nhân (ui không chạm thẳng kho): `list` in toàn bộ kho theo
+ * thứ tự ghi, `add` thêm một mục với nguồn "cli" (nhân áp đúng
+ * các trần ghi như với đề xuất của agent, nhưng vượt trần là LỖI
+ * in rõ thay vì bỏ qua lặng lẽ), `search` lọc theo một từ khoá.
+ * Lỗi của nhân (kho chưa lắp, vượt trần...) in nguyên văn, mã 1.
+ */
+async function cmdMemory(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const [sub, ...rest] = args;
+  const printEntries = (entries: { topic: string; content: string; source: string; at: string }[]) => {
+    for (const entry of entries) {
+      out(
+        `- [${entry.topic}] (nguồn: ${entry.source}, lúc ${entry.at})\n  ${entry.content}\n`,
+      );
+    }
+  };
+  try {
+    if (sub === "list") {
+      const entries = await deps.kernel.listMemory();
+      if (entries.length === 0) {
+        out(
+          "Kho bộ nhớ dự án trống — chưa có mục nhớ nào (việc agent ghi bằng dòng AIOS-MEMORY: trong đầu ra khi công tắc agentMemory bật, hoặc chủ thêm bằng lệnh memory add).\n",
+        );
+        return 0;
+      }
+      out(`Kho bộ nhớ dự án — ${entries.length} mục (cũ → mới):\n`);
+      printEntries(entries);
+      return 0;
+    }
+    if (sub === "add") {
+      const [topic, content] = rest;
+      if (!topic || !content) {
+        out(
+          'Thiếu tham số: cần <chủ đề> và <nội dung>. Cách dùng: ai-os memory add "<chủ đề>" "<nội dung>".\n',
+        );
+        return 1;
+      }
+      const entry = await deps.kernel.addMemory(topic, content);
+      out(
+        `Đã thêm mục nhớ "${entry.topic}" vào kho bộ nhớ dự án (nguồn: cli, lúc ${entry.at}).\n`,
+      );
+      return 0;
+    }
+    if (sub === "search") {
+      const keyword = rest.join(" ");
+      if (keyword.trim() === "") {
+        out(
+          'Thiếu tham số: cần <từ khoá>. Cách dùng: ai-os memory search "<từ khoá>".\n',
+        );
+        return 1;
+      }
+      const entries = await deps.kernel.searchMemory(keyword);
+      if (entries.length === 0) {
+        out(`Không có mục nhớ nào khớp "${keyword}".\n`);
+        return 0;
+      }
+      out(`${entries.length} mục nhớ khớp "${keyword}":\n`);
+      printEntries(entries);
+      return 0;
+    }
+    out(
+      `Không rõ lệnh con của memory: ${sub ?? "(trống)"} (chỉ có list | add | search). Xem "ai-os help".\n`,
+    );
+    return 1;
+  } catch (err) {
+    out(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
 }
 
 const DEFAULT_DASHBOARD_PORT = 8420;
