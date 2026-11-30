@@ -427,3 +427,62 @@ describe("FileStopSignal — công tắc STOP bằng file", () => {
     await expect(signal.isStopped()).resolves.toBe(false);
   });
 });
+
+describe("FileJobStore — trường kiểm chứng của cải tiến 27", () => {
+  it("hồ sơ cũ thiếu verifyCommand/verified nạp thành null/null, không lỗi", async () => {
+    const dir = await tempDir();
+    const path = join(dir, "queue.json");
+    // Hồ sơ viết tay theo định dạng TRƯỚC cải tiến 27: không hề có
+    // hai trường verifyCommand/verified.
+    const legacy = {
+      id: "job-cu-27",
+      title: "Việc trước kiểm chứng",
+      kind: "shell",
+      commandLine: "date",
+      cost: 1,
+      priority: 0,
+      maxRetries: 0,
+      attempts: 0,
+      timeoutMs: null,
+      everyMs: null,
+      nextRunAt: null,
+      dependsOn: [],
+      artifacts: [],
+      status: "done",
+      createdAt: "2026-11-28T00:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      exitCode: 0,
+      output: "dau ra gia",
+      blockedReason: null,
+    };
+    await writeFile(path, JSON.stringify([legacy]), "utf8");
+    const loaded = await new FileJobStore(path).load();
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.verifyCommand).toBeNull();
+    expect(loaded[0]?.verified).toBeNull();
+    expect(loaded[0]?.title).toBe("Việc trước kiểm chứng");
+  });
+
+  it("việc có lệnh kiểm chứng + dấu đã kiểm chứng lưu rồi nạp lại nguyên vẹn", async () => {
+    const dir = await tempDir();
+    const path = join(dir, "queue.json");
+    const job = {
+      ...createJob({
+        id: "job-verify-27",
+        title: "Việc có kiểm chứng",
+        kind: "shell",
+        commandLine: "date",
+        cost: 1,
+        createdAt: "2026-11-28T00:00:00.000Z",
+        verifyCommand: "grep -q ok",
+      }),
+      verified: true as const,
+    };
+    await new FileJobStore(path).save([job]);
+    const reloaded = await new FileJobStore(path).load();
+    expect(reloaded).toEqual([job]);
+    expect(reloaded[0]?.verifyCommand).toBe("grep -q ok");
+    expect(reloaded[0]?.verified).toBe(true);
+  });
+});

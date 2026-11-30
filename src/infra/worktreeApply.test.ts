@@ -479,6 +479,8 @@ describe("FileWorktreeApplier — an toàn đường dẫn", () => {
         title: "Việc kê đường tràn",
         kind: "shell",
         commandLine: "true",
+        verifyCommand: null,
+        verified: null,
         cost: 1,
         priority: 0,
         maxRetries: 0,

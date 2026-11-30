@@ -42,6 +42,7 @@ import type {
   SandboxBackend,
   SandboxForceKillStep,
   WorkerResult,
+  WorkerRunInput,
   WorkerRunner,
 } from "../domain/ports.js";
 import type { JobIsolator } from "./isolation.js";
@@ -94,7 +95,7 @@ export class ShellWorker implements WorkerRunner {
     private readonly options: ShellWorkerOptions,
   ) {}
 
-  async run(job: Job): Promise<WorkerResult> {
+  async run(job: Job, input?: WorkerRunInput): Promise<WorkerResult> {
     // Chuẩn bị môi trường (thư mục riêng + bản sao worktree nếu việc
     // có nguồn) có thể lỗi TRƯỚC khi chạy — nguồn worktree không
     // tồn tại/quá trần kích thước, đĩa không ghi được...: biến thành
@@ -310,6 +311,22 @@ export class ShellWorker implements WorkerRunner {
           });
         },
       );
+      // Đầu vào STDIN tuỳ chọn (cổng WorkerRunInput — nhân dùng cho
+      // lần chạy KIỂM CHỨNG, cải tiến 27: đầu ra của việc được đưa
+      // cho lệnh kiểm chứng qua kênh này). Ghi TAY rồi đóng stdin:
+      // tuỳ chọn "input" của execFile ở môi trường này không đẩy
+      // được tín hiệu kết thúc (EOF) tới tiến trình con — lệnh đọc
+      // stdin tới cuối (grep không khớp, cat…) sẽ treo tới khi bị
+      // cắt vì quá giờ; ghi tay + end() thì EOF tới ngay (đã kiểm
+      // chứng bằng test shellWorker). Lệnh không đọc stdin mà thoát
+      // sớm: phía ghi có thể gặp EPIPE — nuốt lỗi đó, kết quả lần
+      // chạy vẫn lấy từ mã thoát của tiến trình con như thường.
+      if (input?.stdinText !== undefined && child.stdin !== null) {
+        child.stdin.on("error", () => {
+          // Cố ý bỏ qua: xem bình luận ở trên.
+        });
+        child.stdin.end(input.stdinText);
+      }
       // Lấy mẫu cây tiến trình chỉ khi lần chạy khai nó đại diện
       // trung thực cho việc (backend Docker khai false: tiến trình
       // con là CLI khách, số của nó không phải của việc trong hộp).

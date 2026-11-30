@@ -108,6 +108,12 @@ export class FileJobStore implements JobStore {
       // chưa từng chạy.
       agentOutput:
         typeof job.agentOutput === "string" ? job.agentOutput : "",
+      // Hồ sơ của bản cũ (trước cải tiến 27) không có lệnh kiểm chứng
+      // lẫn dấu kết quả kiểm chứng — chuẩn hoá về null (không có lệnh
+      // kiểm chứng / lần chạy gần nhất không qua kiểm chứng).
+      verifyCommand:
+        typeof job.verifyCommand === "string" ? job.verifyCommand : null,
+      verified: typeof job.verified === "boolean" ? job.verified : null,
     }));
   }
 

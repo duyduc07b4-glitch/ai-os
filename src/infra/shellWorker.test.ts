@@ -458,3 +458,52 @@ describe("ShellWorker — sổ công sức (metrics) của lần chạy", () => 
     expect(result.signal).toBe("SIGTERM");
   });
 });
+
+describe("ShellWorker — stdin cho lần chạy (kênh của bước kiểm chứng, cải tiến 27)", () => {
+  let sandboxRoot: string;
+
+  beforeEach(async () => {
+    sandboxRoot = await mkdtemp(join(tmpdir(), "ai-os-stdin-test-"));
+  });
+
+  afterEach(async () => {
+    await rm(sandboxRoot, { recursive: true, force: true });
+  });
+
+  function makeWorker(): ShellWorker {
+    return new ShellWorker(5000, {
+      environment: new SandboxWorkerEnvironment(sandboxRoot, PARENT_ENV),
+      memoryLimitMb: 512,
+    });
+  }
+
+  it("lệnh kiểm chứng đọc được đầu ra của việc qua stdin: grep thấy mẫu → thoát 0", async () => {
+    const worker = makeWorker();
+    const job = shellJob("job-stdin-1", "grep -q dau-ra-gia");
+    const result = await worker.run(job, {
+      stdinText: "dong mot\ndau-ra-gia o day\ndong ba\n",
+    });
+    expect(result.ok).toBe(true);
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("stdin không chứa mẫu: grep thoát 1 — đúng tín hiệu kiểm chứng trượt", async () => {
+    const worker = makeWorker();
+    const job = shellJob("job-stdin-2", "grep -q mau-khong-co");
+    const result = await worker.run(job, {
+      stdinText: "chi co du lieu gia khac\n",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.exitCode).toBe(1);
+  });
+
+  it("lệnh không đọc stdin (true) vẫn chạy xong bình thường khi có stdin kèm theo", async () => {
+    const worker = makeWorker();
+    const job = shellJob("job-stdin-3", "true");
+    const result = await worker.run(job, {
+      stdinText: "du lieu gia ".repeat(1000),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.exitCode).toBe(0);
+  });
+});
