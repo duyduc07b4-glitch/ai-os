@@ -191,7 +191,15 @@ export type PolicyDecision =
   | { allowed: true }
   | { allowed: false; reason: string };
 
-/** Soi một việc: dòng lệnh có chứa hành động bị cấm hay không. */
+/**
+ * Soi một việc: dòng lệnh có chứa hành động bị cấm hay không. LỆNH
+ * KIỂM CHỨNG (Job.verifyCommand — cải tiến 27) bị soi bằng ĐÚNG danh
+ * sách cấm này, ở cùng cổng, TRƯỚC khi việc chạy: một lệnh kiểm chứng
+ * chứa mẫu cấm thì việc bị chặn như một dòng lệnh chính chứa mẫu cấm
+ * (lý do nói rõ mẫu cấm nằm ở lệnh kiểm chứng, để chủ biết phải sửa
+ * chuỗi nào). Kiểm chứng là mã chạy thật trong hộp của việc — nó
+ * không được là đường vòng qua cổng.
+ */
 export function evaluateJob(job: Job, config: PolicyConfig): PolicyDecision {
   const haystack = job.commandLine.toLowerCase();
   for (const pattern of config.forbiddenPatterns) {
@@ -200,6 +208,17 @@ export function evaluateJob(job: Job, config: PolicyConfig): PolicyDecision {
         allowed: false,
         reason: `Dòng lệnh chứa hành động bị cấm: "${pattern}"`,
       };
+    }
+  }
+  if (job.verifyCommand !== null) {
+    const verifyHaystack = job.verifyCommand.toLowerCase();
+    for (const pattern of config.forbiddenPatterns) {
+      if (verifyHaystack.includes(pattern.toLowerCase())) {
+        return {
+          allowed: false,
+          reason: `Lệnh kiểm chứng chứa hành động bị cấm: "${pattern}"`,
+        };
+      }
     }
   }
   return { allowed: true };

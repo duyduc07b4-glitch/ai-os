@@ -411,9 +411,25 @@ export interface WorkerResult {
   agentCommand?: string;
 }
 
+/**
+ * ĐẦU VÀO PHỤ của một lần chạy mà nhân truyền kèm hồ sơ việc (tuỳ
+ * chọn — vắng mặt là lần chạy thường như trước cải tiến 27). Hiện
+ * chỉ có một kênh: STDIN. Nhân dùng kênh này cho BƯỚC KIỂM CHỨNG
+ * (cải tiến 27): lệnh kiểm chứng của một việc nhận ĐẦU RA THÔ của
+ * lần chạy việc qua stdin, để nó phán quyết trên đúng thứ việc vừa
+ * làm ra mà không cần OS ghi thêm file trung gian nào. Chỉ worker
+ * shell tôn trọng trường này (nó là bộ chạy lệnh kiểm chứng ở điểm
+ * lắp ráp); worker agent và các worker giả bỏ qua — hợp đồng cổng
+ * cho phép cài đặt khai ít tham số hơn.
+ */
+export interface WorkerRunInput {
+  /** Văn bản đưa vào stdin của tiến trình chạy; không có = stdin như cũ (kế thừa/đóng theo từng worker). */
+  stdinText?: string;
+}
+
 /** Bộ chạy worker: thực thi đúng một việc và trả kết quả, không tự quyết định. */
 export interface WorkerRunner {
-  run(job: Job): Promise<WorkerResult>;
+  run(job: Job, input?: WorkerRunInput): Promise<WorkerResult>;
 }
 
 /**

@@ -10,6 +10,7 @@ import type {
   Sleeper,
   StopSignal,
   WorkerResult,
+  WorkerRunInput,
   WorkerRunner,
 } from "./ports.js";
 import { defaultPolicyConfig, type PolicyConfig } from "./policy.js";
@@ -2214,5 +2215,325 @@ describe("Kernel — tiêm đầu ra phụ thuộc vào prompt agent (cải ti�
     await kernel.runHeartbeat(2);
     expect(agentWorker.receivedPrompts).toEqual(["Prompt độc lập"]);
     expect(journal.entries.map((e) => e.event)).not.toContain("job.context");
+  });
+});
+
+/**
+ * Bộ chạy KIỂM CHỨNG có kịch bản (cải tiến 27): ghi lại mọi lần được
+ * gọi — dòng lệnh của bản sao kiểm chứng, stdin đã nhận, và
+ * worktreeSource của bản sao — rồi trả kết quả theo hàm kịch bản
+ * (theo số thứ tự lần gọi). Nhờ ghi lại, test khẳng định được nhân
+ * truyền ĐẦU RA của việc qua stdin và chạy kiểm chứng bằng bản sao
+ * đã gỡ worktree.
+ */
+class ScriptedVerifyWorker implements WorkerRunner {
+  readonly calls: {
+    commandLine: string;
+    stdinText?: string;
+    worktreeSource: string | null;
+  }[] = [];
+  constructor(
+    private readonly script: (call: number) => WorkerResult,
+  ) {}
+  async run(job: Job, input?: WorkerRunInput): Promise<WorkerResult> {
+    this.calls.push({
+      commandLine: job.commandLine,
+      stdinText: input?.stdinText,
+      worktreeSource: job.worktreeSource,
+    });
+    return this.script(this.calls.length);
+  }
+}
+
+/** Worker việc đếm số lần chạy — để khẳng định thử lại chạy lại cả việc. */
+class CountingWorker implements WorkerRunner {
+  runs = 0;
+  async run(job: Job): Promise<WorkerResult> {
+    this.runs += 1;
+    return {
+      ok: true,
+      exitCode: 0,
+      output: `counting: đã chạy "${job.commandLine}" lần ${this.runs}.`,
+    };
+  }
+}
+
+/** Dựng nhân CÓ lắp bộ chạy kiểm chứng (makeKernel cũ không lắp). */
+function makeVerifyKernel(verifyWorker?: WorkerRunner, jobWorker?: WorkerRunner) {
+  const store = new MemStore();
+  const journal = new MemJournal();
+  const stop = new MemStop();
+  let counter = 0;
+  const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+  const worker = jobWorker ?? new FakeWorker();
+  const kernel = new Kernel({
+    store,
+    journal,
+    stopSignal: stop,
+    workers: { shell: worker, mock: worker },
+    ...(verifyWorker !== undefined ? { verifyWorker } : {}),
+    clock: fixedClock,
+    idGen,
+    sleeper: noSleep,
+    config: defaultPolicyConfig,
+  });
+  return { kernel, journal, stop };
+}
+
+describe("Kernel — bước kiểm chứng sau khi chạy (cải tiến 27)", () => {
+  it("(a) kiểm chứng thoát 0: việc done, verified = true, sự kiện job.verified; lệnh kiểm chứng nhận đầu ra của việc qua stdin", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: đạt.",
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker);
+    await kernel.enqueue({
+      title: "Tạo báo cáo giả",
+      kind: "shell",
+      commandLine: "tao bao cao",
+      verifyCommand: "grep -q fake",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(1);
+    expect(summaries[0]?.failed).toBe(0);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    expect(jobs[0]?.verified).toBe(true);
+    expect(jobs[0]?.verifyCommand).toBe("grep -q fake");
+
+    // Lệnh kiểm chứng chạy đúng một lần, bằng đúng lệnh đã đặt, và
+    // nhận ĐẦU RA THÔ của việc qua stdin; bản sao kiểm chứng đã gỡ
+    // worktree (ở đây việc vốn không có worktree nên là null).
+    expect(verifyWorker.calls).toHaveLength(1);
+    expect(verifyWorker.calls[0]?.commandLine).toBe("grep -q fake");
+    expect(verifyWorker.calls[0]?.stdinText).toBe(
+      `fake: đã chạy "tao bao cao".`,
+    );
+    expect(verifyWorker.calls[0]?.worktreeSource).toBeNull();
+
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.verified");
+    expect(events).toContain("job.done");
+    expect(events).not.toContain("job.verify_failed");
+    // Sự kiện kiểm chứng đứng TRƯỚC sự kiện kết thúc lần chạy.
+    expect(events.indexOf("job.verified")).toBeLessThan(
+      events.indexOf("job.done"),
+    );
+  });
+
+  it("(b) kiểm chứng thoát 1: việc failed, verified = false, sự kiện job.verify_failed kèm mã thoát — không có job.done", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: false,
+      exitCode: 1,
+      output: "verify-fake: đầu ra thiếu dòng tổng.",
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker);
+    await kernel.enqueue({
+      title: "Việc kiểm chứng trượt",
+      kind: "shell",
+      commandLine: "tao bao cao",
+      verifyCommand: "grep -q tong",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.failed).toBe(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("failed");
+    expect(jobs[0]?.verified).toBe(false);
+    // Mã thoát của VIỆC vẫn là 0 (việc chạy thành công) — thất bại
+    // đến từ kiểm chứng, phân biệt nằm ở sự kiện riêng + verified.
+    expect(jobs[0]?.exitCode).toBe(0);
+
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.verify_failed");
+    expect(events).toContain("job.failed");
+    expect(events).not.toContain("job.done");
+    const verifyFailed = journal.entries.find(
+      (e) => e.event === "job.verify_failed",
+    );
+    expect(verifyFailed?.message).toContain("mã thoát 1");
+    expect(verifyFailed?.message).toContain("grep -q tong");
+  });
+
+  it("(b) thử lại chạy lại CẢ việc lẫn lệnh kiểm chứng: trượt lần đầu, đạt lần sau → done", async () => {
+    const jobWorker = new CountingWorker();
+    const verifyWorker = new ScriptedVerifyWorker((call) =>
+      call === 1
+        ? { ok: false, exitCode: 1, output: "verify-fake: lần đầu trượt." }
+        : { ok: true, exitCode: 0, output: "verify-fake: lần sau đạt." },
+    );
+    const { kernel, journal } = makeVerifyKernel(verifyWorker, jobWorker);
+    await kernel.enqueue({
+      title: "Việc thử lại kèm kiểm chứng",
+      kind: "shell",
+      commandLine: "tao bao cao",
+      verifyCommand: "grep -q ok",
+      maxRetries: 1,
+    });
+    await kernel.runHeartbeat(2);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    expect(jobs[0]?.verified).toBe(true);
+    expect(jobs[0]?.attempts).toBe(1);
+    // Cả việc lẫn lệnh kiểm chứng đều chạy lại ở lần thử thứ hai.
+    expect(jobWorker.runs).toBe(2);
+    expect(verifyWorker.calls).toHaveLength(2);
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.verify_failed");
+    expect(events).toContain("job.retry");
+    expect(events).toContain("job.verified");
+    expect(events).toContain("job.done");
+  });
+
+  it("(e) kiểm chứng quá thời gian (worker báo timedOut): tính là kiểm chứng trượt, việc failed", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: false,
+      exitCode: null,
+      output: "",
+      timedOut: true,
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker);
+    await kernel.enqueue({
+      title: "Việc kiểm chứng treo",
+      kind: "shell",
+      commandLine: "tao bao cao",
+      verifyCommand: "sleep 999",
+    });
+    await kernel.runHeartbeat(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("failed");
+    expect(jobs[0]?.verified).toBe(false);
+    const verifyFailed = journal.entries.find(
+      (e) => e.event === "job.verify_failed",
+    );
+    expect(verifyFailed?.message).toContain("quá thời gian cho phép");
+    expect(journal.entries.map((e) => e.event)).not.toContain("job.done");
+  });
+
+  it("(c) không đặt lệnh kiểm chứng: hành vi y như cũ — không sự kiện kiểm chứng nào, verified = null", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: không được gọi.",
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker);
+    await kernel.enqueue({
+      title: "Việc thường không kiểm chứng",
+      kind: "mock",
+      commandLine: "date",
+    });
+    await kernel.runHeartbeat(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    expect(jobs[0]?.verifyCommand).toBeNull();
+    expect(jobs[0]?.verified).toBeNull();
+    expect(verifyWorker.calls).toHaveLength(0);
+    const events = journal.entries.map((e) => e.event);
+    expect(events).not.toContain("job.verified");
+    expect(events).not.toContain("job.verify_failed");
+  });
+
+  it("(c) việc chính thất bại thì không chạy kiểm chứng: verified ở yên null", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: không được gọi.",
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker);
+    await kernel.enqueue({
+      title: "Việc hỏng trước kiểm chứng",
+      kind: "shell",
+      commandLine: "mock-fail ngay",
+      verifyCommand: "grep -q ok",
+    });
+    await kernel.runHeartbeat(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("failed");
+    expect(jobs[0]?.verified).toBeNull();
+    expect(verifyWorker.calls).toHaveLength(0);
+    const events = journal.entries.map((e) => e.event);
+    expect(events).not.toContain("job.verified");
+    expect(events).not.toContain("job.verify_failed");
+  });
+
+  it("(d) lệnh kiểm chứng chứa mẫu cấm: việc bị blocked ở cổng như lệnh chính — không chạy việc, không chạy kiểm chứng", async () => {
+    const jobWorker = new CountingWorker();
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: không được gọi.",
+    }));
+    const { kernel, journal } = makeVerifyKernel(verifyWorker, jobWorker);
+    await kernel.enqueue({
+      title: "Việc có lệnh kiểm chứng nguy hiểm",
+      kind: "shell",
+      commandLine: "date",
+      verifyCommand: "rm -rf /tmp/x",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.blocked).toBe(1);
+    expect(summaries[0]?.ran).toBe(0);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("blocked");
+    expect(jobs[0]?.blockedReason).toContain("Lệnh kiểm chứng");
+    expect(jobs[0]?.blockedReason).toContain("rm -rf");
+    expect(jobWorker.runs).toBe(0);
+    expect(verifyWorker.calls).toHaveLength(0);
+    expect(journal.entries.map((e) => e.event)).toContain("job.blocked");
+  });
+
+  it("chưa lắp bộ chạy kiểm chứng mà việc có lệnh kiểm chứng: kiểm chứng tính là trượt, việc failed kèm lý do rõ", async () => {
+    const { kernel, journal } = makeVerifyKernel(undefined);
+    await kernel.enqueue({
+      title: "Việc cần kiểm chứng nhưng thiếu bộ chạy",
+      kind: "shell",
+      commandLine: "tao bao cao",
+      verifyCommand: "grep -q ok",
+    });
+    await kernel.runHeartbeat(1);
+
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("failed");
+    expect(jobs[0]?.verified).toBe(false);
+    const verifyFailed = journal.entries.find(
+      (e) => e.event === "job.verify_failed",
+    );
+    expect(verifyFailed?.message).toContain("Chưa lắp bộ chạy kiểm chứng");
+  });
+
+  it("chuẩn hoá lệnh kiểm chứng: toàn khoảng trắng = không có lệnh kiểm chứng; hai đầu thừa khoảng trắng bị cắt", async () => {
+    const verifyWorker = new ScriptedVerifyWorker(() => ({
+      ok: true,
+      exitCode: 0,
+      output: "verify-fake: đạt.",
+    }));
+    const { kernel } = makeVerifyKernel(verifyWorker);
+    const blank = await kernel.enqueue({
+      title: "Lệnh kiểm chứng rỗng",
+      kind: "shell",
+      commandLine: "date",
+      verifyCommand: "   ",
+    });
+    expect(blank.verifyCommand).toBeNull();
+    const padded = await kernel.enqueue({
+      title: "Lệnh kiểm chứng thừa khoảng trắng",
+      kind: "shell",
+      commandLine: "date",
+      verifyCommand: "  grep -q ok  ",
+    });
+    expect(padded.verifyCommand).toBe("grep -q ok");
+    await kernel.runHeartbeat(2);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    expect(jobs[0]?.verified).toBeNull();
+    expect(jobs[1]?.status).toBe("done");
+    expect(jobs[1]?.verified).toBe(true);
   });
 });

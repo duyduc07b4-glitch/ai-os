@@ -71,6 +71,22 @@ export interface KernelDeps {
    */
   worktreeApplier?: WorktreeApplier;
   /**
+   * Bộ chạy LỆNH KIỂM CHỨNG (tuỳ chọn — cải tiến 27): khi được lắp,
+   * mỗi lần chạy THÀNH CÔNG của một việc có lệnh kiểm chứng
+   * (Job.verifyCommand) được bộ này chạy thêm lệnh đó trước khi
+   * lần chạy được tính là "done" — xem bước kiểm chứng trong
+   * runCycle. Ở điểm lắp ráp thật, đây là CHÍNH worker shell (bộ
+   * chạy dòng lệnh của OS): lệnh kiểm chứng là một dòng lệnh shell,
+   * và chạy qua cùng worker đó nghĩa là nó hưởng đúng thư mục riêng
+   * của việc, cổng môi trường, tầng cách ly và trần thời gian hiệu
+   * lực của việc. KHÔNG lắp mà việc có lệnh kiểm chứng thì bước
+   * kiểm chứng tính là TRƯỢT với lý do rõ ràng trong nhật ký (sự
+   * kiện job.verify_failed) — không bao giờ lặng lẽ cho qua một
+   * kiểm chứng không chạy được, theo đúng tiền lệ "thiếu bộ chạy
+   * cho loại việc" của nhân.
+   */
+  verifyWorker?: WorkerRunner;
+  /**
    * KHOÁ thư mục dữ liệu (tuỳ chọn): khi được lắp, mọi thao tác SỬA
    * trạng thái của nhân (nạp việc, huỷ việc, chạy lại việc, gộp
    * worktree, và từng chu kỳ chạy) đều chạy TRONG khoá — một tiến
@@ -161,6 +177,15 @@ export interface EnqueueInput {
    * đường dẫn + gốc cấm do createJob kiểm (domain/job.ts).
    */
   worktreeSource?: string;
+  /**
+   * Lệnh KIỂM CHỨNG tuỳ chọn (một dòng lệnh shell): có thì mỗi lần
+   * chạy thành công của việc được chạy thêm lệnh này (trong thư
+   * mục riêng của việc, đầu ra của việc đưa qua stdin) và chỉ được
+   * tính là "done" khi lệnh kiểm chứng cũng thoát 0 — xem trường
+   * Job.verifyCommand. Cổng chính sách soi lệnh này như dòng lệnh
+   * chính trước khi việc chạy.
+   */
+  verifyCommand?: string;
 }
 
 /** Kết quả một lần gọi gộp worktree (Kernel.applyWorktree) — nguyên liệu để CLI in kế hoạch/kết quả. */
@@ -451,6 +476,7 @@ export class Kernel {
       monthlyDay: input.monthlyDay,
       monthlyAt: input.monthlyAt,
       worktreeSource: input.worktreeSource,
+      verifyCommand: input.verifyCommand,
       timeZone: this.timeZone,
     });
     // Phụ thuộc chỉ được trỏ tới việc đã có trong hàng đợi: id lạ bị từ
@@ -496,6 +522,11 @@ export class Kernel {
     if (job.worktreeSource !== null) {
       notes.push(
         `worktree: chạy trong bản sao riêng của ${job.worktreeSource} (nguồn không bị ghi)`,
+      );
+    }
+    if (job.verifyCommand !== null) {
+      notes.push(
+        `kèm lệnh kiểm chứng "${job.verifyCommand}" (chạy sau mỗi lần chạy thành công; trượt là lần chạy tính thất bại)`,
       );
     }
     await this.log(
@@ -580,6 +611,7 @@ export class Kernel {
       startedAt: null,
       finishedAt: null,
       exitCode: null,
+      verified: null,
     });
     await this.deps.store.save(replace(jobs, requeued));
     await this.log(
@@ -727,7 +759,14 @@ export class Kernel {
    *    giết vì quá trần thời gian hiệu lực (trần riêng của việc nếu có —
    *    xem Job.timeoutMs — không thì trần mặc định của OS) vẫn kết thúc
    *    "failed" và vẫn được thử lại như thường, nhưng sự kiện nhật ký là
-   *    "job.timeout" để phân biệt với thất bại thường. Mọi sự kiện kết
+   *    "job.timeout" để phân biệt với thất bại thường. Việc có LỆNH
+   *    KIỂM CHỨNG (Job.verifyCommand — đã qua cùng cổng chính sách ở
+   *    bước này) mà chạy thành công thì được chạy thêm lệnh kiểm
+   *    chứng trong thư mục riêng của việc, đầu ra đưa qua stdin:
+   *    kiểm chứng đạt (sự kiện job.verified) mới thật là "done";
+   *    kiểm chứng trượt (sự kiện RIÊNG job.verify_failed kèm mã
+   *    thoát) thì lần chạy tính là "failed" và đi vào đúng cơ chế
+   *    thử lại/xếp lịch của một thất bại thường. Mọi sự kiện kết
    *    thúc một lần chạy đều mang SỔ CÔNG SỨC (trường metrics: thời
    *    lượng thực, mã thoát, tín hiệu, CPU/bộ nhớ do worker đo — xem
    *    runRecord) để lệnh `stats` và dashboard tổng hợp được việc nào
@@ -881,6 +920,81 @@ export class Kernel {
             output: `Chưa có bộ chạy cho loại việc "${planned.kind}"`,
           };
 
+      // BƯỚC KIỂM CHỨNG (cải tiến 27): việc chạy THÀNH CÔNG mà có
+      // lệnh kiểm chứng (Job.verifyCommand) thì chưa được tính là
+      // xong — nhân chạy thêm lệnh kiểm chứng qua bộ chạy kiểm
+      // chứng (ở điểm lắp ráp là chính worker shell), bằng một BẢN
+      // SAO của hồ sơ đang chạy với dòng lệnh thay bằng lệnh kiểm
+      // chứng:
+      // - Cùng ID việc → cổng môi trường cho cùng THƯ MỤC RIÊNG của
+      //   việc: lệnh kiểm chứng đứng đúng nơi sản phẩm đầu ra của
+      //   lần chạy nằm, đọc/ghi file theo đường tương đối như việc
+      //   chính.
+      // - worktreeSource bị GỠ ở bản sao: thư mục làm việc của lệnh
+      //   kiểm chứng là thư mục riêng của việc, KHÔNG phải bản sao
+      //   worktree — bản sao thuộc về lần chạy vừa xong (chuẩn bị
+      //   lại nó là xoá sạch thành quả của lần chạy) và sắp được
+      //   tính bảng kê + dọn ở bước sổ sách phía dưới.
+      // - Đầu ra THÔ TOÀN BỘ của lần chạy (trước cắt ngắn của hồ
+      //   sơ) được đưa cho lệnh kiểm chứng qua STDIN (cổng
+      //   WorkerRunInput) — nó phán quyết trên đúng thứ việc vừa
+      //   làm ra, không qua file trung gian.
+      // - Trần thời gian hiệu lực giữ nguyên (bản sao mang cùng
+      //   timeoutMs của việc): lệnh kiểm chứng bị giết vì quá trần
+      //   là kiểm chứng TRƯỢT như thoát khác 0.
+      // Kết quả kiểm chứng được ghi bằng sự kiện RIÊNG ngay tại đây
+      // — job.verified khi đạt, job.verify_failed kèm mã thoát khi
+      // trượt — TRƯỚC sự kiện kết thúc lần chạy, để nhật ký đọc theo
+      // thứ tự nguyên nhân → kết cục. Kiểm chứng trượt thì KẾT CỤC
+      // HIỆU LỰC của lần chạy là THẤT BẠI (effectiveOk = false):
+      // trạng thái cuối, kiểm kê sản phẩm đầu ra, xếp lịch và thử
+      // lại đều xét trên kết cục hiệu lực này — lần thử lại chạy
+      // lại CẢ việc lẫn lệnh kiểm chứng. Sổ công sức của sự kiện
+      // kết thúc vẫn là số đo của lần chạy VIỆC (thời lượng của
+      // lần chạy kiểm chứng chưa vào sổ — giới hạn ghi ở README).
+      // Bộ chạy kiểm chứng chưa được lắp thì kiểm chứng tính là
+      // TRƯỢT với lý do rõ ràng — không lặng lẽ cho qua.
+      let verified: boolean | null = null;
+      if (result.ok && planned.verifyCommand !== null) {
+        const verifyJob: Job = {
+          ...running,
+          commandLine: planned.verifyCommand,
+          worktreeSource: null,
+        };
+        const verifyResult = this.deps.verifyWorker
+          ? await this.deps.verifyWorker.run(verifyJob, {
+              stdinText: result.output,
+            })
+          : {
+              ok: false,
+              exitCode: null,
+              output:
+                "Chưa lắp bộ chạy kiểm chứng (verifyWorker) ở điểm lắp ráp — lệnh kiểm chứng không chạy được.",
+            };
+        verified = verifyResult.ok;
+        if (verifyResult.ok) {
+          await this.log(
+            "job.verified",
+            planned.id,
+            `Lệnh kiểm chứng "${planned.verifyCommand}" của việc "${planned.title}" ĐẠT (mã thoát 0) — lần chạy được tính là hoàn thành.`,
+          );
+        } else {
+          const verifyTimedOut = verifyResult.timedOut === true;
+          const excerpt = verifyResult.output.trim().slice(0, 500);
+          await this.log(
+            "job.verify_failed",
+            planned.id,
+            `Lệnh kiểm chứng "${planned.verifyCommand}" của việc "${planned.title}" TRƯỢT (${
+              verifyTimedOut
+                ? `quá thời gian cho phép ${formatTimeoutSeconds(planned.timeoutMs ?? config.workerTimeoutMs)} — bộ chạy kiểm chứng bị giết`
+                : `mã thoát ${verifyResult.exitCode ?? "không có"}`
+            }) — lần chạy tính là THẤT BẠI và hưởng cơ chế thử lại như thất bại thường.${excerpt ? ` Đầu ra kiểm chứng: ${excerpt}` : ""}`,
+          );
+        }
+      }
+      const effectiveOk = result.ok && verified !== false;
+      const verifyFailed = result.ok && verified === false;
+
       // BỘ LỌC ĐẦU RA (cải tiến 24): bản dành cho agent được tính từ
       // đầu ra THÔ TOÀN BỘ (trước cắt ngắn) để bộ lọc thấy đủ ngữ cảnh
       // nhận diện định dạng; bản thô lưu vào hồ sơ vẫn là
@@ -892,7 +1006,7 @@ export class Kernel {
         : null;
       let finished = transition(
         running,
-        result.ok ? "done" : "failed",
+        effectiveOk ? "done" : "failed",
         {
           exitCode: result.exitCode,
           output: result.output.slice(0, 4000),
@@ -900,6 +1014,7 @@ export class Kernel {
             ? filteredOutput.text
             : result.output
           ).slice(0, 4000),
+          verified,
           finishedAt: this.deps.clock.nowIso(),
         },
       );
@@ -916,13 +1031,15 @@ export class Kernel {
       // của sự kiện không đổi. Lệnh `stats` và dashboard tổng hợp từ
       // các sổ này; sửa số đo trong file là gãy chuỗi băm.
       await this.log(
-        result.ok ? "job.done" : timedOut ? "job.timeout" : "job.failed",
+        effectiveOk ? "job.done" : timedOut ? "job.timeout" : "job.failed",
         planned.id,
-        result.ok
+        effectiveOk
           ? `Hoàn thành (mã thoát ${result.exitCode}).`
-          : timedOut
-            ? `Quá thời gian cho phép ${formatTimeoutSeconds(planned.timeoutMs ?? config.workerTimeoutMs)} — worker bị giết, việc tính là thất bại (mã thoát ${result.exitCode ?? "không có"}).`
-            : `Thất bại (mã thoát ${result.exitCode ?? "không có"}).`,
+          : verifyFailed
+            ? `Việc chạy thành công (mã thoát ${result.exitCode}) nhưng KIỂM CHỨNG TRƯỢT — lần chạy tính là thất bại (chi tiết ở sự kiện job.verify_failed ngay trên).`
+            : timedOut
+              ? `Quá thời gian cho phép ${formatTimeoutSeconds(planned.timeoutMs ?? config.workerTimeoutMs)} — worker bị giết, việc tính là thất bại (mã thoát ${result.exitCode ?? "không có"}).`
+              : `Thất bại (mã thoát ${result.exitCode ?? "không có"}).`,
         this.runRecord(
           running.startedAt,
           finished.finishedAt,
@@ -966,7 +1083,7 @@ export class Kernel {
         );
       }
       ran += 1;
-      if (result.ok && this.deps.artifactInventory) {
+      if (effectiveOk && this.deps.artifactInventory) {
         // Kiểm kê SẢN PHẨM ĐẦU RA: chỉ việc "done" mới được kiểm kê —
         // việc failed/blocked giữ danh sách rỗng. Danh sách (tên file,
         // đường dẫn đầy đủ, kích thước, mã băm) được lưu vào hồ sơ việc
@@ -1042,7 +1159,7 @@ export class Kernel {
         }
       }
       if (
-        result.ok &&
+        effectiveOk &&
         finished.everyMs !== null &&
         finished.finishedAt !== null
       ) {
@@ -1058,6 +1175,7 @@ export class Kernel {
           startedAt: null,
           finishedAt: null,
           exitCode: null,
+          verified: null,
           nextRunAt,
         });
         jobs = replace(jobs, rescheduled);
@@ -1069,7 +1187,7 @@ export class Kernel {
         );
       }
       if (
-        result.ok &&
+        effectiveOk &&
         finished.dailyAt !== null &&
         finished.finishedAt !== null
       ) {
@@ -1090,6 +1208,7 @@ export class Kernel {
           startedAt: null,
           finishedAt: null,
           exitCode: null,
+          verified: null,
           nextRunAt,
         });
         jobs = replace(jobs, rescheduled);
@@ -1101,7 +1220,7 @@ export class Kernel {
         );
       }
       if (
-        result.ok &&
+        effectiveOk &&
         finished.weeklyDay !== null &&
         finished.weeklyAt !== null &&
         finished.finishedAt !== null
@@ -1123,6 +1242,7 @@ export class Kernel {
           startedAt: null,
           finishedAt: null,
           exitCode: null,
+          verified: null,
           nextRunAt,
         });
         jobs = replace(jobs, rescheduled);
@@ -1134,7 +1254,7 @@ export class Kernel {
         );
       }
       if (
-        result.ok &&
+        effectiveOk &&
         finished.monthlyDay !== null &&
         finished.monthlyAt !== null &&
         finished.finishedAt !== null
@@ -1155,6 +1275,7 @@ export class Kernel {
           startedAt: null,
           finishedAt: null,
           exitCode: null,
+          verified: null,
           nextRunAt,
         });
         jobs = replace(jobs, rescheduled);
@@ -1165,7 +1286,7 @@ export class Kernel {
           `Việc lịch tường "${planned.title}" đã chạy xong — xếp lịch lại: lần chạy kế tiếp lúc ${nextRunAt} (hằng tháng ngày ${finished.monthlyDay} ${finished.monthlyAt} theo giờ ${this.timeZone}).`,
         );
       }
-      if (!result.ok) {
+      if (!effectiveOk) {
         failed += 1;
         // Thử lại: còn lượt (attempts < maxRetries) thì xếp việc lại vào
         // hàng đợi, tăng số lần đã thử; chu kỳ sau nhân sẽ nhận lại theo
@@ -1176,6 +1297,7 @@ export class Kernel {
             startedAt: null,
             finishedAt: null,
             exitCode: null,
+            verified: null,
           });
           jobs = replace(jobs, requeued);
           await this.deps.store.save(jobs);

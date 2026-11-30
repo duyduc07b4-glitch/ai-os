@@ -43,6 +43,39 @@ describe("evaluateJob — cổng chính sách soi hành động bị cấm", () 
       false,
     );
   });
+
+  it("(d, cải tiến 27) lệnh kiểm chứng trúng danh sách cấm bị chặn y như lệnh chính — lý do nói rõ là lệnh kiểm chứng", () => {
+    // Lệnh chính sạch nhưng lệnh KIỂM CHỨNG nguy hiểm: cổng vẫn chặn,
+    // vì kiểm chứng chạy bằng cùng quyền như lệnh chính.
+    const verifyJob = createJob({
+      id: "job-verify-cam",
+      title: "Việc kiểm chứng nguy hiểm",
+      kind: "shell",
+      commandLine: "date",
+      cost: 1,
+      createdAt: "2026-11-28T00:00:00.000Z",
+      verifyCommand: "rm -rf /tmp/x",
+    });
+    const decision = evaluateJob(verifyJob, defaultPolicyConfig);
+    expect(decision.allowed).toBe(false);
+    if (!decision.allowed) {
+      expect(decision.reason).toContain("Lệnh kiểm chứng");
+      expect(decision.reason).toContain("rm -rf");
+    }
+  });
+
+  it("(d, cải tiến 27) lệnh kiểm chứng sạch thì qua cổng bình thường", () => {
+    const verifyJob = createJob({
+      id: "job-verify-sach",
+      title: "Việc kiểm chứng sạch",
+      kind: "shell",
+      commandLine: "date",
+      cost: 1,
+      createdAt: "2026-11-28T00:00:00.000Z",
+      verifyCommand: "grep -q ok",
+    });
+    expect(evaluateJob(verifyJob, defaultPolicyConfig).allowed).toBe(true);
+  });
 });
 
 describe("planCycle — trần số việc và ngân sách mỗi chu kỳ", () => {

@@ -193,6 +193,34 @@ export interface Job {
    */
   dependsOn: string[];
   /**
+   * Lệnh KIỂM CHỨNG tuỳ chọn (một dòng lệnh shell) — đặt qua CLI bằng
+   * --verify; null = việc không có bước kiểm chứng, hành vi y như
+   * trước cải tiến 27. Khi một lần chạy kết thúc THÀNH CÔNG mà việc
+   * có lệnh này, nhân chạy thêm lệnh kiểm chứng (bộ chạy kiểm chứng
+   * riêng — xem KernelDeps.verifyWorker ở domain/kernel.ts): lệnh
+   * chạy trong THƯ MỤC RIÊNG của việc (nơi sản phẩm đầu ra của lần
+   * chạy nằm) và nhận ĐẦU RA THÔ TOÀN BỘ của lần chạy qua STDIN.
+   * Kiểm chứng thoát 0 → lần chạy mới thật là "done"; thoát khác 0
+   * hoặc quá trần thời gian → lần chạy tính là "failed" (sự kiện
+   * riêng job.verify_failed) và hưởng cơ chế thử lại như thất bại
+   * thường — lần thử lại chạy lại CẢ việc lẫn lệnh kiểm chứng. Cổng
+   * chính sách soi lệnh này bằng đúng danh sách cấm như commandLine
+   * (xem evaluateJob ở domain/policy.ts) TRƯỚC khi việc chạy.
+   */
+  verifyCommand: string | null;
+  /**
+   * Kết quả KIỂM CHỨNG của lần chạy GẦN NHẤT (cải tiến 27): true =
+   * lần chạy gần nhất có lệnh kiểm chứng và nó đạt (thoát 0); false =
+   * có lệnh kiểm chứng và nó TRƯỢT (lần chạy đó vì thế tính là
+   * "failed"); null = lần chạy gần nhất không có bước kiểm chứng nào
+   * (việc không đặt lệnh kiểm chứng, hoặc lần chạy hỏng trước khi tới
+   * bước kiểm chứng, hoặc việc chưa từng chạy). Nhân đặt lại null mỗi
+   * khi việc được xếp lại vào hàng đợi (thử lại/xếp lịch/chạy lại tay)
+   * cùng kỷ luật với exitCode — dấu này chỉ thuộc về đúng lần chạy
+   * gần nhất đã kết thúc.
+   */
+  verified: boolean | null;
+  /**
    * Thư mục NGUỒN của việc WORKTREE (đường dẫn tuyệt đối) — đặt qua
    * CLI bằng --worktree; null = việc thường. Việc có nguồn thì mỗi
    * lần chạy, worker chạy trong một BẢN SAO RIÊNG của thư mục này
@@ -264,6 +292,14 @@ export interface NewJobInput {
   timeoutMs?: number;
   /** Id các việc phụ thuộc (phải "done" trước); mặc định không phụ thuộc. */
   dependsOn?: string[];
+  /**
+   * Lệnh KIỂM CHỨNG tuỳ chọn (một dòng lệnh shell): có (và không rỗng
+   * sau khi cắt khoảng trắng) thì mỗi lần chạy thành công của việc
+   * được kiểm chứng thêm bằng lệnh này trước khi tính là "done" —
+   * xem trường Job.verifyCommand. Chuỗi rỗng/toàn khoảng trắng được
+   * chuẩn hoá thành "không có lệnh kiểm chứng" (null).
+   */
+  verifyCommand?: string;
   /**
    * Thư mục NGUỒN worktree (đường dẫn tuyệt đối) — có thì việc thành
    * việc worktree: mỗi lần chạy làm trong một bản sao riêng của thư
@@ -509,11 +545,21 @@ export function createJob(input: NewJobInput): Job {
                   timeZone,
                 )
               : null;
+  // Lệnh kiểm chứng: chuẩn hoá ngay tại cổng tạo việc — cắt khoảng
+  // trắng hai đầu; rỗng sau khi cắt = không có lệnh kiểm chứng (null),
+  // để mọi lớp sau chỉ phải xét null hay không.
+  const verifyCommandRaw = input.verifyCommand?.trim();
+  const verifyCommand =
+    verifyCommandRaw !== undefined && verifyCommandRaw.length > 0
+      ? verifyCommandRaw
+      : null;
   return {
     id: input.id,
     title: input.title,
     kind: input.kind,
     commandLine: input.commandLine,
+    verifyCommand,
+    verified: null,
     cost: input.cost,
     priority: input.priority ?? 0,
     maxRetries: input.maxRetries ?? 0,
