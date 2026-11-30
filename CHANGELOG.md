@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 41: verification duration on the web dashboard.**
+  Improvement 34 recorded each run's verification-step duration
+  in the effort ledger and showed it in the `stats` command, but
+  the web dashboard's Duration column still showed only the job
+  run itself. The status report now carries a `verifications`
+  map (job id → verified runs / measured verified runs / total
+  measured verification duration), built from the same run-stats
+  aggregation as the existing `durations` and `injections` maps,
+  and the dashboard's duration label appends a verification
+  segment — "kiểm chứng: tổng <duration> (N lần đo được)" —
+  for jobs present in that map. A job enters the map only when
+  at least one of its verification runs was actually measured
+  (total non-null): jobs that never verify, and jobs whose
+  verification ran but was never measured, keep the exact
+  previous label — no fabricated number for an unmeasured step,
+  and a dashboard with no measured verification anywhere
+  renders byte-for-byte as before. No journal format or
+  measurement changes: this is purely the display layer
+  consuming improvement 34's data.
+
 ## [0.5.0] — 2026-11-30
 
 ### Added
