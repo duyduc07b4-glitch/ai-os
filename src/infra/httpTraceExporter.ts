@@ -1,15 +1,23 @@
 // Bộ XUẤT VẾT qua HTTP kiểu OTLP — cài đặt của cổng
-// TraceExporter (domain/ports.ts, cải tiến 38): mỗi span đã
-// ghi vào file vết được POST tới một collector OTLP
-// (Jaeger / Grafana Tempo / OpenTelemetry Collector...) ở
-// định dạng OTLP/JSON do bộ dựng thuần buildOtlpTracePayload
-// (domain/tracing.ts) sinh ra.
+// TraceExporter (domain/ports.ts, cải tiến 38; gom lô ở cải
+// tiến 42): các span của MỘT lần chạy việc được POST tới một
+// collector OTLP (Jaeger / Grafana Tempo / OpenTelemetry
+// Collector...) trong MỘT payload OTLP/JSON duy nhất do bộ
+// dựng thuần buildOtlpTracePayloadForSpans (domain/tracing.ts)
+// sinh ra — một resourceSpans chứa mọi span của lần chạy,
+// thay vì mỗi span một POST như bản đầu của cải tiến 38.
+// Điểm gom là phạm vi lần chạy và lần POST diễn ra đồng bộ
+// trong quá trình chạy việc: không hàng đợi nền, không hẹn
+// giờ xả lô — tiến trình lệnh-một-lần thoát không mất span.
 //
 // KỶ LUẬT:
-// - MỘT lần thử cho mỗi span, KHÔNG thử lại âm thầm: hỏng là
+// - MỘT lần thử cho cả lô, KHÔNG thử lại âm thầm: hỏng là
 //   ném lỗi ngay, nhân nuốt thành sự kiện
 //   job.trace.export_failed và đi tiếp. Collector chết không
 //   bao giờ được phép ghim hay làm hỏng lần chạy của việc.
+// - Lô rỗng = không-làm-gì: trả về ngay, không mở request
+//   nào (nhân không bao giờ gọi với lô rỗng — đây là lớp
+//   phòng thủ của hợp đồng cổng).
 // - Trần chờ timeoutMs thi hành bằng AbortController: hẹn
 //   huỷ qua schedule() (nơi duy nhất dự án được phép hẹn giờ
 //   — xem infra/scheduler.ts); quá trần thì lần POST bị huỷ
@@ -28,7 +36,7 @@
 // - fetch được tiêm qua constructor (mặc định fetch toàn cục
 //   của Node) để test thay bằng server giả cục bộ hoặc bộ giả
 //   lập mà không chạm mạng thật.
-import { buildOtlpTracePayload } from "../domain/tracing.js";
+import { buildOtlpTracePayloadForSpans } from "../domain/tracing.js";
 import type { TraceExporter, TraceSpan } from "../domain/ports.js";
 import { schedule } from "./scheduler.js";
 
@@ -39,7 +47,10 @@ export class HttpTraceExporter implements TraceExporter {
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
   ) {}
 
-  async exportSpan(span: TraceSpan): Promise<void> {
+  async exportSpans(spans: TraceSpan[]): Promise<void> {
+    if (spans.length === 0) {
+      return;
+    }
     const controller = new AbortController();
     let settled = false;
     schedule(() => {
@@ -51,7 +62,7 @@ export class HttpTraceExporter implements TraceExporter {
       const response = await this.fetchImpl(this.url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(buildOtlpTracePayload(span)),
+        body: JSON.stringify(buildOtlpTracePayloadForSpans(spans)),
         signal: controller.signal,
       });
       settled = true;
