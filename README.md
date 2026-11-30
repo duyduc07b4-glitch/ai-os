@@ -170,6 +170,24 @@ Policy is configurable via `<data-dir>/config.json` (forbidden patterns,
 per-cycle caps, worker timeout, cycle delay) — see
 `src/domain/policy.ts` for the defaults.
 
+**Injection caps (improvement 31):** how much context the kernel may
+append to an agent job's prompt is configurable too. The defaults are
+exactly the values that used to be hard-coded constants, so leaving
+these keys out changes nothing:
+
+| Key | Default | Valid range | Meaning |
+| --- | --- | --- | --- |
+| `agentContextPerDependencyChars` | 3,000 | integer 1 – 100,000 | Max characters of *each* finished dependency's output injected into an agent prompt (improvement 25). |
+| `agentContextTotalChars` | 8,000 | integer 1 – 1,000,000 | Max characters of dependency output injected in total. Each part's effective cap is `min(per-dependency, remaining total)`, so a total below the per-part cap is valid — the total is then the binding one. |
+| `memoryPerEntryChars` | 1,000 | integer 1 – 100,000 | Max characters of *each* project-memory entry injected into an agent prompt (improvement 28). Injection (read) cap only — the memory *write* caps stay hard-coded. |
+| `memoryTotalChars` | 4,000 | integer 1 – 1,000,000 | Max characters of memory content injected in total; same `min(...)` rule as the dependency pair. |
+
+A non-integer or out-of-range value is a startup error
+(`ConfigFileError` naming the field, its range and the current
+value) — the OS refuses to start rather than silently misread a
+cap. Truncation notes inside the prompt name the *effective* total
+cap, so an agent can tell a configured 250 from the default 8,000.
+
 **Agent workers:** jobs of kind `agent` carry a prompt instead of
 a shell command. Configure an external agent command in the same
 `config.json` — `"agentWorker": { "command": "<cmd>", "args": ["..."] }`
@@ -317,11 +335,16 @@ reads what the previous steps produced. It reads the
 exists and the raw output otherwise; each dependency
 contributes at most 3,000 characters and all of them at
 most 8,000 in total, with any truncation announced inside
-the prompt. The job record keeps the original prompt — the
+the prompt. Both caps are configurable
+(`agentContextPerDependencyChars` / `agentContextTotalChars`
+in `config.json`, improvement 31 — the figures above are
+the defaults). The job record keeps the original prompt — the
 enriched prompt exists only for that run — and the journal
 records what was injected (`job.context` event +
-`injectedContextBytes` in the run's ledger metrics). Jobs
-without dependencies and non-agent jobs are unaffected.
+`injectedContextBytes` in the run's ledger metrics); the
+latest run's injected byte counts also surface in `status`
+and in the dashboard's outputs section (improvement 31).
+Jobs without dependencies and non-agent jobs are unaffected.
 
 **Worktree jobs:** `add --worktree <source-dir>` makes a job work
 on a **private copy** of a directory instead of in its empty
@@ -401,7 +424,10 @@ kernel attaches the entries relevant to its prompt — simple
 keyword overlap on tokens of 3+ characters, most relevant
 first, newest first on ties — capped at 1,000 characters per
 entry and 4,000 in total, with truncations announced inside
-the prompt; the stored job record keeps the original prompt,
+the prompt (both injection caps are configurable via
+`memoryPerEntryChars` / `memoryTotalChars` in `config.json`,
+improvement 31 — the figures above are the defaults; the
+write caps below are not configurable); the stored job record keeps the original prompt,
 a `job.memory.injected` journal event lists the per-entry
 byte counts, and the run's ledger metrics carry
 `injectedMemoryBytes`. After the run, the kernel harvests
@@ -500,7 +526,7 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 | `apply-worktree <jobId> [--dry-run]` | Merge a worktree job's latest change manifest back into its source directory — operator-invoked only, the OS never merges on its own. First **verifies the source is untouched since the run**: modified/deleted files must still match the source-side SHA-256 recorded in the manifest (symlinks: the recorded target), added files must still be absent, and the content to write (snapshotted when the manifest was computed) must still match the copy-side hash. Any conflict or unverifiable entry **aborts the whole merge — nothing is written** — and is listed with its reason. Files over the 100 MB hash threshold have no content snapshot and are reported as not mergeable. Manifests recorded before this feature lack source-side hashes and are refused by default. On success the job record is marked as applied (a second merge is refused) and a `job.worktree.applied` journal event records the counts. `--dry-run` prints the verified plan only. |
 | `run [--cycles <n>]` | Run n heartbeat cycles (default 1). |
 | `serve [--interval <s>] [--max-cycles <n>]` | Daemon mode: heartbeat loops, picking up jobs enqueued mid-run; ends at the cycle cap (default 0 = unlimited) or the moment STOP engages. |
-| `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. |
+| `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. For agent jobs whose latest run had context injected, one extra line per job: `ngữ cảnh đã tiêm: X byte (phụ thuộc) + Y byte (bộ nhớ)` (each side shown only when that side was actually injected; the dashboard's outputs section shows the same figures). |
 | `stats` | Effort ledger aggregated from the journal (not the live queue): per job — run count, done/failed/timeout split, total + average + last-run duration, total CPU time and peak memory; plus system totals and the failure rate. Every finished run is recorded in its journal end event (`job.done` / `job.failed` / `job.timeout`) as a hash-protected `metrics` record: wall duration (monotonic clock in the worker; a timed-out job records the real time until it was killed), exit code, killing signal, and CPU time + peak RSS of the job's process tree sampled from `/proc` on Linux. Whatever cannot be measured (mock workers, no `/proc`) is recorded as `null` and shown as `—`, never invented; runs from journals written before this feature are counted but reported as unmeasured. When the trace file (see `trace`) has spans, a per-job **token** section aggregated from it is appended, stating its coverage (runs that reported token counts / runs traced). |
 | `dashboard [--port <n>]` | Authenticated web dashboard at `http://127.0.0.1:<port>` (default 8420), auto-refreshing every 10 s. **Requires a token** — env `AI_OS_DASHBOARD_TOKEN` or the `dashboardToken` field in `<data>/config.json`; with no token it refuses to start. After login (form at `/login`) you can add shell jobs, cancel queued jobs, re-run failed jobs and engage STOP; every POST needs the session CSRF token and logs its own `dashboard.*` journal event. Localhost only — use an SSH tunnel for remote access, there is no HTTPS yet. |
 | `memory list` | List the project memory store (improvement 28): every entry with topic, provenance (writing job id or `cli`) and timestamp, oldest first. |
@@ -525,7 +551,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 559 tests
+npm run check   # lint + typecheck + dependency rules + 573 tests
 ```
 
 ## Status
@@ -801,6 +827,34 @@ those figures and the stub's model, `stats` totals them
 with 1/1 coverage — and the same flow through the
 key-hiding proxy (improvement 26) and inside the
 filesystem jail. Tests 534 → 559 passed / 5 skipped.
+Newest (injection caps in config + injected-bytes
+display, improvement 31): the four prompt-injection caps
+— per-dependency and total for dependency context
+(improvement 25), per-entry and total for project memory
+(improvement 28) — are now `config.json` keys
+(`agentContextPerDependencyChars`, `agentContextTotalChars`,
+`memoryPerEntryChars`, `memoryTotalChars`) instead of
+hard-coded constants. The defaults in
+`defaultPolicyConfig` are exactly the old constants
+(3,000 / 8,000 / 1,000 / 4,000), so a config that omits
+the keys behaves byte-for-byte as before; a non-integer
+or out-of-range value (per-part caps 1 – 100,000, totals
+1 – 1,000,000) aborts startup with a `ConfigFileError`
+naming the field, and the truncation notes inside the
+prompt name the *effective* total, so a configured cap is
+visible to the agent that hit it. The memory *write* caps
+are deliberately not part of this — they stay constants.
+The same change surfaces the numbers that until now lived
+only in the journal: the run-stats aggregation now tracks
+each job's latest-run `injectedContextBytes` /
+`injectedMemoryBytes` (a later run that injects nothing
+resets them — the figures describe the latest run, not
+the latest injecting run), `status` prints a
+`ngữ cảnh đã tiêm: X byte (phụ thuộc) + Y byte (bộ nhớ)`
+line for jobs that have them, and the dashboard's outputs
+section shows the same line; jobs without injection
+render exactly as before. Tests 559 → 573 passed /
+5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
