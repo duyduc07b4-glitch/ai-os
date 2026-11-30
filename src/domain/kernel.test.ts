@@ -3979,3 +3979,114 @@ describe("Kernel — trần tiêm lấy từ cấu hình (cải tiến 31)", () 
     expect(done?.metrics?.injectedContextBytes).toBe(3_000);
   });
 });
+
+describe("Kernel — nhiều hàng đợi (cải tiến 47)", () => {
+  const config47: PolicyConfig = {
+    ...defaultPolicyConfig,
+    maxJobsPerCycle: 10,
+    budgetPerCycle: 100,
+    queues: {
+      batch: { maxJobsPerCycle: 1, budgetPerCycle: 100 },
+      urgent: { maxJobsPerCycle: 5, budgetPerCycle: 5 },
+    },
+  };
+
+  it("nạp việc vào hàng đợi đã khai báo: việc mang đúng tên hàng đợi và ghi chú trong nhật ký", async () => {
+    const { kernel, journal } = makeKernel(config47);
+    const job = await kernel.enqueue({
+      title: "Việc lô",
+      kind: "mock",
+      commandLine: "date",
+      queue: "batch",
+    });
+    expect(job.queue).toBe("batch");
+    const enqueued = journal.entries.find((e) => e.event === "job.enqueued");
+    expect(enqueued?.message).toContain("hàng đợi: batch");
+  });
+
+  it("không nêu hàng đợi: việc vào \"default\" và thông điệp nạp việc giữ nguyên như trước (không ghi chú hàng đợi)", async () => {
+    const { kernel, journal } = makeKernel(config47);
+    const job = await kernel.enqueue({
+      title: "Việc thường",
+      kind: "mock",
+      commandLine: "date",
+    });
+    expect(job.queue).toBe("default");
+    const enqueued = journal.entries.find((e) => e.event === "job.enqueued");
+    expect(enqueued?.message).not.toContain("hàng đợi:");
+  });
+
+  it("nạp vào hàng đợi CHƯA khai báo bị từ chối ngay với lỗi liệt kê các hàng đợi hiện có; không việc nào được tạo", async () => {
+    const { kernel } = makeKernel(config47);
+    await expect(
+      kernel.enqueue({
+        title: "Việc mồ côi",
+        kind: "mock",
+        commandLine: "date",
+        queue: "ghost",
+      }),
+    ).rejects.toThrow('hàng đợi "ghost" chưa được khai báo');
+    await expect(
+      kernel.enqueue({
+        title: "Việc mồ côi",
+        kind: "mock",
+        commandLine: "date",
+        queue: "ghost",
+      }),
+    ).rejects.toThrow("default, batch, urgent");
+    expect(await kernel.listJobs()).toHaveLength(0);
+  });
+
+  it("khi cấu hình không khai hàng đợi nào, mọi tên khác \"default\" đều bị từ chối", async () => {
+    const { kernel } = makeKernel(defaultPolicyConfig);
+    await expect(
+      kernel.enqueue({
+        title: "Việc lạ",
+        kind: "mock",
+        commandLine: "date",
+        queue: "batch",
+      }),
+    ).rejects.toThrow('hàng đợi "batch" chưa được khai báo');
+  });
+
+  it("trần RIÊNG của hàng đợi chạy đúng đầu-cuối: batch trần 1 việc/chu kỳ — việc thứ hai chờ chu kỳ sau, việc default không bị ảnh hưởng", async () => {
+    const { kernel } = makeKernel(config47);
+    await kernel.enqueue({ title: "Lô 1", kind: "mock", commandLine: "date", queue: "batch" });
+    await kernel.enqueue({ title: "Lô 2", kind: "mock", commandLine: "date", queue: "batch" });
+    await kernel.enqueue({ title: "Thường", kind: "mock", commandLine: "date" });
+    const summaries = await kernel.runHeartbeat(2);
+    expect(summaries.map((s) => s.ran)).toEqual([2, 1]);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done", "done"]);
+  });
+
+  it("ngân sách RIÊNG của hàng đợi chạy đúng đầu-cuối: urgent ngân sách 5/chu kỳ — việc cost 4 thứ hai phải chờ chu kỳ sau", async () => {
+    const { kernel } = makeKernel(config47);
+    await kernel.enqueue({ title: "Gấp 1", kind: "mock", commandLine: "date", cost: 4, queue: "urgent" });
+    await kernel.enqueue({ title: "Gấp 2", kind: "mock", commandLine: "date", cost: 4, queue: "urgent" });
+    const summaries = await kernel.runHeartbeat(2);
+    expect(summaries.map((s) => s.ran)).toEqual([1, 1]);
+    const statuses = (await kernel.listJobs()).map((j) => j.status);
+    expect(statuses).toEqual(["done", "done"]);
+  });
+
+  it("status() có thống kê theo hàng đợi: hàng đợi đã khai nhưng chưa có việc vẫn hiện với số 0", async () => {
+    const { kernel } = makeKernel(config47);
+    await kernel.enqueue({ title: "Lô", kind: "mock", commandLine: "date", queue: "batch" });
+    await kernel.enqueue({ title: "Thường", kind: "mock", commandLine: "date" });
+    await kernel.runHeartbeat(1);
+    const status = await kernel.status();
+    expect(status.queues.default?.done).toBe(1);
+    expect(status.queues.batch?.done).toBe(1);
+    expect(status.queues.urgent?.queued).toBe(0);
+    expect(status.queues.urgent?.done).toBe(0);
+  });
+
+  it("không khai hàng đợi nào: status().queues chỉ có \"default\" — tương thích ngược", async () => {
+    const { kernel } = makeKernel(defaultPolicyConfig);
+    await kernel.enqueue({ title: "A", kind: "mock", commandLine: "date" });
+    const status = await kernel.status();
+    expect(Object.keys(status.queues)).toEqual(["default"]);
+    expect(status.queues.default?.queued).toBe(1);
+  });
+});

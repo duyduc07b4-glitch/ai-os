@@ -2,8 +2,28 @@
 // Mọi việc trước khi chạy đều phải qua đây. Cổng chỉ trả lời được/không,
 // kèm lý do ghi vào nhật ký; nó không bao giờ tự nới luật.
 import { evaluateDependencies, indexById } from "./dependencies.js";
-import type { Job } from "./job.js";
+import {
+  DEFAULT_QUEUE_NAME,
+  isValidQueueName,
+  QUEUE_NAME_MAX_LENGTH,
+  type Job,
+} from "./job.js";
 import type { SandboxBackendKind } from "./ports.js";
+
+/**
+ * Trần RIÊNG của một HÀNG ĐỢI (cải tiến 47 — xem trường `queues`
+ * của PolicyConfig): số việc tối đa hàng đợi đó được nhận trong
+ * một chu kỳ và tổng ngân sách (cost) của chúng trong chu kỳ đó.
+ * Hai trần này nằm DƯỚI trần toàn cục (maxJobsPerCycle /
+ * budgetPerCycle của PolicyConfig): tổng mọi hàng đợi cộng lại
+ * vẫn không vượt trần toàn cục.
+ */
+export interface QueueConfig {
+  /** Trần số việc của hàng đợi này được nhận trong một chu kỳ heartbeat. */
+  maxJobsPerCycle: number;
+  /** Trần tổng chi phí (cost) của các việc của hàng đợi này nhận trong một chu kỳ. */
+  budgetPerCycle: number;
+}
 
 export interface PolicyConfig {
   /** Các chuỗi con bị cấm xuất hiện trong dòng lệnh (so khớp không phân biệt hoa thường). */
@@ -12,6 +32,27 @@ export interface PolicyConfig {
   maxJobsPerCycle: number;
   /** Trần tổng chi phí (cost) của các việc nhận trong một chu kỳ. */
   budgetPerCycle: number;
+  /**
+   * Các HÀNG ĐỢI có tên và TRẦN RIÊNG của chúng (cải tiến 47 —
+   * nhiều hàng đợi): khoá là tên hàng đợi, giá trị là cặp trần
+   * {maxJobsPerCycle, budgetPerCycle} của hàng đợi đó trong một
+   * chu kỳ. Hàng đợi "default" LUÔN tồn tại kể cả khi bản đồ này
+   * rỗng — nó là hàng đợi của mọi việc không nêu --queue, và khi
+   * bản đồ không có mục "default" thì trần của nó chính là hai
+   * trần toàn cục ở trên (hành vi y hệt trước cải tiến 47: một
+   * hàng đợi duy nhất). Khai một mục "default" ở đây là cách chủ
+   * đặt trần RIÊNG cho hàng đợi mặc định, vẫn nằm dưới trần toàn
+   * cục. Hàng đợi có tên khác CHỈ tồn tại khi có mục trong bản
+   * đồ này: nhân từ chối nạp việc vào hàng đợi chưa khai báo
+   * ngay tại cổng nạp (không để việc mồ côi không bao giờ chạy).
+   * Giá trị THÔ trong config.json được điểm lắp ráp kiểm bằng
+   * findInvalidQueues + chuẩn hoá bằng normalizeQueues trước
+   * khi nhân thấy — sai dạng là ConfigFileError dừng khởi động
+   * như mọi khoá cấu hình khác. Trần hiệu lực của một hàng đợi
+   * xem effectiveQueueCaps; danh sách hàng đợi đang có xem
+   * knownQueueNames.
+   */
+  queues: Record<string, QueueConfig>;
   /** Thời gian tối đa cho một worker chạy (mili-giây) — infra thi hành. */
   workerTimeoutMs: number;
   /**
@@ -301,6 +342,7 @@ export const defaultPolicyConfig: PolicyConfig = {
   ],
   maxJobsPerCycle: 4,
   budgetPerCycle: 10,
+  queues: {},
   workerTimeoutMs: 5000,
   workerMemoryLimitMb: 512,
   workerIsolation: true,
@@ -532,6 +574,151 @@ export function normalizeTracingExport(
   };
 }
 
+/** Số HÀNG ĐỢI tối đa được khai báo trong cấu hình (cải tiến 47). */
+export const MAX_QUEUES = 64;
+
+/**
+ * Khoảng hợp lệ của hai trần trong một mục hàng đợi: số nguyên
+ * dương. Trần số việc tối đa 10.000/chu kỳ và ngân sách tối đa
+ * 100.000.000/chu kỳ — đủ rộng cho mọi nhu cầu thật nhưng chặn
+ * được giá trị gõ nhầm vô nghĩa (0, âm, khổng lồ) vốn sẽ đóng
+ * băng một hàng đợi trong im lặng hoặc vô hiệu hoá trần toàn
+ * cục. Điểm lắp ráp dùng đúng bảng này để kiểm config.json
+ * (xem findInvalidQueues).
+ */
+export const QUEUE_CAP_RANGES: Record<
+  "maxJobsPerCycle" | "budgetPerCycle",
+  { min: number; max: number }
+> = {
+  maxJobsPerCycle: { min: 1, max: 10_000 },
+  budgetPerCycle: { min: 1, max: 100_000_000 },
+};
+
+/**
+ * Danh sách tên các HÀNG ĐỢI ĐANG CÓ theo cấu hình (cải tiến
+ * 47): "default" luôn đứng đầu (nó tồn tại vô điều kiện), các
+ * hàng đợi đã khai báo trong `queues` xếp sau theo thứ tự bảng
+ * chữ cái — thứ tự cố định này cũng là thứ tự vòng tròn khi lập
+ * kế hoạch chu kỳ (xem planCycle) và thứ tự hiện trong báo cáo.
+ */
+export function knownQueueNames(config: PolicyConfig): string[] {
+  const others = Object.keys(config.queues)
+    .filter((name) => name !== DEFAULT_QUEUE_NAME)
+    .sort();
+  return [DEFAULT_QUEUE_NAME, ...others];
+}
+
+/**
+ * Hàng đợi này có ĐƯỢC KHAI BÁO trong cấu hình không: "default"
+ * luôn có; tên khác chỉ có khi có mục trong `queues`. Nhân dùng
+ * hàm này ở cổng nạp việc — việc trỏ vào hàng đợi chưa khai báo
+ * bị từ chối ngay, không để việc mồ côi treo không bao giờ chạy.
+ */
+export function isKnownQueue(config: PolicyConfig, name: string): boolean {
+  return (
+    name === DEFAULT_QUEUE_NAME ||
+    Object.prototype.hasOwnProperty.call(config.queues, name)
+  );
+}
+
+/**
+ * TRẦN HIỆU LỰC của một hàng đợi trong một chu kỳ: mục đã khai
+ * báo trong `queues` nếu có; không có (hàng đợi "default" chưa
+ * được đặt trần riêng) thì chính là cặp trần toàn cục — đó là
+ * lý do cấu hình không khai hàng đợi nào cho hành vi y hệt
+ * trước cải tiến 47. Trần toàn cục vẫn được planCycle áp riêng
+ * lên TỔNG mọi hàng đợi, kể cả khi trần riêng của một hàng đợi
+ * được khai lớn hơn trần toàn cục.
+ */
+export function effectiveQueueCaps(
+  config: PolicyConfig,
+  name: string,
+): QueueConfig {
+  return (
+    config.queues[name] ?? {
+      maxJobsPerCycle: config.maxJobsPerCycle,
+      budgetPerCycle: config.budgetPerCycle,
+    }
+  );
+}
+
+/**
+ * Kiểm giá trị THÔ của khoá "queues" trong config.json (cải
+ * tiến 47): trả về mô tả vấn đề ĐẦU TIÊN gặp (chuỗi ngắn để
+ * điểm lắp ráp nhúng vào ConfigFileError nêu rõ hàng đợi +
+ * trường sai), hoặc null khi hợp lệ. Vắng hẳn (undefined) là
+ * hợp lệ — nghĩa là không hàng đợi phụ nào, chỉ "default".
+ * Khi có mặt: phải là một object có tối đa MAX_QUEUES mục;
+ * mỗi khoá là một tên hàng đợi đúng dạng (xem isValidQueueName
+ * ở domain/job.ts); mỗi giá trị là một object có đủ hai trường
+ * maxJobsPerCycle + budgetPerCycle là số nguyên trong
+ * QUEUE_CAP_RANGES. Hàm thuần để kiểm thử độc lập, cùng tiền
+ * lệ findInvalidTracingExport.
+ */
+export function findInvalidQueues(value: unknown): string | null {
+  if (value === undefined) {
+    return null;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return 'phải là một object { "tên-hàng-đợi": { "maxJobsPerCycle": ..., "budgetPerCycle": ... } } (hoặc bỏ hẳn khoá "queues" để chỉ dùng hàng đợi mặc định "default")';
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > MAX_QUEUES) {
+    return `có ${entries.length} hàng đợi — tối đa ${MAX_QUEUES} hàng đợi được khai báo`;
+  }
+  for (const [name, rawCaps] of entries) {
+    if (!isValidQueueName(name)) {
+      return `tên hàng đợi "${name}" không hợp lệ (chỉ gồm chữ cái/chữ số/gạch ngang/gạch dưới, bắt đầu bằng chữ cái hoặc chữ số, tối đa ${QUEUE_NAME_MAX_LENGTH} ký tự)`;
+    }
+    if (
+      typeof rawCaps !== "object" ||
+      rawCaps === null ||
+      Array.isArray(rawCaps)
+    ) {
+      return `hàng đợi "${name}" phải là một object { "maxJobsPerCycle": ..., "budgetPerCycle": ... } — giá trị hiện tại: ${JSON.stringify(rawCaps)}`;
+    }
+    const caps = rawCaps as Record<string, unknown>;
+    for (const field of ["maxJobsPerCycle", "budgetPerCycle"] as const) {
+      const range = QUEUE_CAP_RANGES[field];
+      const fieldValue: unknown = caps[field];
+      if (
+        typeof fieldValue !== "number" ||
+        !Number.isInteger(fieldValue) ||
+        fieldValue < range.min ||
+        fieldValue > range.max
+      ) {
+        return `hàng đợi "${name}": trường "${field}" phải là một số nguyên từ ${range.min} tới ${range.max} — giá trị hiện tại: ${JSON.stringify(fieldValue)}`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Chuẩn hoá giá trị THÔ của khoá "queues" (đã qua
+ * findInvalidQueues) thành Record<string, QueueConfig>: vắng
+ * → bản đồ rỗng (chỉ hàng đợi "default"); mỗi mục chỉ giữ đúng
+ * hai trường trần, bỏ các khoá lạ — PolicyConfig mà nhân nhận
+ * luôn mang hình dạng sạch này.
+ */
+export function normalizeQueues(
+  value: unknown,
+): Record<string, QueueConfig> {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  const normalized: Record<string, QueueConfig> = {};
+  for (const [name, rawCaps] of Object.entries(
+    value as Record<string, { maxJobsPerCycle: number; budgetPerCycle: number }>,
+  )) {
+    normalized[name] = {
+      maxJobsPerCycle: rawCaps.maxJobsPerCycle,
+      budgetPerCycle: rawCaps.budgetPerCycle,
+    };
+  }
+  return normalized;
+}
+
 export type PolicyDecision =
   | { allowed: true }
   | { allowed: false; reason: string };
@@ -570,14 +757,21 @@ export function evaluateJob(job: Job, config: PolicyConfig): PolicyDecision {
 }
 
 export interface CyclePlan {
-  /** Các việc được nhận chạy trong chu kỳ này (theo thứ tự ưu tiên). */
+  /** Các việc được nhận chạy trong chu kỳ này (theo thứ tự vòng tròn giữa các hàng đợi — xem planCycle). */
   selected: Job[];
   /**
-   * Các việc còn phải chờ: chạm trần số lượng/ngân sách, chưa đủ phụ
-   * thuộc, hoặc việc định kỳ chưa tới hẹn chạy kế tiếp.
+   * Các việc còn phải chờ: chạm trần số lượng/ngân sách (toàn cục
+   * hoặc của hàng đợi của chúng), chưa đủ phụ thuộc, việc định kỳ
+   * chưa tới hẹn, hoặc thuộc hàng đợi chưa khai báo trong cấu hình.
    */
   deferred: Job[];
   spentBudget: number;
+  /**
+   * Ngân sách đã tiêu PHÂN THEO HÀNG ĐỢI trong chu kỳ này (cải
+   * tiến 47): chỉ hàng đợi có việc được nhận mới có mục. Tổng các
+   * mục bằng spentBudget.
+   */
+  spentByQueue: Record<string, number>;
 }
 
 /**
@@ -610,46 +804,122 @@ export function compareQueueOrder(a: Job, b: Job): number {
 }
 
 /**
- * Lập kế hoạch một chu kỳ: lấy việc đang "queued" theo thứ tự ưu tiên
- * (xem compareQueueOrder), dừng khi chạm trần số việc hoặc ngân sách.
- * Việc còn chờ phụ thuộc (chưa "ready" — xem dependencies.ts) không được
- * chọn trong chu kỳ này và được tính là hoãn: nó ở yên "queued", không
- * phải lỗi. Việc có phụ thuộc đã hỏng ("broken") bình thường đã bị nhân
- * quét sang "blocked" trước khi lập kế hoạch; nếu còn sót ở đây thì cũng
- * chỉ bị hoãn chứ không bao giờ được chọn chạy. Việc ĐỊNH KỲ chưa tới
- * hẹn (nextRunAt ở tương lai so với `nowIso`) cũng vậy: hoãn, ở yên
- * "queued", không phải lỗi — nhân luôn truyền mốc hiện tại vào.
+ * Lập kế hoạch một chu kỳ: lấy việc đang "queued" đã đủ phụ thuộc
+ * ("ready") và đã tới hẹn, chia theo HÀNG ĐỢI của chúng (cải tiến
+ * 47), rồi chọn việc theo VÒNG TRÒN giữa các hàng đợi.
+ *
+ * Trong TỪNG hàng đợi, thứ tự vẫn là thứ tự ưu tiên như cũ (xem
+ * compareQueueOrder: ưu tiên cao trước, cùng ưu tiên thì việc tạo
+ * sớm hơn trước). GIỮA các hàng đợi, kế hoạch đi từng VÒNG: mỗi
+ * vòng, mỗi hàng đợi còn chỗ được nhận ĐÚNG MỘT việc — việc đầu
+ * tiên trong thứ tự của nó vừa cả bốn trần — theo thứ tự hàng đợi
+ * cố định ("default" trước, rồi các hàng đợi đã khai báo theo
+ * bảng chữ cái, xem knownQueueNames); vòng lặp lại cho tới khi
+ * một vòng trọn không hàng đợi nào nhận thêm được việc nào.
+ * Vòng tròn là cơ chế công bằng đã chọn: một hàng đợi đông việc
+ * ưu tiên cao KHÔNG chết đói được hàng đợi khác — chừng nào trần
+ * toàn cục còn chỗ, mỗi hàng đợi đều được phần của vòng đó.
+ *
+ * Bốn trần cùng áp một lúc: trần số việc + trần ngân sách TOÀN
+ * CỤC (maxJobsPerCycle / budgetPerCycle của cấu hình — trần trên
+ * cùng, tổng mọi hàng đợi không bao giờ vượt) và trần số việc +
+ * trần ngân sách RIÊNG của hàng đợi của việc (xem
+ * effectiveQueueCaps). Một việc không vừa ngân sách (toàn cục
+ * hoặc của hàng đợi) bị bỏ qua trong vòng đó nhưng không chặn
+ * việc rẻ hơn phía sau trong cùng hàng đợi — như hành vi cũ ở
+ * hàng đợi duy nhất. Cấu hình không khai hàng đợi nào thì chỉ có
+ * "default" với trần riêng bằng trần toàn cục: kế hoạch ra y hệt
+ * trước cải tiến 47.
+ *
+ * Việc chưa "ready" (còn chờ phụ thuộc) hoặc chưa tới hẹn là
+ * hoãn ngay từ đầu. Việc thuộc hàng đợi CHƯA ĐƯỢC KHAI BÁO trong
+ * cấu hình cũng hoãn và không bao giờ được chọn: cổng nạp việc
+ * đã chặn chúng từ đầu, nên đây chỉ là hàng rào phòng thủ cho dữ
+ * liệu lạ (ví dụ cấu hình bị sửa sau khi việc đã nạp) — chúng ở
+ * yên "queued" cho tới khi hàng đợi được khai báo lại.
  */
 export function planCycle(
   jobs: Job[],
   config: PolicyConfig,
   nowIso?: string,
 ): CyclePlan {
-  const selected: Job[] = [];
-  let spent = 0;
   const byId = indexById(jobs);
   const allQueued = jobs.filter((job) => job.status === "queued");
-  const queued = allQueued
-    .filter(
-      (job) => evaluateDependencies(job, byId).kind === "ready" && isDue(job, nowIso),
-    )
-    .sort(compareQueueOrder);
-  // Việc chưa "ready" (còn chờ phụ thuộc) hoặc chưa tới hẹn là hoãn ngay
-  // từ đầu; việc ready + tới hẹn nhưng chạm trần sẽ được vòng lặp dưới
-  // thêm vào cùng danh sách này.
-  const deferred: Job[] = allQueued.filter(
-    (job) =>
-      evaluateDependencies(job, byId).kind !== "ready" || !isDue(job, nowIso),
-  );
-  for (const job of queued) {
-    const fitsCount = selected.length < config.maxJobsPerCycle;
-    const fitsBudget = spent + job.cost <= config.budgetPerCycle;
-    if (fitsCount && fitsBudget) {
-      selected.push(job);
-      spent += job.cost;
-    } else {
+  // Việc chưa "ready" (còn chờ phụ thuộc) hoặc chưa tới hẹn (việc
+  // định kỳ) là hoãn ngay từ đầu; việc ready + tới hẹn được chia
+  // vào nhóm ứng viên theo hàng đợi của chúng.
+  const deferred: Job[] = [];
+  const candidatesByQueue = new Map<string, Job[]>();
+  for (const job of allQueued) {
+    if (
+      evaluateDependencies(job, byId).kind !== "ready" ||
+      !isDue(job, nowIso)
+    ) {
       deferred.push(job);
+      continue;
+    }
+    const group = candidatesByQueue.get(job.queue);
+    if (group === undefined) {
+      candidatesByQueue.set(job.queue, [job]);
+    } else {
+      group.push(job);
     }
   }
-  return { selected, deferred, spentBudget: spent };
+  for (const group of candidatesByQueue.values()) {
+    group.sort(compareQueueOrder);
+  }
+
+  const selected: Job[] = [];
+  let spent = 0;
+  const spentByQueue: Record<string, number> = {};
+  const takenByQueue = new Map<string, number>();
+  // Thứ tự vòng tròn cố định: chỉ các hàng đợi ĐÃ KHAI BÁO (mặc
+  // định + trong cấu hình) mới được xét — nhóm ứng viên của hàng
+  // đợi lạ không nằm trong thứ tự này nên không bao giờ được chọn.
+  const queueOrder = knownQueueNames(config).filter((name) =>
+    candidatesByQueue.has(name),
+  );
+
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const queueName of queueOrder) {
+      if (
+        selected.length >= config.maxJobsPerCycle ||
+        spent >= config.budgetPerCycle
+      ) {
+        break;
+      }
+      const caps = effectiveQueueCaps(config, queueName);
+      const taken = takenByQueue.get(queueName) ?? 0;
+      if (taken >= caps.maxJobsPerCycle) {
+        continue;
+      }
+      const queueSpent = spentByQueue[queueName] ?? 0;
+      const group = candidatesByQueue.get(queueName) ?? [];
+      const index = group.findIndex(
+        (job) =>
+          spent + job.cost <= config.budgetPerCycle &&
+          queueSpent + job.cost <= caps.budgetPerCycle,
+      );
+      if (index < 0) {
+        continue;
+      }
+      const [job] = group.splice(index, 1);
+      if (job === undefined) {
+        continue;
+      }
+      selected.push(job);
+      spent += job.cost;
+      spentByQueue[queueName] = queueSpent + job.cost;
+      takenByQueue.set(queueName, taken + 1);
+      progressed = true;
+    }
+  }
+  // Mọi ứng viên còn lại — chạm trần của hàng đợi mình hoặc trần
+  // toàn cục, hoặc thuộc hàng đợi chưa khai báo — đều là hoãn.
+  for (const group of candidatesByQueue.values()) {
+    deferred.push(...group);
+  }
+  return { selected, deferred, spentBudget: spent, spentByQueue };
 }

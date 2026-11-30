@@ -1,8 +1,17 @@
 // Bộ dựng báo cáo trạng thái — biến hàng đợi + nhật ký + trạng thái cổng
 // thành một cấu trúc gọn cho lớp ui in ra. Thuần dữ liệu, không in ấn ở đây.
-import { summarize, type Job } from "./job.js";
+import {
+  summarize,
+  summarizeByQueue,
+  type Job,
+  type JobStatus,
+} from "./job.js";
 import type { JournalEntry } from "./ports.js";
-import type { PolicyConfig } from "./policy.js";
+import {
+  effectiveQueueCaps,
+  knownQueueNames,
+  type PolicyConfig,
+} from "./policy.js";
 import type { RunStatsReport } from "./stats.js";
 
 /**
@@ -52,12 +61,40 @@ export interface JobVerifySummary {
   totalVerifyDurationMs: number | null;
 }
 
+/**
+ * Tóm tắt MỘT HÀNG ĐỢI cho báo cáo trạng thái (cải tiến 47): số
+ * việc theo từng trạng thái trong hàng đợi đó, tổng số việc, và
+ * cặp trần mỗi chu kỳ HIỆU LỰC của nó (trần riêng đã khai báo,
+ * hoặc trần toàn cục khi chưa khai — xem effectiveQueueCaps).
+ * Danh sách `queues` của StatusReport có một mục cho MỌI hàng
+ * đợi đã khai báo trong cấu hình (kể cả hàng đợi chưa có việc
+ * nào) cộng mọi hàng đợi lạ đang có việc (dữ liệu cũ/lạ — hiện
+ * để chủ thấy, không giấu), theo thứ tự: "default" trước, rồi
+ * các hàng đợi đã khai báo theo bảng chữ cái, rồi các hàng đợi
+ * lạ theo bảng chữ cái.
+ */
+export interface QueueSummary {
+  name: string;
+  counts: Record<JobStatus, number>;
+  total: number;
+  maxJobsPerCycle: number;
+  budgetPerCycle: number;
+}
+
 export interface StatusReport {
   stopped: boolean;
   total: number;
   counts: ReturnType<typeof summarize>;
   jobs: Job[];
   recentJournal: JournalEntry[];
+  /**
+   * Thống kê PHÂN THEO HÀNG ĐỢI (cải tiến 47) — xem
+   * QueueSummary. Luôn có mặt (ít nhất một mục "default") để
+   * các bề mặt hiển thị không phải đoán; bề mặt nào chỉ hiện
+   * mục này khi có từ hai hàng đợi trở lên thì trang/báo cáo
+   * một-hàng-đợi giữ nguyên như trước.
+   */
+  queues: QueueSummary[];
   /**
    * Thời lượng theo việc (jobId → tóm tắt) cho cột Thời lượng trên
    * dashboard; chỉ có khi nơi gọi truyền sổ công sức vào
@@ -146,12 +183,41 @@ export function buildStatusReport(
               },
             ]),
         );
+  const emptyCounts = (): Record<JobStatus, number> => ({
+    queued: 0,
+    running: 0,
+    done: 0,
+    failed: 0,
+    blocked: 0,
+  });
+  const countsByQueue = summarizeByQueue(jobs);
+  const known = knownQueueNames(config);
+  const unknown = Object.keys(countsByQueue)
+    .filter((name) => !known.includes(name))
+    .sort();
+  const queues: QueueSummary[] = [...known, ...unknown].map((name) => {
+    const counts = countsByQueue[name] ?? emptyCounts();
+    const caps = effectiveQueueCaps(config, name);
+    return {
+      name,
+      counts,
+      total:
+        counts.queued +
+        counts.running +
+        counts.done +
+        counts.failed +
+        counts.blocked,
+      maxJobsPerCycle: caps.maxJobsPerCycle,
+      budgetPerCycle: caps.budgetPerCycle,
+    };
+  });
   return {
     stopped,
     total: jobs.length,
     counts: summarize(jobs),
     jobs,
     recentJournal,
+    queues,
     ...(durations !== undefined ? { durations } : {}),
     ...(injections !== undefined ? { injections } : {}),
     ...(verifications !== undefined ? { verifications } : {}),

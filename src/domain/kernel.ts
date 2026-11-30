@@ -7,8 +7,10 @@ import { evaluateDependencies, indexById } from "./dependencies.js";
 import { nextCronOccurrence } from "./cron.js";
 import {
   createJob,
+  DEFAULT_QUEUE_NAME,
   formatTimeoutSeconds,
   summarize,
+  summarizeByQueue,
   transition,
   type Job,
   type JobKind,
@@ -45,7 +47,13 @@ import {
   type MemoryWriteCaps,
 } from "./memory.js";
 import { filterCommandOutput } from "./outputFilter.js";
-import { evaluateJob, planCycle, type PolicyConfig } from "./policy.js";
+import {
+  evaluateJob,
+  isKnownQueue,
+  knownQueueNames,
+  planCycle,
+  type PolicyConfig,
+} from "./policy.js";
 import {
   AI_OS_JOB_ID_ATTRIBUTE,
   buildRunSpans,
@@ -186,6 +194,15 @@ export interface EnqueueInput {
   kind: JobKind;
   commandLine: string;
   cost?: number;
+  /**
+   * Tên HÀNG ĐỢI việc thuộc về (cải tiến 47): vắng = hàng đợi mặc
+   * định "default". Hàng đợi có tên phải ĐƯỢC KHAI BÁO trong cấu
+   * hình (khoá "queues" của PolicyConfig) — nhân từ chối nạp vào
+   * hàng đợi chưa khai báo ngay tại cổng nạp kèm danh sách hàng
+   * đợi đang có, để không việc nào rơi vào hàng đợi không tồn
+   * tại và treo không bao giờ chạy. Dạng tên do createJob kiểm.
+   */
+  queue?: string;
   /** Độ ưu tiên: càng lớn càng được nhận trước (mặc định 0). */
   priority?: number;
   /** Số lần tối đa thử lại khi thất bại (mặc định 0 = không thử lại). */
@@ -373,6 +390,14 @@ export interface KernelStatus {
   stopped: boolean;
   counts: Record<JobStatus, number>;
   total: number;
+  /**
+   * Số việc theo trạng thái PHÂN THEO HÀNG ĐỢI (cải tiến 47):
+   * có mục cho MỌI hàng đợi đã khai báo trong cấu hình (kể cả
+   * hàng đợi chưa có việc nào — toàn 0) cộng mọi hàng đợi đang
+   * có việc. Nguyên liệu cho thống kê theo hàng đợi ở các bề
+   * mặt hiển thị.
+   */
+  queues: Record<string, Record<JobStatus, number>>;
 }
 
 export interface ServeOptions {
@@ -649,6 +674,7 @@ export class Kernel {
       title: input.title,
       kind: input.kind,
       commandLine: input.commandLine,
+      queue: input.queue,
       cost: input.cost ?? 1,
       createdAt: this.deps.clock.nowIso(),
       priority: input.priority,
@@ -677,9 +703,22 @@ export class Kernel {
         );
       }
     }
+    // Hàng đợi có tên phải ĐƯỢC KHAI BÁO trong cấu hình (cải tiến
+    // 47): nạp vào hàng đợi chưa khai báo là tạo việc mồ côi không
+    // bao giờ được nhận chạy (planCycle chỉ xét hàng đợi đã khai
+    // báo) — từ chối ngay tại cổng nạp kèm danh sách hàng đợi
+    // đang có, như cách phụ thuộc lạ bị từ chối ở trên.
+    if (!isKnownQueue(this.deps.config, job.queue)) {
+      throw new Error(
+        `Không thể thêm việc "${job.title}": hàng đợi "${job.queue}" chưa được khai báo trong cấu hình. Các hàng đợi đang có: ${knownQueueNames(this.deps.config).join(", ")}. Khai báo hàng đợi "${job.queue}" trong config.json (khoá "queues") trước, hoặc bỏ --queue để dùng hàng đợi mặc định.`,
+      );
+    }
     jobs.push(job);
     await this.deps.store.save(jobs);
     const notes: string[] = [];
+    if (job.queue !== DEFAULT_QUEUE_NAME) {
+      notes.push(`hàng đợi: ${job.queue}`);
+    }
     if (job.dependsOn.length > 0) {
       notes.push(`phụ thuộc: ${job.dependsOn.join(", ")}`);
     }
@@ -1372,10 +1411,19 @@ export class Kernel {
 
   async status(): Promise<KernelStatus> {
     const jobs = await this.deps.store.load();
+    // Thống kê theo hàng đợi (cải tiến 47): đếm việc đang có, rồi
+    // bổ sung mục toàn-0 cho mọi hàng đợi đã khai báo trong cấu
+    // hình mà chưa có việc nào — báo cáo nói đủ các hàng đợi
+    // đang có, không chỉ các hàng đợi đang bận.
+    const queues = summarizeByQueue(jobs);
+    for (const name of knownQueueNames(this.deps.config)) {
+      queues[name] ??= { queued: 0, running: 0, done: 0, failed: 0, blocked: 0 };
+    }
     return {
       stopped: await this.deps.stopSignal.isStopped(),
       counts: summarize(jobs),
       total: jobs.length,
+      queues,
     };
   }
 
@@ -1388,7 +1436,13 @@ export class Kernel {
    *    phụ thuộc chưa xong thì ở yên "queued" — không phải lỗi.
    * 3) Lập kế hoạch theo trần của cổng chính sách (số việc + ngân sách),
    *    chỉ chọn việc đã đủ phụ thuộc ("ready") và đã tới hẹn (việc định
-   *    kỳ chưa tới hẹn ở yên "queued", tính là hoãn).
+   *    kỳ chưa tới hẹn ở yên "queued", tính là hoãn). Việc được chia
+   *    theo HÀNG ĐỢI của chúng (cải tiến 47): mỗi hàng đợi có trần
+   *    số việc + ngân sách riêng nằm dưới trần toàn cục, và kế
+   *    hoạch chọn việc theo VÒNG TRÒN giữa các hàng đợi còn chỗ
+   *    (mỗi vòng mỗi hàng đợi tối đa một việc) để một hàng đợi
+   *    đông việc không chết đói các hàng đợi khác — xem planCycle
+   *    ở domain/policy.ts.
    * 4) Từng việc: qua cổng → bị cấm thì "blocked"; qua được thì worker chạy
    *    dưới sự giám sát của nhân → "done" hoặc "failed". Việc bị worker
    *    giết vì quá trần thời gian hiệu lực (trần riêng của việc nếu có —

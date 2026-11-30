@@ -1,14 +1,20 @@
 import { createJob, type Job } from "./job.js";
 import {
   defaultPolicyConfig,
+  effectiveQueueCaps,
   evaluateJob,
   findInvalidInjectionCap,
   findInvalidMemoryWriteCap,
+  findInvalidQueues,
   findInvalidTracingExport,
   INJECTION_CAP_RANGES,
+  isKnownQueue,
+  knownQueueNames,
   MEMORY_WRITE_CAP_RANGES,
+  normalizeQueues,
   normalizeTracingExport,
   planCycle,
+  QUEUE_CAP_RANGES,
   TRACING_EXPORT_DEFAULT_TIMEOUT_MS,
   TRACING_EXPORT_TIMEOUT_RANGE,
   type PolicyConfig,
@@ -412,5 +418,317 @@ describe("đường xuất vết OTLP (cải tiến 38) — mặc định tắt 
       const problem = findInvalidTracingExport(bad);
       expect(problem).toContain('"timeoutMs"');
     }
+  });
+});
+
+function qjob(
+  commandLine: string,
+  queue: string,
+  cost = 1,
+  priority = 0,
+  createdAt = "2026-11-28T00:00:00.000Z",
+): Job {
+  return createJob({
+    id: `job-${commandLine}`,
+    title: commandLine,
+    kind: "shell",
+    commandLine,
+    cost,
+    createdAt,
+    priority,
+    queue,
+  });
+}
+
+describe("createJob — hàng đợi của việc (cải tiến 47)", () => {
+  it("không nêu hàng đợi thì thuộc hàng đợi mặc định \"default\"", () => {
+    expect(job("plain").queue).toBe("default");
+  });
+
+  it("tên hàng đợi được cắt khoảng trắng hai đầu khi lưu vào hồ sơ", () => {
+    expect(qjob("a", "  batch  ").queue).toBe("batch");
+  });
+
+  it("tên rỗng / toàn khoảng trắng bị từ chối", () => {
+    expect(() => qjob("a", "")).toThrow("Tên hàng đợi không hợp lệ");
+    expect(() => qjob("a", "   ")).toThrow("Tên hàng đợi không hợp lệ");
+  });
+
+  it("tên chứa ký tự ngoài dạng cho phép (khoảng trắng giữa, ký tự lạ) bị từ chối", () => {
+    expect(() => qjob("a", "hàng đợi")).toThrow("Tên hàng đợi không hợp lệ");
+    expect(() => qjob("a", "batch!")).toThrow("Tên hàng đợi không hợp lệ");
+    expect(() => qjob("a", "-batch")).toThrow("Tên hàng đợi không hợp lệ");
+  });
+
+  it("tên quá 64 ký tự bị từ chối; đúng 64 ký tự thì qua", () => {
+    expect(() => qjob("a", "q".repeat(65))).toThrow("quá dài");
+    expect(qjob("a", "q".repeat(64)).queue).toHaveLength(64);
+  });
+});
+
+describe("hàng đợi trong cấu hình (cải tiến 47) — khai báo, trần hiệu lực, kiểm hợp lệ", () => {
+  const withQueues: PolicyConfig = {
+    ...defaultPolicyConfig,
+    queues: {
+      urgent: { maxJobsPerCycle: 2, budgetPerCycle: 5 },
+      batch: { maxJobsPerCycle: 1, budgetPerCycle: 100 },
+    },
+  };
+
+  it("mặc định trong defaultPolicyConfig là bản đồ rỗng — chỉ có hàng đợi \"default\"", () => {
+    expect(defaultPolicyConfig.queues).toEqual({});
+    expect(knownQueueNames(defaultPolicyConfig)).toEqual(["default"]);
+  });
+
+  it("knownQueueNames: \"default\" đứng đầu, các hàng đợi đã khai xếp sau theo bảng chữ cái", () => {
+    expect(knownQueueNames(withQueues)).toEqual([
+      "default",
+      "batch",
+      "urgent",
+    ]);
+  });
+
+  it("isKnownQueue: \"default\" luôn có; tên khác chỉ có khi đã khai báo", () => {
+    expect(isKnownQueue(defaultPolicyConfig, "default")).toBe(true);
+    expect(isKnownQueue(defaultPolicyConfig, "batch")).toBe(false);
+    expect(isKnownQueue(withQueues, "batch")).toBe(true);
+    expect(isKnownQueue(withQueues, "ghost")).toBe(false);
+  });
+
+  it("effectiveQueueCaps: hàng đợi đã khai dùng trần riêng; chưa khai (gồm \"default\" chưa đặt riêng) dùng trần toàn cục", () => {
+    expect(effectiveQueueCaps(withQueues, "batch")).toEqual({
+      maxJobsPerCycle: 1,
+      budgetPerCycle: 100,
+    });
+    expect(effectiveQueueCaps(withQueues, "default")).toEqual({
+      maxJobsPerCycle: withQueues.maxJobsPerCycle,
+      budgetPerCycle: withQueues.budgetPerCycle,
+    });
+    // Khai trần riêng cho chính "default" thì trần đó thắng trần toàn cục:
+    const customDefault: PolicyConfig = {
+      ...defaultPolicyConfig,
+      queues: { default: { maxJobsPerCycle: 7, budgetPerCycle: 70 } },
+    };
+    expect(effectiveQueueCaps(customDefault, "default")).toEqual({
+      maxJobsPerCycle: 7,
+      budgetPerCycle: 70,
+    });
+  });
+
+  it("findInvalidQueues: vắng hẳn và bản đồ rỗng đều hợp lệ; bản đồ hợp lệ qua kiểm", () => {
+    expect(findInvalidQueues(undefined)).toBeNull();
+    expect(findInvalidQueues({})).toBeNull();
+    expect(
+      findInvalidQueues({
+        batch: { maxJobsPerCycle: 2, budgetPerCycle: 50 },
+        default: {
+          maxJobsPerCycle: QUEUE_CAP_RANGES.maxJobsPerCycle.max,
+          budgetPerCycle: QUEUE_CAP_RANGES.budgetPerCycle.min,
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("findInvalidQueues: không phải object (chuỗi, mảng, null, số) bị bắt", () => {
+    for (const bad of ["batch", [], null, 42]) {
+      expect(findInvalidQueues(bad)).not.toBeNull();
+    }
+  });
+
+  it("findInvalidQueues: tên hàng đợi sai dạng bị bắt kèm đúng tên", () => {
+    const problem = findInvalidQueues({
+      "hàng đợi!": { maxJobsPerCycle: 1, budgetPerCycle: 1 },
+    });
+    expect(problem).toContain('"hàng đợi!"');
+  });
+
+  it("findInvalidQueues: mục không phải object, thiếu trường, trần sai đều bị bắt kèm hàng đợi + trường", () => {
+    expect(findInvalidQueues({ batch: 5 })).toContain('"batch"');
+    expect(
+      findInvalidQueues({ batch: { maxJobsPerCycle: 2 } }),
+    ).toContain('"budgetPerCycle"');
+    const badCaps: unknown[] = [
+      { batch: { maxJobsPerCycle: 0, budgetPerCycle: 10 } },
+      { batch: { maxJobsPerCycle: 1.5, budgetPerCycle: 10 } },
+      {
+        batch: {
+          maxJobsPerCycle: QUEUE_CAP_RANGES.maxJobsPerCycle.max + 1,
+          budgetPerCycle: 10,
+        },
+      },
+      { batch: { maxJobsPerCycle: 2, budgetPerCycle: -1 } },
+      { batch: { maxJobsPerCycle: 2, budgetPerCycle: "10" } },
+    ];
+    for (const bad of badCaps) {
+      const problem = findInvalidQueues(bad);
+      expect(problem).toContain('"batch"');
+    }
+    expect(
+      findInvalidQueues({ batch: { maxJobsPerCycle: 0, budgetPerCycle: 10 } }),
+    ).toContain('"maxJobsPerCycle"');
+  });
+
+  it("findInvalidQueues: quá 64 hàng đợi bị bắt", () => {
+    const many: Record<string, { maxJobsPerCycle: number; budgetPerCycle: number }> = {};
+    for (let i = 0; i < 65; i += 1) {
+      many[`q${i}`] = { maxJobsPerCycle: 1, budgetPerCycle: 1 };
+    }
+    expect(findInvalidQueues(many)).toContain("64");
+  });
+
+  it("normalizeQueues: vắng → bản đồ rỗng; mỗi mục chỉ giữ hai trường trần, bỏ khoá lạ", () => {
+    expect(normalizeQueues(undefined)).toEqual({});
+    expect(
+      normalizeQueues({
+        batch: { maxJobsPerCycle: 2, budgetPerCycle: 50, lạ: true },
+      }),
+    ).toEqual({ batch: { maxJobsPerCycle: 2, budgetPerCycle: 50 } });
+  });
+});
+
+describe("planCycle — nhiều hàng đợi (cải tiến 47)", () => {
+  const config: PolicyConfig = {
+    ...defaultPolicyConfig,
+    maxJobsPerCycle: 10,
+    budgetPerCycle: 100,
+    queues: {
+      batch: { maxJobsPerCycle: 1, budgetPerCycle: 100 },
+      urgent: { maxJobsPerCycle: 3, budgetPerCycle: 4 },
+    },
+  };
+
+  it("trần số việc RIÊNG của hàng đợi được tôn trọng: batch chỉ nhận 1 việc dù trần toàn cục còn rộng", () => {
+    const plan = planCycle(
+      [qjob("d1", "default"), qjob("b1", "batch"), qjob("b2", "batch")],
+      config,
+    );
+    expect(plan.selected.map((j) => j.commandLine)).toEqual(["d1", "b1"]);
+    expect(plan.deferred.map((j) => j.commandLine)).toEqual(["b2"]);
+    expect(plan.spentByQueue).toEqual({ default: 1, batch: 1 });
+    expect(plan.spentBudget).toBe(2);
+  });
+
+  it("trần ngân sách RIÊNG của hàng đợi được tôn trọng: urgent ngân sách 4 chỉ nhận việc vừa 4", () => {
+    const plan = planCycle(
+      [qjob("u1", "urgent", 3), qjob("u2", "urgent", 3), qjob("u3", "urgent", 1)],
+      config,
+    );
+    // u1 (3) vào; u2 (3) vượt ngân sách riêng còn lại (1) nên bị bỏ
+    // qua; u3 (1) rẻ hơn vẫn vào được — như kỷ luật ngân sách cũ.
+    expect(plan.selected.map((j) => j.commandLine)).toEqual(["u1", "u3"]);
+    expect(plan.deferred.map((j) => j.commandLine)).toEqual(["u2"]);
+    expect(plan.spentByQueue).toEqual({ urgent: 4 });
+  });
+
+  it("trần TOÀN CỤC vẫn chặn tổng: trần riêng khai lớn hơn cũng không vượt được trần toàn cục", () => {
+    const wide: PolicyConfig = {
+      ...defaultPolicyConfig,
+      maxJobsPerCycle: 3,
+      budgetPerCycle: 100,
+      queues: { batch: { maxJobsPerCycle: 100, budgetPerCycle: 100 } },
+    };
+    const plan = planCycle(
+      [
+        qjob("d1", "default"),
+        qjob("d2", "default"),
+        qjob("b1", "batch"),
+        qjob("b2", "batch"),
+      ],
+      wide,
+    );
+    expect(plan.selected).toHaveLength(3);
+    expect(plan.deferred).toHaveLength(1);
+  });
+
+  it("ngân sách TOÀN CỤC vẫn chặn tổng chi phí mọi hàng đợi cộng lại", () => {
+    const tight: PolicyConfig = {
+      ...defaultPolicyConfig,
+      maxJobsPerCycle: 10,
+      budgetPerCycle: 3,
+      queues: { batch: { maxJobsPerCycle: 10, budgetPerCycle: 1_000 } },
+    };
+    const plan = planCycle(
+      [qjob("d1", "default", 2), qjob("b1", "batch", 2)],
+      tight,
+    );
+    expect(plan.selected.map((j) => j.commandLine)).toEqual(["d1"]);
+    expect(plan.spentBudget).toBe(2);
+  });
+
+  it("công bằng vòng tròn: hàng đợi đông việc ưu tiên cao KHÔNG chết đói hàng đợi khác khi trần toàn cục còn chỗ", () => {
+    const two: PolicyConfig = {
+      ...defaultPolicyConfig,
+      maxJobsPerCycle: 2,
+      budgetPerCycle: 100,
+      queues: { batch: { maxJobsPerCycle: 10, budgetPerCycle: 100 } },
+    };
+    const plan = planCycle(
+      [
+        qjob("hot1", "default", 1, 99, "2026-11-28T00:00:01.000Z"),
+        qjob("hot2", "default", 1, 99, "2026-11-28T00:00:02.000Z"),
+        qjob("hot3", "default", 1, 99, "2026-11-28T00:00:03.000Z"),
+        qjob("calm", "batch", 1, 0, "2026-11-28T00:00:04.000Z"),
+      ],
+      two,
+    );
+    // Vòng 1: default nhận hot1, batch nhận calm — việc ưu tiên
+    // thấp của batch vẫn được chạy trong chu kỳ này thay vì chờ
+    // cả ba việc ưu tiên 99 của default.
+    expect(plan.selected.map((j) => j.commandLine)).toEqual([
+      "hot1",
+      "calm",
+    ]);
+    expect(plan.deferred.map((j) => j.commandLine)).toEqual([
+      "hot2",
+      "hot3",
+    ]);
+  });
+
+  it("thứ tự chọn là vòng tròn giữa các hàng đợi: d1, b1, d2, b2", () => {
+    const plan = planCycle(
+      [
+        qjob("d1", "default", 1, 0, "2026-11-28T00:00:01.000Z"),
+        qjob("d2", "default", 1, 0, "2026-11-28T00:00:02.000Z"),
+        qjob("b1", "batch", 1, 0, "2026-11-28T00:00:03.000Z"),
+        qjob("b2", "batch", 1, 0, "2026-11-28T00:00:04.000Z"),
+      ],
+      { ...config, queues: { batch: { maxJobsPerCycle: 10, budgetPerCycle: 100 } } },
+    );
+    expect(plan.selected.map((j) => j.commandLine)).toEqual([
+      "d1",
+      "b1",
+      "d2",
+      "b2",
+    ]);
+  });
+
+  it("trong TỪNG hàng đợi, ưu tiên vẫn quyết định thứ tự nhận việc", () => {
+    const plan = planCycle(
+      [
+        qjob("low", "batch", 1, 0, "2026-11-28T00:00:01.000Z"),
+        qjob("high", "batch", 1, 9, "2026-11-28T00:00:02.000Z"),
+      ],
+      { ...config, queues: { batch: { maxJobsPerCycle: 1, budgetPerCycle: 100 } } },
+    );
+    expect(plan.selected.map((j) => j.commandLine)).toEqual(["high"]);
+    expect(plan.deferred.map((j) => j.commandLine)).toEqual(["low"]);
+  });
+
+  it("việc thuộc hàng đợi CHƯA khai báo trong cấu hình không bao giờ được chọn (hàng rào phòng thủ cho dữ liệu lạ)", () => {
+    const plan = planCycle(
+      [qjob("g1", "ghost"), qjob("d1", "default")],
+      defaultPolicyConfig,
+    );
+    expect(plan.selected.map((j) => j.commandLine)).toEqual(["d1"]);
+    expect(plan.deferred.map((j) => j.commandLine)).toEqual(["g1"]);
+  });
+
+  it("không khai hàng đợi nào: kế hoạch y hệt hàng đợi duy nhất như trước, spentByQueue chỉ có \"default\"", () => {
+    const plan = planCycle(
+      [job("a", 2), job("b", 2), job("c", 1)],
+      { ...defaultPolicyConfig, maxJobsPerCycle: 10, budgetPerCycle: 3 },
+    );
+    expect(plan.selected.map((j) => j.commandLine)).toEqual(["a", "c"]);
+    expect(plan.spentByQueue).toEqual({ default: 3 });
   });
 });

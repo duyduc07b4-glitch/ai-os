@@ -102,6 +102,19 @@ export interface Job {
   title: string;
   kind: JobKind;
   /**
+   * Tên HÀNG ĐỢI việc thuộc về (cải tiến 47 — nhiều hàng đợi): đặt
+   * qua CLI bằng --queue; việc không nêu hàng đợi thuộc hàng đợi
+   * mặc định "default" và hành xử y hệt trước cải tiến này. Mỗi
+   * hàng đợi có trần việc chạy mỗi chu kỳ + ngân sách riêng trong
+   * cấu hình (khoá "queues" — xem domain/policy.ts), trần toàn
+   * cục vẫn là trần trên cùng. Hàng đợi phải được KHAI BÁO trong
+   * cấu hình (trừ "default" luôn có sẵn) — nhân từ chối nạp việc
+   * vào hàng đợi chưa khai báo ngay tại cổng nạp, để không việc
+   * nào rơi vào hàng đợi không tồn tại và treo không bao giờ chạy.
+   * Tên được kiểm dạng ngay tại createJob (xem validateQueueName).
+   */
+  queue: string;
+  /**
    * Lệnh dạng một dòng chữ; cổng chính sách soi chuỗi này trước khi chạy.
    * Với việc loại "agent", trường này chứa PROMPT: cổng vẫn soi như thường,
    * rồi worker agent truyền nguyên văn prompt cho lệnh agent ngoài qua stdin.
@@ -313,6 +326,14 @@ export interface NewJobInput {
   commandLine: string;
   cost: number;
   createdAt: string;
+  /**
+   * Tên HÀNG ĐỢI việc thuộc về (cải tiến 47): vắng = hàng đợi mặc
+   * định "default". Có thì createJob kiểm dạng tên ngay tại cổng
+   * (xem validateQueueName); việc tên đó có ĐƯỢC KHAI BÁO trong
+   * cấu hình hay không là kiểm tra của NHÂN lúc nạp (domain không
+   * biết cấu hình) — xem Kernel.enqueue.
+   */
+  queue?: string;
   priority?: number;
   maxRetries?: number;
   /** Trần thời gian riêng (mili-giây, phải > 0); không có = dùng trần mặc định của OS. */
@@ -363,6 +384,58 @@ export interface NewJobInput {
    * domain/wallclock.ts về quy tắc chọn múi giờ).
    */
   timeZone?: string;
+}
+
+/** Tên hàng đợi MẶC ĐỊNH — hàng đợi duy nhất luôn tồn tại, không cần khai báo trong cấu hình. */
+export const DEFAULT_QUEUE_NAME = "default";
+
+/** Độ dài tối đa của một tên hàng đợi (ký tự) — tên là nhãn vận hành ngắn, không phải mô tả. */
+export const QUEUE_NAME_MAX_LENGTH = 64;
+
+/**
+ * Dạng tên hàng đợi hợp lệ: bắt đầu bằng chữ cái hoặc chữ số, sau
+ * đó là chữ cái/chữ số/gạch ngang/gạch dưới. Tên hàng đợi xuất
+ * hiện trong dòng lệnh (--queue), trong config.json và trong báo
+ * cáo — giữ nó ở bảng chữ ASCII đơn giản để không một bề mặt nào
+ * phải xử lý tên có khoảng trắng hay ký tự lạ.
+ */
+const QUEUE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Tên hàng đợi (ĐÃ cắt khoảng trắng hai đầu) có đúng dạng không — hàm thuần cho cổng cấu hình dùng chung. */
+export function isValidQueueName(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name.length <= QUEUE_NAME_MAX_LENGTH &&
+    QUEUE_NAME_PATTERN.test(name)
+  );
+}
+
+/**
+ * Kiểm dạng tên HÀNG ĐỢI ở cổng tạo việc (mức thuần chuỗi như
+ * validateWorktreeSource): cắt khoảng trắng hai đầu, tên rỗng /
+ * quá dài / chứa ký tự ngoài dạng cho phép đều bị từ chối với lỗi
+ * rõ ràng. Trả tên ĐÃ CHUẨN HOÁ khi hợp lệ. Tên đúng dạng nhưng
+ * CHƯA ĐƯỢC KHAI BÁO trong cấu hình là chuyện khác — nhân kiểm
+ * lúc nạp việc (domain không biết cấu hình).
+ */
+export function validateQueueName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed.length === 0) {
+    throw new Error(
+      "Tên hàng đợi không hợp lệ: tên rỗng — cần một tên như \"batch\" hoặc \"urgent\" (hoặc bỏ --queue để dùng hàng đợi mặc định \"default\").",
+    );
+  }
+  if (trimmed.length > QUEUE_NAME_MAX_LENGTH) {
+    throw new Error(
+      `Tên hàng đợi quá dài: "${trimmed}" (${trimmed.length} ký tự, tối đa ${QUEUE_NAME_MAX_LENGTH}).`,
+    );
+  }
+  if (!QUEUE_NAME_PATTERN.test(trimmed)) {
+    throw new Error(
+      `Tên hàng đợi không hợp lệ: "${trimmed}" (chỉ gồm chữ cái/chữ số/gạch ngang/gạch dưới, bắt đầu bằng chữ cái hoặc chữ số — ví dụ "batch", "urgent-2").`,
+    );
+  }
+  return trimmed;
 }
 
 /**
@@ -443,6 +516,12 @@ export function validateWorktreeSource(source: string): string {
 }
 
 export function createJob(input: NewJobInput): Job {
+  // Hàng đợi (cải tiến 47): vắng = hàng đợi mặc định; có thì kiểm
+  // dạng tên ngay tại cổng tạo việc như mọi trường hẹn lịch khác.
+  const queue =
+    input.queue === undefined
+      ? DEFAULT_QUEUE_NAME
+      : validateQueueName(input.queue);
   const everyMs = input.everyMs ?? null;
   if (everyMs !== null && (!Number.isFinite(everyMs) || everyMs <= 0)) {
     throw new Error(
@@ -605,6 +684,7 @@ export function createJob(input: NewJobInput): Job {
     id: input.id,
     title: input.title,
     kind: input.kind,
+    queue,
     commandLine: input.commandLine,
     verifyCommand,
     verified: null,
@@ -700,4 +780,26 @@ export function summarize(jobs: Job[]): Record<JobStatus, number> {
     counts[job.status] += 1;
   }
   return counts;
+}
+
+/**
+ * Đếm số việc theo từng trạng thái NHÓM THEO HÀNG ĐỢI (cải tiến
+ * 47) — nguyên liệu cho thống kê theo hàng đợi của báo cáo trạng
+ * thái. Chỉ hàng đợi nào có ít nhất một việc mới có mục; nơi gọi
+ * tự bổ sung các hàng đợi đã khai báo trong cấu hình mà chưa có
+ * việc nào nếu muốn hiện cả chúng.
+ */
+export function summarizeByQueue(
+  jobs: Job[],
+): Record<string, Record<JobStatus, number>> {
+  const byQueue: Record<string, Record<JobStatus, number>> = {};
+  for (const job of jobs) {
+    let counts = byQueue[job.queue];
+    if (counts === undefined) {
+      counts = { queued: 0, running: 0, done: 0, failed: 0, blocked: 0 };
+      byQueue[job.queue] = counts;
+    }
+    counts[job.status] += 1;
+  }
+  return byQueue;
 }
