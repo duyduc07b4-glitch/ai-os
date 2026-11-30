@@ -12,6 +12,7 @@ import {
   type Job,
   type JobKind,
   type JobStatus,
+  type WorktreeChange,
 } from "./job.js";
 import type {
   ArtifactInventory,
@@ -251,6 +252,81 @@ export interface WorktreeApplyOutcome {
   symlinks: number;
   /** Số mục đã xoá khỏi nguồn (0 khi chưa gộp). */
   deleted: number;
+  /**
+   * Các đường thuộc danh sách đích khi gộp theo danh sách (gộp
+   * chọn lọc --files, hoặc gộp nốt phần còn lại của bảng kê đã
+   * gộp dở), theo thứ tự bảng kê; null chỉ khi đi đúng đường gộp
+   * toàn bộ của cải tiến 19 (không --files và bảng kê chưa từng
+   * được gộp chọn lọc).
+   */
+  selectedFiles: string[] | null;
+  /** Số dòng bảng kê bị bỏ qua vì không được chọn (0 khi gộp toàn bộ). */
+  skippedChanges: number;
+}
+
+/**
+ * Kiểm dạng + đối chiếu DANH SÁCH CHỌN của gộp chọn lọc (--files,
+ * cải tiến 35) với bảng kê của việc: mỗi mục chủ gõ phải là đường
+ * dẫn TƯƠNG ĐỐI trong cây thư mục của việc (cấm đường tuyệt đối,
+ * cấm đoạn ".." thoát cây, cấm ký tự phân cách "\") và phải có
+ * mặt trong bảng kê — đường lạ là lỗi rõ ràng, vì chọn một đường
+ * không có thay đổi nào để gộp là thao tác vô nghĩa. Trả các
+ * đường đã chuẩn hoá (bỏ đoạn "."/rỗng, khử trùng) theo THỨ TỰ
+ * BẢNG KÊ để thông báo + nhật ký ổn định. Ném lỗi ở mục sai đầu
+ * tiên — việc kiểm diễn ra TRƯỚC mọi kế hoạch/ghi, nên một danh
+ * sách lẫn mục sai là không gộp gì cả (nguyên tử ở mức quyết
+ * định).
+ */
+export function selectWorktreeFiles(
+  rawFiles: readonly string[],
+  changes: readonly WorktreeChange[],
+): string[] {
+  const knownPaths = new Set(changes.map((change) => change.path));
+  const wanted = new Set<string>();
+  for (const raw of rawFiles) {
+    const shown = raw.trim();
+    if (shown.length === 0) {
+      throw new Error(
+        "Không gộp được: danh sách --files có mục rỗng — mỗi mục phải là một đường dẫn tương đối trong cây thư mục của việc, cách nhau bằng dấu phẩy.",
+      );
+    }
+    if (
+      shown.startsWith("/") ||
+      shown.includes("\\") ||
+      /^[A-Za-z]:/.test(shown)
+    ) {
+      throw new Error(
+        `Không gộp được: đường "${shown}" trong --files là đường dẫn TUYỆT ĐỐI (hoặc chứa ký tự phân cách lạ) — --files chỉ nhận đường dẫn tương đối trong cây thư mục của việc.`,
+      );
+    }
+    const parts = shown
+      .split("/")
+      .filter((part) => part !== "" && part !== ".");
+    if (parts.some((part) => part === "..")) {
+      throw new Error(
+        `Không gộp được: đường "${shown}" trong --files chứa đoạn ".." thoát khỏi cây thư mục của việc — bị từ chối.`,
+      );
+    }
+    const normalized = parts.join("/");
+    if (normalized.length === 0) {
+      throw new Error(
+        `Không gộp được: đường "${shown}" trong --files không trỏ vào tệp nào trong cây thư mục của việc.`,
+      );
+    }
+    if (!knownPaths.has(normalized)) {
+      throw new Error(
+        `Không gộp được: đường "${normalized}" không có trong bảng kê thay đổi của việc — không có thay đổi nào để gộp cho đường này. Các đường có trong bảng kê: ${[...knownPaths].join(", ")}.`,
+      );
+    }
+    wanted.add(normalized);
+  }
+  const selected: string[] = [];
+  for (const change of changes) {
+    if (wanted.has(change.path) && !selected.includes(change.path)) {
+      selected.push(change.path);
+    }
+  }
+  return selected;
 }
 
 export interface CycleSummary {
@@ -994,17 +1070,29 @@ export class Kernel {
    * nhân đánh dấu hồ sơ (worktreeAppliedAt) + ghi sự kiện
    * job.worktree.applied kèm số tệp đã gộp. Điều kiện hồ sơ không
    * đạt thì ném lỗi rõ lý do như cancelJob/requeueJob.
+   *
+   * GỘP CHỌN LỌC (cải tiến 35): options.files là danh sách đường
+   * chủ chọn (từ --files của CLI) — được selectWorktreeFiles kiểm
+   * dạng + đối chiếu bảng kê TRƯỚC khi lập kế hoạch (một mục sai
+   * là lỗi ngay, không gộp gì cả). Khi danh sách còn thiếu dòng
+   * của bảng kê: chỉ các dòng được chọn mới được kiểm chứng xung
+   * đột + ghi (xung đột ở dòng không chọn KHÔNG chặn), các đường
+   * đã gộp được ghi vào hồ sơ (worktreeAppliedFiles) thay vì
+   * đánh dấu đã gộp, và sự kiện job.worktree.applied ghi rõ các
+   * file đã gộp + số thay đổi bị bỏ qua. Lần gộp phủ nốt phần
+   * còn lại (có hoặc không có --files) hoàn tất bảng kê và lúc
+   * đó mới đặt worktreeAppliedAt.
    */
   async applyWorktree(
     id: string,
-    options: { dryRun: boolean },
+    options: { dryRun: boolean; files?: readonly string[] },
   ): Promise<WorktreeApplyOutcome> {
     return this.withDataLock(() => this.applyWorktreeLocked(id, options));
   }
 
   private async applyWorktreeLocked(
     id: string,
-    options: { dryRun: boolean },
+    options: { dryRun: boolean; files?: readonly string[] },
   ): Promise<WorktreeApplyOutcome> {
     const jobs = await this.deps.store.load();
     const job = jobs.find((candidate) => candidate.id === id);
@@ -1039,7 +1127,51 @@ export class Kernel {
         "Không gộp được: bộ gộp worktree chưa được lắp ở điểm lắp ráp — lệnh apply-worktree không khả dụng trong cấu hình chạy này.",
       );
     }
-    const entries = await applier.plan(job);
+    // GỘP CHỌN LỌC (cải tiến 35): hồ sơ có thể đã mang các đường
+    // được gộp chọn lọc từ lần trước (worktreeAppliedFiles) —
+    // phần còn hiệu lực của bảng kê là các dòng CHƯA được gộp.
+    // Có --files: kiểm dạng + đối chiếu bảng kê trước mọi việc
+    // khác (một mục sai là lỗi ngay, không gộp gì cả); chọn lại
+    // đường đã gộp là lỗi rõ ràng. Không --files mà bảng kê đã
+    // gộp dở: gộp nốt phần còn lại. Chỉ khi không có --files VÀ
+    // chưa từng gộp chọn lọc mới đi đúng đường gộp toàn bộ của
+    // cải tiến 19 (targetPaths null → bộ gộp nhận undefined,
+    // thông báo + sự kiện nguyên văn như cũ).
+    const appliedBefore = job.worktreeAppliedFiles;
+    const appliedBeforeSet = new Set(appliedBefore);
+    const remainingChanges = job.worktreeChanges.filter(
+      (change) => !appliedBeforeSet.has(change.path),
+    );
+    let targetPaths: string[] | null = null;
+    let skippedChanges = 0;
+    if (options.files !== undefined) {
+      const picked = selectWorktreeFiles(options.files, job.worktreeChanges);
+      const alreadyApplied = picked.filter((path) =>
+        appliedBeforeSet.has(path),
+      );
+      if (alreadyApplied.length > 0) {
+        throw new Error(
+          `Không gộp được: các đường sau ĐÃ được gộp về nguồn ở lần gộp chọn lọc trước: ${alreadyApplied.join(", ")} — hãy chọn các đường còn lại của bảng kê.`,
+        );
+      }
+      const pickedSet = new Set(picked);
+      const pickedRows = remainingChanges.filter((change) =>
+        pickedSet.has(change.path),
+      ).length;
+      skippedChanges = remainingChanges.length - pickedRows;
+      targetPaths = picked;
+    } else if (appliedBefore.length > 0) {
+      const seen = new Set<string>();
+      targetPaths = [];
+      for (const change of job.worktreeChanges) {
+        if (!appliedBeforeSet.has(change.path) && !seen.has(change.path)) {
+          seen.add(change.path);
+          targetPaths.push(change.path);
+        }
+      }
+    }
+    const selectedFiles = targetPaths;
+    const entries = await applier.plan(job, targetPaths ?? undefined);
     const blockers = entries.filter((entry) => entry.status !== "ready");
     if (options.dryRun) {
       return {
@@ -1050,18 +1182,27 @@ export class Kernel {
         written: 0,
         symlinks: 0,
         deleted: 0,
+        selectedFiles,
+        skippedChanges,
       };
     }
     if (blockers.length > 0) {
       await this.log(
         "job.worktree.apply.refused",
         job.id,
-        `Chủ gọi gộp worktree cho việc "${job.title}" nhưng ${blockers.length}/${entries.length} dòng bị chặn — KHÔNG gộp gì cả (all-or-nothing): ${blockers
-          .map(
-            (entry) =>
-              `${entry.change.path} (${entry.reason ?? entry.status})`,
-          )
-          .join("; ")}`,
+        selectedFiles === null
+          ? `Chủ gọi gộp worktree cho việc "${job.title}" nhưng ${blockers.length}/${entries.length} dòng bị chặn — KHÔNG gộp gì cả (all-or-nothing): ${blockers
+              .map(
+                (entry) =>
+                  `${entry.change.path} (${entry.reason ?? entry.status})`,
+              )
+              .join("; ")}`
+          : `Chủ gọi gộp worktree CHỌN LỌC cho việc "${job.title}" (chỉ các file: ${selectedFiles.join(", ")}) nhưng ${blockers.length}/${entries.length} dòng được chọn bị chặn — KHÔNG gộp gì cả (all-or-nothing trong phần đã chọn; ${skippedChanges} thay đổi không được chọn không hề được kiểm chứng hay đụng vào): ${blockers
+              .map(
+                (entry) =>
+                  `${entry.change.path} (${entry.reason ?? entry.status})`,
+              )
+              .join("; ")}`,
       );
       return {
         job,
@@ -1071,9 +1212,52 @@ export class Kernel {
         written: 0,
         symlinks: 0,
         deleted: 0,
+        selectedFiles,
+        skippedChanges,
       };
     }
-    const result = await applier.apply(job);
+    const result = await applier.apply(job, targetPaths ?? undefined);
+    if (targetPaths !== null) {
+      // Gộp theo danh sách đích (chọn lọc, hoặc gộp nốt phần còn
+      // lại của một bảng kê đã gộp dở): cập nhật danh sách đường
+      // đã gộp trên hồ sơ; chỉ khi danh sách phủ MỌI đường của
+      // bảng kê mới đặt worktreeAppliedAt — trước đó bảng kê vẫn
+      // "chưa gộp đủ" và chủ gộp tiếp phần còn lại được.
+      const manifestPaths = [
+        ...new Set(job.worktreeChanges.map((change) => change.path)),
+      ];
+      const mergedSet = new Set([...appliedBefore, ...targetPaths]);
+      const allAppliedFiles = manifestPaths.filter((path) =>
+        mergedSet.has(path),
+      );
+      const completes = allAppliedFiles.length === manifestPaths.length;
+      const updated: Job = completes
+        ? {
+            ...job,
+            worktreeAppliedFiles: allAppliedFiles,
+            worktreeAppliedAt: this.deps.clock.nowIso(),
+          }
+        : { ...job, worktreeAppliedFiles: allAppliedFiles };
+      await this.deps.store.save(replace(jobs, updated));
+      await this.log(
+        "job.worktree.applied",
+        job.id,
+        completes
+          ? `Đã gộp CHỌN LỌC bảng kê worktree của việc "${job.title}" về nguồn ${job.worktreeSource}: ${result.written} tệp ghi, ${result.symlinks} liên kết mềm, ${result.deleted} mục xoá — các file đã gộp lần này: ${targetPaths.join(", ")}; bảng kê nay đã gộp đủ mọi đường (kể cả các lần gộp chọn lọc trước) và được đánh dấu đã gộp.`
+          : `Đã gộp CHỌN LỌC bảng kê worktree của việc "${job.title}" về nguồn ${job.worktreeSource}: ${result.written} tệp ghi, ${result.symlinks} liên kết mềm, ${result.deleted} mục xoá — các file đã gộp: ${targetPaths.join(", ")}; bỏ qua ${skippedChanges} thay đổi còn lại trong bảng kê (giữ nguyên ở nguồn; bảng kê CHƯA được đánh dấu đã gộp — gộp tiếp phần còn lại bằng --files).`,
+      );
+      return {
+        job: updated,
+        dryRun: false,
+        entries,
+        applied: true,
+        written: result.written,
+        symlinks: result.symlinks,
+        deleted: result.deleted,
+        selectedFiles: targetPaths,
+        skippedChanges,
+      };
+    }
     const appliedAt = this.deps.clock.nowIso();
     const updated: Job = { ...job, worktreeAppliedAt: appliedAt };
     await this.deps.store.save(replace(jobs, updated));
@@ -1090,6 +1274,8 @@ export class Kernel {
       written: result.written,
       symlinks: result.symlinks,
       deleted: result.deleted,
+      selectedFiles: null,
+      skippedChanges: 0,
     };
   }
 
@@ -1633,6 +1819,7 @@ export class Kernel {
             ...finished,
             worktreeChanges: changes,
             worktreeAppliedAt: null,
+            worktreeAppliedFiles: [],
           };
           jobs = replace(jobs, finished);
           await this.deps.store.save(jobs);

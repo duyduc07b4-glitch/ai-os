@@ -251,6 +251,21 @@ export interface Job {
    */
   worktreeAppliedAt: string | null;
   /**
+   * Các ĐƯỜNG trong bảng kê hiện tại ĐÃ được gộp về nguồn bởi
+   * những lần gộp CHỌN LỌC (apply-worktree --files, cải tiến 35)
+   * trước khi bảng kê được gộp đủ. Gộp chọn lọc không đặt
+   * worktreeAppliedAt (bảng kê còn phần chưa gộp), nên hồ sơ
+   * phải nhớ phần nào đã gộp: để số thay đổi "bỏ qua" luôn tính
+   * trên phần CHƯA gộp, để chọn lại một đường đã gộp là lỗi rõ
+   * ràng thay vì xung đột giả (nguồn đã mang đúng thay đổi đó),
+   * và để lần gộp phủ nốt phần còn lại hoàn tất bảng kê rồi mới
+   * đặt worktreeAppliedAt. Nhân đặt lại [] mỗi khi một lần chạy
+   * mới kết thúc và bảng kê được tính lại, cùng lúc
+   * worktreeAppliedAt về null — danh sách chỉ thuộc về đúng
+   * bảng kê hiện tại.
+   */
+  worktreeAppliedFiles: string[];
+  /**
    * Sản phẩm đầu ra đã kiểm kê: nhân điền danh sách này ngay khi việc
    * chuyển sang "done" (kiểm kê thư mục riêng của việc). Việc chưa "done"
    * thì luôn rỗng — OS không kiểm kê việc chưa chạy xong. Việc định kỳ
@@ -579,6 +594,7 @@ export function createJob(input: NewJobInput): Job {
     worktreeSource,
     worktreeChanges: [],
     worktreeAppliedAt: null,
+    worktreeAppliedFiles: [],
     artifacts: [],
     status: "queued",
     createdAt: input.createdAt,

@@ -727,10 +727,20 @@ export interface WorktreeApplyResult {
  *   theo kê. Đích gộp là thư mục nguồn trong hồ sơ việc; mọi đường
  *   dẫn trong bảng kê đều bị kiểm tra nằm TRONG cây nguồn (chống
  *   tràn đường dẫn từ hồ sơ bị sửa tay).
+ *
+ * GỘP CHỌN LỌC (cải tiến 35): cả hai bước nhận thêm `onlyPaths` —
+ * danh sách đường dẫn tương đối trong bảng kê mà chủ chọn gộp
+ * (nhân đã kiểm dạng + đối chiếu bảng kê trước khi gọi; bộ gộp
+ * kiểm lại lần nữa và ném lỗi nếu có đường lạ). Khi có danh sách:
+ * chỉ các dòng có đường thuộc danh sách mới được lập kế hoạch/ghi,
+ * và kiểm chứng xung đột HÌNH HỌC (thư mục cha đang là tệp, thư
+ * mục ở đích còn lá lạ) cũng chỉ tính trên các dòng xoá ĐƯỢC CHỌN
+ * — vì các dòng xoá không được chọn sẽ không xảy ra trong lần gộp
+ * này. Vắng `onlyPaths` = gộp toàn bộ bảng kê như trước.
  */
 export interface WorktreeApplier {
-  plan(job: Job): Promise<WorktreeApplyEntry[]>;
-  apply(job: Job): Promise<WorktreeApplyResult>;
+  plan(job: Job, onlyPaths?: readonly string[]): Promise<WorktreeApplyEntry[]>;
+  apply(job: Job, onlyPaths?: readonly string[]): Promise<WorktreeApplyResult>;
 }
 
 export interface Clock {
