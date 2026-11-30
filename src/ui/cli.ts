@@ -1150,7 +1150,13 @@ async function cmdStats(
         `tổng thời lượng ${formatDurationMs(stats.totalDurationMs)}, ` +
         `trung bình ${formatDurationMs(stats.avgDurationMs)}, ` +
         `lần gần nhất ${formatDurationMs(stats.lastDurationMs)}, ` +
-        `CPU ${formatDurationMs(stats.totalCpuMs)}, bộ nhớ đỉnh ${formatBytes(stats.peakMemoryBytes)}`,
+        `CPU ${formatDurationMs(stats.totalCpuMs)}, bộ nhớ đỉnh ${formatBytes(stats.peakMemoryBytes)}` +
+        // Đoạn KIỂM CHỨNG (cải tiến 34): chỉ hiện khi việc thật sự
+        // có lần chạy qua bước kiểm chứng — việc chưa từng kiểm
+        // chứng thì dòng giữ nguyên như cũ, không thêm một chữ.
+        (stats.verifiedRuns > 0
+          ? `, kiểm chứng ${stats.verifiedRuns} lần, tổng thời lượng kiểm chứng ${formatDurationMs(stats.totalVerifyDurationMs)}`
+          : ""),
     );
   }
   const t = report.totals;
@@ -1160,6 +1166,9 @@ async function cmdStats(
       `tổng thời lượng ${formatDurationMs(t.totalDurationMs)}, ` +
       `trung bình ${formatDurationMs(t.avgDurationMs)}, ` +
       `CPU ${formatDurationMs(t.totalCpuMs)}, bộ nhớ đỉnh ${formatBytes(t.peakMemoryBytes)}` +
+      (t.verifiedRuns > 0
+        ? `, kiểm chứng ${t.verifiedRuns} lần, tổng thời lượng kiểm chứng ${formatDurationMs(t.totalVerifyDurationMs)}`
+        : "") +
       (t.unmeasuredRuns > 0
         ? `; ${t.unmeasuredRuns} lần chạy thuộc nhật ký cũ — chưa có số đo, chỉ đếm số lần.`
         : "."),

@@ -173,6 +173,86 @@ describe("CLI — lệnh stats (sổ công sức)", () => {
     expect(text).toContain("1 lần chạy thuộc nhật ký cũ");
   });
 
+  it("thời lượng kiểm chứng (cải tiến 34): hiện đoạn kiểm chứng cho việc/toàn hệ thống khi có lần chạy qua kiểm chứng; việc chưa từng kiểm chứng giữ nguyên dòng cũ", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const jobA = await deps.kernel.enqueue({
+      title: "Việc A",
+      kind: "mock",
+      commandLine: "echo a",
+    });
+    const jobB = await deps.kernel.enqueue({
+      title: "Việc B",
+      kind: "mock",
+      commandLine: "echo b",
+    });
+    journal.entries.push(
+      {
+        at: "2026-11-30T01:00:00.000Z",
+        event: "job.done",
+        jobId: jobA.id,
+        message: "Hoàn thành (mã thoát 0).",
+        metrics: {
+          durationMs: 1000,
+          exitCode: 0,
+          signal: null,
+          cpuMs: null,
+          peakMemoryBytes: null,
+          verifyDurationMs: 100,
+        },
+      },
+      {
+        at: "2026-11-30T01:01:00.000Z",
+        event: "job.failed",
+        jobId: jobA.id,
+        message: "Kiểm chứng trượt.",
+        metrics: {
+          durationMs: 1000,
+          exitCode: 0,
+          signal: null,
+          cpuMs: null,
+          peakMemoryBytes: null,
+          verifyDurationMs: 250,
+        },
+      },
+      {
+        at: "2026-11-30T01:02:00.000Z",
+        event: "job.done",
+        jobId: jobB.id,
+        message: "Hoàn thành (mã thoát 0).",
+        metrics: {
+          durationMs: 500,
+          exitCode: 0,
+          signal: null,
+          cpuMs: null,
+          peakMemoryBytes: null,
+        },
+      },
+    );
+
+    const sink = collect();
+    const code = await runCli(["stats"], deps, sink.out);
+    expect(code).toBe(0);
+    const text = sink.text();
+    // Việc A: 2 lần qua kiểm chứng (1 đạt qua job.done, 1 trượt qua
+    // job.failed), tổng thời lượng kiểm chứng 100 + 250 = 350ms.
+    expect(text).toContain(
+      "kiểm chứng 2 lần, tổng thời lượng kiểm chứng 350ms",
+    );
+    // Việc B chưa từng kiểm chứng: dòng của nó KHÔNG có đoạn kiểm
+    // chứng — hiển thị y hệt trước cải tiến 34.
+    const lineB = text.split("\n").find((line) => line.includes("Việc B"));
+    expect(lineB).toBeDefined();
+    expect(lineB).not.toContain("kiểm chứng");
+    // Toàn hệ thống cũng mang đoạn kiểm chứng đúng một chỗ.
+    const totalsLine = text
+      .split("\n")
+      .find((line) => line.startsWith("TOÀN HỆ THỐNG"));
+    expect(totalsLine).toContain(
+      "kiểm chứng 2 lần, tổng thời lượng kiểm chứng 350ms",
+    );
+  });
+
   it("nhật ký chưa có lần chạy nào: báo rỗng rõ ràng, mã thoát 0", async () => {
     const deps = makeDeps(new MemJournal());
     const sink = collect();
