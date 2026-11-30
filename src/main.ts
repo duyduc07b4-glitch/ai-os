@@ -8,6 +8,7 @@ import { Kernel } from "./domain/kernel.js";
 import {
   defaultPolicyConfig,
   findInvalidInjectionCap,
+  findInvalidMemoryWriteCap,
   findInvalidTracingExport,
   normalizeTracingExport,
   type PolicyConfig,
@@ -385,6 +386,19 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
   if (invalidCap !== null) {
     throw new ConfigFileError(
       `File cấu hình ${configPath}: trường "${invalidCap.field}" phải là một số nguyên từ ${invalidCap.min} tới ${invalidCap.max} (số ký tự trần tiêm vào prompt) — giá trị hiện tại: ${JSON.stringify(policy[invalidCap.field])}. Sửa file rồi chạy lại.`,
+    );
+  }
+  // Ba khoá TRẦN GHI của kho nhớ dự án (cải tiến 44) cũng phải
+  // là số nguyên trong khoảng hợp lệ (bảng
+  // MEMORY_WRITE_CAP_RANGES ở domain/policy.ts) — cùng kỷ luật
+  // với bốn khoá trần tiêm ở trên: một trần ghi sai hiểu nhầm
+  // trong im lặng sẽ hoặc tắt việc ghi nhớ, hoặc để kho phình
+  // không giới hạn. Việc kiểm nằm ở hàm thuần
+  // findInvalidMemoryWriteCap để kiểm thử độc lập được.
+  const invalidWriteCap = findInvalidMemoryWriteCap(policy);
+  if (invalidWriteCap !== null) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "${invalidWriteCap.field}" phải là một số nguyên từ ${invalidWriteCap.min} tới ${invalidWriteCap.max} (trần ghi của kho bộ nhớ dự án) — giá trị hiện tại: ${JSON.stringify(policy[invalidWriteCap.field])}. Sửa file rồi chạy lại.`,
     );
   }
   return {
