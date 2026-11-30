@@ -30,6 +30,7 @@ import type {
 } from "../domain/ports.js";
 import { defaultPolicyConfig } from "../domain/policy.js";
 import { buildStatusReport } from "../domain/report.js";
+import { computeRunStats } from "../domain/stats.js";
 import { buildRunSpans } from "../domain/tracing.js";
 import {
   durationLabel,
@@ -860,6 +861,239 @@ describe("Bảng điều khiển — cột Thời lượng (sổ công sức)", 
     // Chưa chạy lần nào:
     expect(durationLabel(base)).toBe("—");
     expect(durationLabel(base, {})).toBe("—");
+  });
+});
+
+describe("Bảng điều khiển — thời lượng kiểm chứng ở cột Thời lượng (cải tiến 41)", () => {
+  const durJob = createJob({
+    id: "job-ver-1",
+    title: "Việc có kiểm chứng",
+    kind: "shell",
+    commandLine: "echo x",
+    cost: 1,
+    createdAt: "2026-11-28T00:00:00.000Z",
+  });
+  const durSummary = {
+    "job-ver-1": { runs: 3, lastDurationMs: 1500, totalDurationMs: 4000 },
+  };
+
+  it("durationLabel: có số kiểm chứng đo được thì nối đoạn kiểm chứng vào nhãn", () => {
+    expect(
+      durationLabel(durJob, durSummary, {
+        "job-ver-1": {
+          verifiedRuns: 2,
+          measuredVerifiedRuns: 2,
+          totalVerifyDurationMs: 2500,
+        },
+      }),
+    ).toBe(
+      "gần nhất 1.5s · tổng 4s (3 lần chạy) · kiểm chứng: tổng 2.5s (2 lần đo được)",
+    );
+    // Một phần lần kiểm chứng không đo được: tổng và số lần CHỈ tính
+    // các lần đo được — nhãn nói đúng phạm vi của con số.
+    expect(
+      durationLabel(durJob, durSummary, {
+        "job-ver-1": {
+          verifiedRuns: 3,
+          measuredVerifiedRuns: 1,
+          totalVerifyDurationMs: 700,
+        },
+      }),
+    ).toBe(
+      "gần nhất 1.5s · tổng 4s (3 lần chạy) · kiểm chứng: tổng 700ms (1 lần đo được)",
+    );
+  });
+
+  it("durationLabel: không có mục kiểm chứng (hoặc tổng không đo được) thì nhãn giữ nguyên như trước", () => {
+    const plain = "gần nhất 1.5s · tổng 4s (3 lần chạy)";
+    expect(durationLabel(durJob, durSummary)).toBe(plain);
+    expect(durationLabel(durJob, durSummary, {})).toBe(plain);
+    expect(
+      durationLabel(durJob, durSummary, {
+        "job-khac": {
+          verifiedRuns: 1,
+          measuredVerifiedRuns: 1,
+          totalVerifyDurationMs: 100,
+        },
+      }),
+    ).toBe(plain);
+    // Mục có mặt nhưng tổng là null (không lần nào đo được): không
+    // hiện số giả — buildStatusReport vốn không tạo mục như vậy,
+    // đây là khoá phòng thủ ở chính hàm nhãn.
+    expect(
+      durationLabel(durJob, durSummary, {
+        "job-ver-1": {
+          verifiedRuns: 1,
+          measuredVerifiedRuns: 0,
+          totalVerifyDurationMs: null,
+        },
+      }),
+    ).toBe(plain);
+  });
+
+  it("buildStatusReport: bản đồ verifications chỉ chứa việc có tổng kiểm chứng đo được", () => {
+    const jobs = [
+      durJob,
+      createJob({
+        id: "job-ver-2",
+        title: "Việc kiểm chứng không đo được",
+        kind: "shell",
+        commandLine: "echo y",
+        cost: 1,
+        createdAt: "2026-11-28T00:00:00.000Z",
+      }),
+      createJob({
+        id: "job-ver-3",
+        title: "Việc không kiểm chứng",
+        kind: "shell",
+        commandLine: "echo z",
+        cost: 1,
+        createdAt: "2026-11-28T00:00:00.000Z",
+      }),
+    ];
+    const entry = (
+      jobId: string,
+      verifyDurationMs?: number | null,
+    ): JournalEntry => ({
+      at: "2026-11-28T01:00:00.000Z",
+      event: "job.done",
+      jobId,
+      message: "fake: hoàn thành.",
+      metrics: {
+        durationMs: 1000,
+        exitCode: 0,
+        signal: null,
+        cpuMs: null,
+        peakMemoryBytes: null,
+        ...(verifyDurationMs !== undefined ? { verifyDurationMs } : {}),
+      },
+    });
+    const runStats = computeRunStats(
+      [
+        entry("job-ver-1", 300),
+        entry("job-ver-1", 200),
+        entry("job-ver-2", null),
+        entry("job-ver-3"),
+      ],
+      jobs,
+    );
+    const report = buildStatusReport(
+      jobs,
+      [],
+      false,
+      defaultPolicyConfig,
+      runStats,
+    );
+    expect(report.verifications).toEqual({
+      "job-ver-1": {
+        verifiedRuns: 2,
+        measuredVerifiedRuns: 2,
+        totalVerifyDurationMs: 500,
+      },
+    });
+    // Không truyền sổ công sức: trường verifications vắng hẳn như
+    // durations/injections.
+    const bare = buildStatusReport(jobs, [], false, defaultPolicyConfig);
+    expect(bare).not.toHaveProperty("verifications");
+  });
+
+  it("trang không có việc nào đo được kiểm chứng thì giống hệt trang không truyền verifications", () => {
+    const jobs = [durJob];
+    const runStats = computeRunStats(
+      [
+        {
+          at: "2026-11-28T01:00:00.000Z",
+          event: "job.done",
+          jobId: "job-ver-1",
+          message: "fake: hoàn thành.",
+          metrics: {
+            durationMs: 1000,
+            exitCode: 0,
+            signal: null,
+            cpuMs: null,
+            peakMemoryBytes: null,
+          },
+        },
+      ],
+      jobs,
+    );
+    const withEmpty = buildStatusReport(
+      jobs,
+      [],
+      false,
+      defaultPolicyConfig,
+      runStats,
+    );
+    expect(withEmpty.verifications).toEqual({});
+    const without: typeof withEmpty = { ...withEmpty };
+    delete without.verifications;
+    const chain = {
+      ok: true,
+      total: 0,
+      protectedCount: 0,
+      unprotectedCount: 0,
+      brokenAt: null,
+      reason: null,
+    };
+    const pageA = renderDashboardPage(
+      withEmpty,
+      chain,
+      "2026-11-30T03:00:00.000Z",
+    );
+    const pageB = renderDashboardPage(
+      without,
+      chain,
+      "2026-11-30T03:00:00.000Z",
+    );
+    expect(pageA).toBe(pageB);
+    expect(pageA).not.toContain("kiểm chứng: tổng");
+  });
+
+  it("đầu-cuối: việc chạy qua nhân có lệnh kiểm chứng hiện đoạn kiểm chứng trên trang; việc thường thì không", async () => {
+    const hasher = new StubHasher();
+    const stop = new FakeStopSignal();
+    const journal = new FakeJournal(hasher);
+    const kernel = new Kernel({
+      store: new FakeJobStore(),
+      journal,
+      stopSignal: stop,
+      workers: { mock: new FakeWorker(), shell: new FakeWorker() },
+      verifyWorker: new FakeWorker(),
+      clock: new FakeClock(),
+      idGen: new SeqIdGen(),
+      sleeper: { sleep: () => Promise.resolve() } satisfies Sleeper,
+      config: defaultPolicyConfig,
+    });
+    const deps: DashboardDeps = {
+      kernel,
+      journal,
+      hasher,
+      config: defaultPolicyConfig,
+      isStopped: () => stop.isStopped(),
+      engageStop: () => {
+        stop.stopped = true;
+        return Promise.resolve();
+      },
+      authToken: TEST_TOKEN,
+    };
+    await kernel.enqueue({
+      title: "Việc có kiểm chứng",
+      kind: "mock",
+      commandLine: "echo ok",
+      verifyCommand: "echo verify-ok",
+    });
+    await kernel.enqueue({
+      title: "Việc không kiểm chứng",
+      kind: "mock",
+      commandLine: "echo plain",
+    });
+    await kernel.runHeartbeat(4);
+    const html = await fetchDashboardPage(deps);
+    // Đồng hồ giả nhích đúng 1 giây giữa hai mốc quanh bước kiểm
+    // chứng → thời lượng kiểm chứng đo được là 1s, hiện đúng 1 lần
+    // (chỉ hàng của việc có kiểm chứng).
+    expect(html.split("kiểm chứng: tổng").length - 1).toBe(1);
+    expect(html).toContain("kiểm chứng: tổng 1s (1 lần đo được)");
   });
 });
 

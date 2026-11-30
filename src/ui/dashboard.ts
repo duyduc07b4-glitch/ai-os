@@ -47,6 +47,7 @@ import {
   buildStatusReport,
   type JobDurationSummary,
   type JobInjectionSummary,
+  type JobVerifySummary,
   type StatusReport,
 } from "../domain/report.js";
 import { computeRunStats, formatDurationMs } from "../domain/stats.js";
@@ -210,17 +211,35 @@ export function scheduleLabel(job: Job): string {
  * sức tổng hợp trong nhật ký. Chưa có sổ (báo cáo dựng không kèm thống
  * kê) thì lùi về hiệu finishedAt − startedAt của lần chạy đang ghi
  * trên hồ sơ việc; việc chưa chạy xong lần nào thì "—".
+ *
+ * Tham số `verifications` (cải tiến 41): bản đồ thời lượng KIỂM
+ * CHỨNG theo việc (StatusReport.verifications, số liệu của cải
+ * tiến 34). Việc có mục trong bản đồ — tức có ít nhất một lần
+ * kiểm chứng ĐO ĐƯỢC — thì nhãn nối thêm đoạn " · kiểm chứng:
+ * tổng <z> (M lần đo được)", trong đó tổng chỉ cộng các lần đo
+ * được và M là đúng số lần đó. Việc không có mục (chưa từng kiểm
+ * chứng, hoặc kiểm chứng có chạy mà không đo được) giữ nguyên
+ * nhãn như trước — không hiện số giả cho bước không đo được.
+ * Bản đồ chỉ có ý nghĩa trên nhánh "có sổ" (mọi khoá của nó đều
+ * là khoá của `durations`, xem buildStatusReport).
  */
 export function durationLabel(
   job: Job,
   durations?: Record<string, JobDurationSummary>,
+  verifications?: Record<string, JobVerifySummary>,
 ): string {
   const summary = durations?.[job.id];
   if (summary !== undefined) {
-    return (
+    let label =
       `gần nhất ${formatDurationMs(summary.lastDurationMs)} · ` +
-      `tổng ${formatDurationMs(summary.totalDurationMs)} (${summary.runs} lần chạy)`
-    );
+      `tổng ${formatDurationMs(summary.totalDurationMs)} (${summary.runs} lần chạy)`;
+    const verify = verifications?.[job.id];
+    if (verify !== undefined && verify.totalVerifyDurationMs !== null) {
+      label +=
+        ` · kiểm chứng: tổng ${formatDurationMs(verify.totalVerifyDurationMs)}` +
+        ` (${verify.measuredVerifiedRuns} lần đo được)`;
+    }
+    return label;
   }
   if (job.startedAt !== null && job.finishedAt !== null) {
     const ms = Date.parse(job.finishedAt) - Date.parse(job.startedAt);
@@ -494,7 +513,7 @@ export function renderDashboardPage(
               `<tr><td>${escapeHtml(job.title)}</td><td>${job.status}${verifyMark}</td>` +
               `<td>${job.priority}</td><td>${job.attempts}/${job.maxRetries}</td>` +
               `<td>${escapeHtml(scheduleLabel(job))}</td>` +
-              `<td>${escapeHtml(durationLabel(job, report.durations))}</td>`;
+              `<td>${escapeHtml(durationLabel(job, report.durations, report.verifications))}</td>`;
             return controls
               ? base + renderJobActionCell(job, controls) + "</tr>"
               : base + "</tr>";
