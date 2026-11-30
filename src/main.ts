@@ -8,6 +8,8 @@ import { Kernel } from "./domain/kernel.js";
 import {
   defaultPolicyConfig,
   findInvalidInjectionCap,
+  findInvalidTracingExport,
+  normalizeTracingExport,
   type PolicyConfig,
 } from "./domain/policy.js";
 import {
@@ -27,6 +29,7 @@ import { FileJournal } from "./infra/fileJournal.js";
 import { FileMemoryStore } from "./infra/fileMemoryStore.js";
 import { FileStopSignal } from "./infra/fileStopSignal.js";
 import { FileTraceStore } from "./infra/fileTraceStore.js";
+import { HttpTraceExporter } from "./infra/httpTraceExporter.js";
 import { UnshareIsolator } from "./infra/isolation.js";
 import { MicroVmSandboxBackend } from "./infra/microvmSandbox.js";
 import { MockWorker } from "./infra/mockWorker.js";
@@ -350,6 +353,27 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
       `File cấu hình ${configPath}: trường "tracing" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(policy.tracing)}. Sửa file rồi chạy lại.`,
     );
   }
+  // Đường XUẤT VẾT OTLP (cải tiến 38): vắng/null = không xuất
+  // (hợp lệ, mặc định). Khi là object, URL phải parse được
+  // thành http/https và timeoutMs (nếu có) phải là số nguyên
+  // trong khoảng TRACING_EXPORT_TIMEOUT_RANGE — việc kiểm nằm
+  // ở hàm thuần findInvalidTracingExport để kiểm thử độc lập
+  // được; qua kiểm xong thì chuẩn hoá ngay (điền timeout mặc
+  // định) để phần còn lại của điểm lắp ráp và nhân chỉ thấy
+  // hình dạng đủ hai trường. Sai là ConfigFileError dừng ngay
+  // như mọi khoá khác: một URL gõ nhầm mà chạy âm thầm nghĩa
+  // là vết xuất đi nơi khác (hoặc mất) trong im lặng.
+  const tracingExportProblem = findInvalidTracingExport(
+    policy.tracingExport as unknown,
+  );
+  if (tracingExportProblem !== null) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "tracingExport" không hợp lệ — ${tracingExportProblem}. Sửa file rồi chạy lại; đặt "tracingExport": null (hoặc bỏ hẳn khoá) để tắt xuất vết.`,
+    );
+  }
+  policy.tracingExport = normalizeTracingExport(
+    policy.tracingExport as unknown,
+  );
   // Bốn khoá TRẦN TIÊM vào prompt agent (cải tiến 31) phải là số
   // nguyên trong khoảng hợp lệ (bảng INJECTION_CAP_RANGES ở
   // domain/policy.ts) — giá trị lạ (chuỗi, số lẻ, 0, âm, khổng
@@ -437,6 +461,19 @@ const memoryStore = new FileMemoryStore(
 // khoá thư mục dữ liệu; nhân ghi vết trong chu kỳ, lệnh `trace`
 // đọc qua nhân.
 const traceStore = new FileTraceStore(join(dataDir, "traces.jsonl"), dataLock);
+// Bộ XUẤT VẾT OTLP (cải tiến 38): CHỈ dựng khi config.json đặt
+// "tracingExport" — vắng/null thì không bộ xuất nào tồn tại,
+// nhân không gọi cổng xuất và không kết nối mạng nào được mở
+// vì vết (hành vi y hệt trước cải tiến 38). Khi dựng, URL +
+// timeout lấy từ cấu hình đã kiểm hợp lệ + chuẩn hoá ở
+// loadConfig; nhân vẫn kiểm lại tracingExport khác null trước
+// mỗi lần xuất (phòng thủ hai lớp như cổng gộp worktree).
+const traceExporter = config.tracingExport
+  ? new HttpTraceExporter(
+      config.tracingExport.url,
+      config.tracingExport.timeoutMs,
+    )
+  : undefined;
 const stopSignal = new FileStopSignal(join(dataDir, "STOP"));
 
 // Cổng môi trường chạy đã thắt chặt, DÙNG CHUNG cho mọi worker thật:
@@ -574,6 +611,9 @@ const kernel = new Kernel({
   // khi công tắc tracing bật; lệnh CLI `trace` + mục token của
   // `stats` đọc cùng kho này qua nhân.
   traceStore,
+  // Bộ XUẤT VẾT OTLP (cải tiến 38): undefined khi cấu hình
+  // không đặt tracingExport — nhân khi đó không xuất gì cả.
+  ...(traceExporter ? { traceExporter } : {}),
   clock: systemClock,
   idGen: uuidGen,
   sleeper: { sleep },
