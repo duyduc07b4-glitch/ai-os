@@ -242,23 +242,32 @@ export interface TraceStore {
 }
 
 /**
- * Cổng XUẤT VẾT ra hệ quan trắc bên ngoài (cải tiến 38): đẩy
- * MỘT span đã ghi vào kho vết tới một collector OTLP qua HTTP
- * (cài đặt HTTP ở infra — xem infra/httpTraceExporter.ts; bộ
- * dựng payload OTLP/JSON thuần ở domain/tracing.ts). Nhân gọi
- * cổng này SAU khi span đã nằm an toàn trong kho vết, và chỉ
- * khi cấu hình PolicyConfig.tracingExport khác null (điểm lắp
- * ráp cũng chỉ dựng bộ xuất khi cấu hình bật — vắng cấu hình
- * thì cổng này không được gọi và không kết nối mạng nào mở).
- * Hợp đồng lỗi: cài đặt NÉM lỗi khi xuất hỏng (mạng, collector
- * từ chối, quá timeout) — nhân bắt lỗi đó và nuốt thành sự
- * kiện nhật ký job.trace.export_failed; xuất hỏng KHÔNG BAO
- * GIỜ đổi kết cục lần chạy. Mỗi span tối đa MỘT lần thử:
- * cài đặt không được thử lại âm thầm bên trong.
+ * Cổng XUẤT VẾT ra hệ quan trắc bên ngoài (cải tiến 38, gom lô
+ * ở cải tiến 42): đẩy các span đã ghi vào kho vết của MỘT lần
+ * chạy việc tới một collector OTLP qua HTTP (cài đặt HTTP ở
+ * infra — xem infra/httpTraceExporter.ts; bộ dựng payload
+ * OTLP/JSON thuần ở domain/tracing.ts). Nhân gọi cổng này MỘT
+ * LẦN cho mỗi lần chạy, SAU khi MỌI span của lần chạy đã nằm
+ * an toàn trong kho vết, và chỉ khi cấu hình
+ * PolicyConfig.tracingExport khác null (điểm lắp ráp cũng chỉ
+ * dựng bộ xuất khi cấu hình bật — vắng cấu hình thì cổng này
+ * không được gọi và không kết nối mạng nào mở). Gom theo lần
+ * chạy là điểm gom DUY NHẤT: không hàng đợi nền theo thời
+ * gian — ai-os chủ yếu chạy dạng lệnh một lần, span phải rời
+ * máy đồng bộ trong quá trình chạy việc, trước khi việc kết
+ * thúc, để tiến trình thoát không làm mất span. Hợp đồng lỗi:
+ * cài đặt NÉM lỗi khi lần xuất của cả lô hỏng (mạng, collector
+ * từ chối, quá timeout) — nhân bắt lỗi đó và nuốt thành ĐÚNG
+ * MỘT sự kiện nhật ký job.trace.export_failed cho cả lô; xuất
+ * hỏng KHÔNG BAO GIỜ đổi kết cục lần chạy. Mỗi lô tối đa MỘT
+ * lần thử: cài đặt không được thử lại âm thầm bên trong. Lô
+ * rỗng là không-làm-gì thành công (không request nào) — nhân
+ * không gọi với lô rỗng, hợp đồng này chỉ để cài đặt an toàn
+ * khi bị gọi trực tiếp.
  */
 export interface TraceExporter {
-  /** Đẩy một span tới collector; ném lỗi khi lần đẩy này hỏng. */
-  exportSpan(span: TraceSpan): Promise<void>;
+  /** Đẩy cả lô span của một lần chạy việc tới collector; ném lỗi khi lần đẩy này hỏng. */
+  exportSpans(spans: TraceSpan[]): Promise<void>;
 }
 
 /** Trí nhớ của OS: nhật ký chỉ-ghi-thêm (append-only), không sửa không xoá. */

@@ -5,6 +5,7 @@
 import type { TraceSpan } from "./ports.js";
 import {
   buildOtlpTracePayload,
+  buildOtlpTracePayloadForSpans,
   buildRunSpans,
   deriveSpanId,
   deriveTraceId,
@@ -348,5 +349,56 @@ describe("tracing — dựng payload OTLP/JSON để xuất (cải tiến 38)", 
     );
     expect(childAttrs.get("ai_os.verify")).toEqual({ boolValue: true });
     expect(childPayload?.status).toEqual({ code: 2 });
+  });
+});
+
+describe("tracing — gom lô span vào MỘT payload OTLP (cải tiến 42)", () => {
+  /** Hai span của một lần chạy có bước kiểm chứng (gốc + con). */
+  function twoSpans(): TraceSpan[] {
+    return buildRunSpans(
+      baseInput({
+        verify: {
+          startedAt: "2026-11-30T01:00:01.000Z",
+          finishedAt: "2026-11-30T01:00:02.000Z",
+          ok: true,
+          exitCode: 0,
+        },
+      }),
+    );
+  }
+
+  it("cả lô vào ĐÚNG một resourceSpans → một scopeSpans, mọi span theo đúng thứ tự, quan hệ cha–con nguyên vẹn", () => {
+    const spans = twoSpans();
+    expect(spans).toHaveLength(2);
+    const payload = buildOtlpTracePayloadForSpans(spans);
+    expect(payload.resourceSpans).toHaveLength(1);
+    const resource = payload.resourceSpans[0];
+    expect(resource?.resource.attributes).toEqual([
+      { key: "service.name", value: { stringValue: "ai-os" } },
+    ]);
+    expect(resource?.scopeSpans).toHaveLength(1);
+    expect(resource?.scopeSpans[0]?.scope.name).toBe("ai-os");
+    const otlpSpans = resource?.scopeSpans[0]?.spans ?? [];
+    expect(otlpSpans).toHaveLength(2);
+    // Thứ tự như file vết: gốc trước, con kiểm chứng sau.
+    expect(otlpSpans[0]?.traceId).toBe(spans[0]?.traceId);
+    expect(otlpSpans[0]?.spanId).toBe(spans[0]?.spanId);
+    expect(otlpSpans[0]).not.toHaveProperty("parentSpanId");
+    expect(otlpSpans[1]?.traceId).toBe(spans[1]?.traceId);
+    expect(otlpSpans[1]?.spanId).toBe(spans[1]?.spanId);
+    expect(otlpSpans[1]?.parentSpanId).toBe(spans[0]?.spanId);
+  });
+
+  it("lô đúng một span cho payload BẰNG HỆT bản dựng một span của cải tiến 38", () => {
+    const span = firstSpan(twoSpans());
+    expect(buildOtlpTracePayloadForSpans([span])).toEqual(
+      buildOtlpTracePayload(span),
+    );
+  });
+
+  it("lô rỗng → payload vẫn đúng khung, mảng spans rỗng (tầng gọi không bao giờ POST lô này)", () => {
+    const payload = buildOtlpTracePayloadForSpans([]);
+    expect(payload.resourceSpans).toHaveLength(1);
+    expect(payload.resourceSpans[0]?.scopeSpans[0]?.spans).toEqual([]);
   });
 });

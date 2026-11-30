@@ -136,13 +136,15 @@ export interface KernelDeps {
    */
   traceStore?: TraceStore;
   /**
-   * Bộ XUẤT VẾT OTLP (tuỳ chọn — cải tiến 38): khi được lắp VÀ
-   * PolicyConfig.tracingExport khác null, mỗi span SAU KHI đã
-   * ghi an toàn vào kho vết được nhân đẩy thêm qua cổng này tới
-   * collector bên ngoài. Điểm lắp ráp chỉ dựng bộ xuất khi cấu
-   * hình bật, và nhân còn kiểm lại cấu hình ở đây: thiếu một
-   * trong hai điều kiện thì không lần xuất nào xảy ra và không
-   * kết nối mạng nào mở — hành vi y hệt trước cải tiến 38.
+   * Bộ XUẤT VẾT OTLP (tuỳ chọn — cải tiến 38, gom lô ở cải
+   * tiến 42): khi được lắp VÀ PolicyConfig.tracingExport khác
+   * null, các span của mỗi lần chạy SAU KHI đã ghi an toàn vào
+   * kho vết được nhân đẩy thêm qua cổng này tới collector bên
+   * ngoài — một lần gọi cho cả lô của lần chạy. Điểm lắp ráp
+   * chỉ dựng bộ xuất khi cấu hình bật, và nhân còn kiểm lại
+   * cấu hình ở đây: thiếu một trong hai điều kiện thì không
+   * lần xuất nào xảy ra và không kết nối mạng nào mở — hành vi
+   * y hệt trước cải tiến 38.
    * Lỗi xuất KHÔNG BAO GIỜ làm hỏng lần chạy hay chu kỳ: nhân
    * nuốt thành sự kiện job.trace.export_failed (tiền lệ
    * job.trace.error của chính kho vết) — xuất là lớp quan trắc
@@ -974,13 +976,18 @@ export class Kernel {
    * được đổi kết cục của lần chạy hay làm hỏng chu kỳ, theo
    * đúng tiền lệ thu hoạch bộ nhớ (job.memory.error).
    *
-   * XUẤT VẾT (cải tiến 38): khi bộ xuất được lắp VÀ cấu hình
-   * tracingExport khác null, mỗi span NGAY SAU KHI ghi an toàn
-   * vào kho được đẩy thêm tới collector qua cổng TraceExporter
-   * — tối đa một lần thử cho mỗi span. Lỗi xuất bị nuốt thành
-   * sự kiện job.trace.export_failed riêng (không trộn với
-   * job.trace.error của kho tại chỗ: file vết đã an toàn, chỉ
-   * đường ra ngoài hỏng) và không chặn việc xuất span kế tiếp.
+   * XUẤT VẾT (cải tiến 38, gom lô ở cải tiến 42): khi bộ xuất
+   * được lắp VÀ cấu hình tracingExport khác null, các span của
+   * lần chạy — sau khi MỌI span đã ghi an toàn vào kho — được
+   * đẩy tới collector trong ĐÚNG MỘT lần gọi cổng TraceExporter
+   * (một lô = một lần chạy = một POST ở cài đặt HTTP), tối đa
+   * một lần thử cho cả lô. Điểm gom là phạm vi lần chạy, đồng
+   * bộ ngay trong quá trình ghi vết: không hàng đợi nền theo
+   * thời gian, nên lệnh chạy-một-lần không mất span khi tiến
+   * trình thoát. Lỗi xuất bị nuốt thành ĐÚNG MỘT sự kiện
+   * job.trace.export_failed cho cả lô, thông điệp ghi rõ số
+   * span trong lô (không trộn với job.trace.error của kho tại
+   * chỗ: file vết đã an toàn, chỉ đường ra ngoài hỏng).
    */
   private async recordTrace(input: RunSpanInput): Promise<void> {
     const store = this.deps.traceStore;
@@ -991,7 +998,8 @@ export class Kernel {
       this.deps.traceExporter && this.deps.config.tracingExport !== null
         ? this.deps.traceExporter
         : null;
-    for (const span of buildRunSpans(input)) {
+    const spans = buildRunSpans(input);
+    for (const span of spans) {
       try {
         await store.append(span);
       } catch (err) {
@@ -1002,19 +1010,19 @@ export class Kernel {
         ).catch(() => undefined);
         return;
       }
-      if (exporter) {
-        try {
-          await exporter.exportSpan(span);
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          const shortened =
-            reason.length > 200 ? `${reason.slice(0, 200)}…` : reason;
-          await this.log(
-            "job.trace.export_failed",
-            input.job.id,
-            `Không xuất được một span của việc "${input.job.id}" tới collector OTLP (${this.deps.config.tracingExport?.url}): ${shortened} — span vẫn nằm trong file vết tại chỗ, việc vẫn tính kết quả như thường.`,
-          ).catch(() => undefined);
-        }
+    }
+    if (exporter) {
+      try {
+        await exporter.exportSpans(spans);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const shortened =
+          reason.length > 200 ? `${reason.slice(0, 200)}…` : reason;
+        await this.log(
+          "job.trace.export_failed",
+          input.job.id,
+          `Không xuất được lô ${spans.length} span của việc "${input.job.id}" tới collector OTLP (${this.deps.config.tracingExport?.url}): ${shortened} — các span vẫn nằm trong file vết tại chỗ, việc vẫn tính kết quả như thường.`,
+        ).catch(() => undefined);
       }
     }
   }

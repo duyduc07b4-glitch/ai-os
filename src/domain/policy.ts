@@ -189,27 +189,30 @@ export interface PolicyConfig {
    */
   tracing: boolean;
   /**
-   * Đường XUẤT VẾT ra hệ quan trắc bên ngoài (cải tiến 38 — xem
-   * domain/tracing.ts + cổng TraceExporter ở domain/ports.ts):
-   * null (mặc định) = KHÔNG xuất — span chỉ ghi vào file vết tại
-   * chỗ như cải tiến 29, và điểm lắp ráp không dựng bộ xuất nào
-   * nên không một kết nối mạng nào được mở vì vết. Khi chủ đặt
-   * một object {url, timeoutMs} trong config.json, mỗi span sau
-   * khi ghi vào kho vết được nhân đẩy thêm tới `url` bằng HTTP
-   * POST ở định dạng OTLP/JSON chuẩn (collector OTLP nào cũng
-   * nhận: Jaeger, Grafana Tempo, OpenTelemetry Collector...).
+   * Đường XUẤT VẾT ra hệ quan trắc bên ngoài (cải tiến 38,
+   * gom lô ở cải tiến 42 — xem domain/tracing.ts + cổng
+   * TraceExporter ở domain/ports.ts): null (mặc định) = KHÔNG
+   * xuất — span chỉ ghi vào file vết tại chỗ như cải tiến 29,
+   * và điểm lắp ráp không dựng bộ xuất nào nên không một kết
+   * nối mạng nào được mở vì vết. Khi chủ đặt một object
+   * {url, timeoutMs} trong config.json, các span của mỗi lần
+   * chạy — sau khi mọi span đã ghi vào kho vết — được nhân
+   * đẩy thêm tới `url` trong MỘT HTTP POST ở định dạng
+   * OTLP/JSON chuẩn (collector OTLP nào cũng nhận: Jaeger,
+   * Grafana Tempo, OpenTelemetry Collector...).
    * timeoutMs vắng trong file thì điểm lắp ráp điền mặc định
    * TRACING_EXPORT_DEFAULT_TIMEOUT_MS sau khi kiểm hợp lệ bằng
    * findInvalidTracingExport (URL phải là http/https parse
    * được, timeout là số nguyên trong khoảng
    * TRACING_EXPORT_TIMEOUT_RANGE) — giá trị lạ là
    * ConfigFileError dừng khởi động như mọi khoá cấu hình khác.
-   * Xuất là lớp PHỤ tuyệt đối: tối đa MỘT lần thử mỗi span,
-   * không thử lại âm thầm; lỗi mạng/collector/timeout chỉ sinh
-   * sự kiện nhật ký job.trace.export_failed, KHÔNG BAO GIỜ đổi
-   * kết cục lần chạy. Và nguyên tắc content capture TẮT của
-   * cải tiến 29 áp nguyên cho đường xuất: payload chỉ chứa
-   * đúng những gì span chứa — siêu dữ liệu, không nội dung.
+   * Xuất là lớp PHỤ tuyệt đối: tối đa MỘT lần thử mỗi lô (một
+   * lô = một lần chạy), không thử lại âm thầm; lỗi
+   * mạng/collector/timeout chỉ sinh ĐÚNG MỘT sự kiện nhật ký
+   * job.trace.export_failed cho cả lô, KHÔNG BAO GIỜ đổi kết
+   * cục lần chạy. Và nguyên tắc content capture TẮT của cải
+   * tiến 29 áp nguyên cho đường xuất: payload chỉ chứa đúng
+   * những gì span chứa — siêu dữ liệu, không nội dung.
    */
   tracingExport: TracingExportConfig | null;
   /**
@@ -350,11 +353,12 @@ export function findInvalidInjectionCap(
  * HTTP/HTTPS của collector nhận OTLP/JSON (thường kết thúc
  * bằng /v1/traces, ví dụ http://localhost:4318/v1/traces của
  * OpenTelemetry Collector chạy cục bộ); `timeoutMs` là trần
- * chờ cho MỖI lần POST một span — quá trần thì lần xuất đó
- * tính là hỏng (sự kiện job.trace.export_failed), không thử
- * lại. Hình dạng THÔ trong config.json cho phép vắng
- * timeoutMs; hình dạng đã chuẩn hoá ở đây luôn có đủ hai
- * trường (xem normalizeTracingExport).
+ * chờ cho MỖI lần POST một lô span của một lần chạy (gom lô —
+ * cải tiến 42) — quá trần thì lần xuất đó tính là hỏng (sự
+ * kiện job.trace.export_failed), không thử lại. Hình dạng THÔ
+ * trong config.json cho phép vắng timeoutMs; hình dạng đã
+ * chuẩn hoá ở đây luôn có đủ hai trường (xem
+ * normalizeTracingExport).
  */
 export interface TracingExportConfig {
   url: string;

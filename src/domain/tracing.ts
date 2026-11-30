@@ -363,21 +363,32 @@ export function summarizeTraceUsage(spans: TraceSpan[]): TraceUsageSummary {
 }
 
 // ---------------------------------------------------------------------------
-// XUẤT VẾT KIỂU OTLP/JSON (cải tiến 38): dịch MỘT span của file
-// vết sang đúng cấu trúc tối thiểu mà một collector OTLP
-// (Jaeger, Grafana Tempo, OpenTelemetry Collector...) nhận qua
-// HTTP POST /v1/traces: { resourceSpans: [ { resource, scopeSpans:
-// [ { scope, spans } ] } ] }. Đây là chỗ DUY NHẤT hình dạng phẳng
-// có chủ đích của file vết (thuộc tính là object key→value, kind
-// là chuỗi "internal", status.code là chuỗi "STATUS_CODE_*") được
-// dịch sang hình dạng OTLP chuẩn (thuộc tính là mảng {key, value}
-// có kiểu, kind là số enum SPAN_KIND_INTERNAL = 1, status.code là
-// số enum STATUS_CODE_OK = 1 / STATUS_CODE_ERROR = 2, số nguyên
+// XUẤT VẾT KIỂU OTLP/JSON (cải tiến 38, gom lô ở cải tiến 42):
+// dịch các span của file vết sang đúng cấu trúc tối thiểu mà
+// một collector OTLP (Jaeger, Grafana Tempo, OpenTelemetry
+// Collector...) nhận qua HTTP POST /v1/traces: { resourceSpans:
+// [ { resource, scopeSpans: [ { scope, spans } ] } ] }. Đây là
+// chỗ DUY NHẤT hình dạng phẳng có chủ đích của file vết (thuộc
+// tính là object key→value, kind là chuỗi "internal",
+// status.code là chuỗi "STATUS_CODE_*") được dịch sang hình
+// dạng OTLP chuẩn (thuộc tính là mảng {key, value} có kiểu,
+// kind là số enum SPAN_KIND_INTERNAL = 1, status.code là số
+// enum STATUS_CODE_OK = 1 / STATUS_CODE_ERROR = 2, số nguyên
 // trong value mã hoá dạng CHUỖI như protobuf JSON quy định cho
-// int64). traceId/spanId giữ nguyên hex thường như OTLP/JSON vẫn
-// dùng. Hàm THUẦN: nhân/infra gọi nó cho từng span rồi POST đi —
-// payload chứa đúng những gì span chứa, nên nguyên tắc content
-// capture TẮT của cải tiến 29 áp nguyên cho đường xuất.
+// int64). traceId/spanId giữ nguyên hex thường như OTLP/JSON
+// vẫn dùng. Hàm THUẦN: nhân/infra gọi nó cho các span của một
+// lần chạy rồi POST đi — payload chứa đúng những gì span chứa,
+// nên nguyên tắc content capture TẮT của cải tiến 29 áp nguyên
+// cho đường xuất.
+//
+// GOM LÔ (cải tiến 42): từ #38 mỗi span là một POST riêng —
+// một lần chạy có span kiểm chứng là hai request cho cùng một
+// vết. Nay các span của CÙNG một lần chạy đi trong MỘT payload
+// duy nhất: một resourceSpans (resource của mọi span ai-os đều
+// là service.name = "ai-os") chứa một scopeSpans chứa mọi span
+// theo đúng thứ tự ghi. buildOtlpTracePayload (một span) giữ
+// lại cho tương thích — nó là trường hợp riêng của bản gom lô
+// với lô đúng một phần tử, và cả hai dùng chung một đường dịch.
 // ---------------------------------------------------------------------------
 
 /** Giá trị thuộc tính kiểu OTLP/JSON: đúng một trong các trường *Value theo kiểu của giá trị gốc. */
@@ -410,7 +421,11 @@ export interface OtlpSpan {
   status: { code: 1 | 2 };
 }
 
-/** Toàn bộ thân POST /v1/traces cho MỘT span (một resourceSpans, một scopeSpans, một span). */
+/**
+ * Toàn bộ thân POST /v1/traces: một resourceSpans, một
+ * scopeSpans, và các span của MỘT lần chạy việc (cải tiến 42 —
+ * từ #38 thân này luôn chứa đúng một span).
+ */
 export interface OtlpTracePayload {
   resourceSpans: {
     resource: { attributes: OtlpKeyValue[] };
@@ -443,14 +458,9 @@ function toOtlpAttributeValue(
     : { doubleValue: value };
 }
 
-/**
- * Dựng payload OTLP/JSON cho MỘT span của file vết. Resource
- * chỉ khai tối thiểu `service.name = "ai-os"` — đủ để collector
- * phân loại nguồn; ai-os không bịa thêm thuộc tính resource
- * (host, version...) mà tầng này không có nguồn tin cậy.
- */
-export function buildOtlpTracePayload(span: TraceSpan): OtlpTracePayload {
-  const otlpSpan: OtlpSpan = {
+/** Dịch MỘT span phẳng của file vết sang hình dạng span OTLP/JSON có kiểu. */
+function toOtlpSpan(span: TraceSpan): OtlpSpan {
+  return {
     traceId: span.traceId,
     spanId: span.spanId,
     ...(span.parentSpanId !== undefined
@@ -466,6 +476,32 @@ export function buildOtlpTracePayload(span: TraceSpan): OtlpTracePayload {
     })),
     status: { code: span.status.code === "STATUS_CODE_OK" ? 1 : 2 },
   };
+}
+
+/**
+ * Dựng payload OTLP/JSON cho MỘT span của file vết. Resource
+ * chỉ khai tối thiểu `service.name = "ai-os"` — đủ để collector
+ * phân loại nguồn; ai-os không bịa thêm thuộc tính resource
+ * (host, version...) mà tầng này không có nguồn tin cậy.
+ */
+export function buildOtlpTracePayload(span: TraceSpan): OtlpTracePayload {
+  return buildOtlpTracePayloadForSpans([span]);
+}
+
+/**
+ * Dựng payload OTLP/JSON cho CẢ LÔ span của một lần chạy việc
+ * (cải tiến 42): mọi span vào chung một resourceSpans → một
+ * scopeSpans, giữ đúng thứ tự truyền vào (span gốc trước, span
+ * con kiểm chứng sau — đúng thứ tự nhân ghi vào file vết).
+ * Resource vẫn chỉ `service.name = "ai-os"` như bản một span:
+ * mọi span ai-os dùng chung resource này nên gom chung là
+ * đúng cấu trúc OTLP, không mất thông tin. Lô rỗng cho payload
+ * có mảng spans rỗng (hàm thuần không cấm — tầng gọi không bao
+ * giờ POST lô rỗng, xem cổng TraceExporter).
+ */
+export function buildOtlpTracePayloadForSpans(
+  spans: TraceSpan[],
+): OtlpTracePayload {
   return {
     resourceSpans: [
       {
@@ -474,7 +510,12 @@ export function buildOtlpTracePayload(span: TraceSpan): OtlpTracePayload {
             { key: "service.name", value: { stringValue: "ai-os" } },
           ],
         },
-        scopeSpans: [{ scope: { name: AI_OS_OTLP_SCOPE_NAME }, spans: [otlpSpan] }],
+        scopeSpans: [
+          {
+            scope: { name: AI_OS_OTLP_SCOPE_NAME },
+            spans: spans.map(toOtlpSpan),
+          },
+        ],
       },
     ],
   };

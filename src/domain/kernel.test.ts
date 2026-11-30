@@ -20,7 +20,7 @@ import type {
 } from "./ports.js";
 import { memoryEntryId } from "./memory.js";
 import { defaultPolicyConfig, type PolicyConfig } from "./policy.js";
-import { buildOtlpTracePayload } from "./tracing.js";
+import { buildOtlpTracePayloadForSpans } from "./tracing.js";
 
 /**
  * Worker giả định nghĩa ngay trong test (domain không được import infra —
@@ -3382,7 +3382,7 @@ describe("Kernel — ghi vết OpenTelemetry GenAI (cải tiến 29)", () => {
   });
 });
 
-describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38)", () => {
+describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38, gom lô 42)", () => {
   /** Kho vết giả trong bộ nhớ (bản riêng của describe này như quy ước các describe khác). */
   class MemTraceStore38 implements TraceStore {
     spans: TraceSpan[] = [];
@@ -3394,17 +3394,21 @@ describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38)", (
     }
   }
 
-  /** Bộ xuất giả GHI LẠI mọi span được đẩy — để đối chiếu với kho vết. */
+  /** Bộ xuất giả GHI LẠI từng LÔ span được đẩy — để đối chiếu với kho vết và đếm số lần gọi. */
   class CapturingExporter implements TraceExporter {
-    spans: TraceSpan[] = [];
-    async exportSpan(span: TraceSpan): Promise<void> {
-      this.spans.push(span);
+    batches: TraceSpan[][] = [];
+    async exportSpans(spans: TraceSpan[]): Promise<void> {
+      this.batches.push([...spans]);
+    }
+    /** Mọi span đã xuất, phẳng theo thứ tự các lô — tiện đối chiếu với kho vết. */
+    get spans(): TraceSpan[] {
+      return this.batches.flat();
     }
   }
 
   /** Bộ xuất giả LUÔN LỖI — chứng minh xuất hỏng không làm hỏng việc. */
   class BrokenExporter implements TraceExporter {
-    async exportSpan(): Promise<void> {
+    async exportSpans(): Promise<void> {
       throw new Error("collector giả lập không tới được (dữ kiện giả cho test)");
     }
   }
@@ -3455,7 +3459,7 @@ describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38)", (
     tracingExport: { url: "http://localhost:4318/v1/traces", timeoutMs: 1000 },
   };
 
-  it("(a) xuất bật: mỗi span ghi vào kho xong được đẩy qua bộ xuất — đủ cả span gốc + span con kiểm chứng, đúng thứ tự", async () => {
+  it("(a) xuất bật: các span của lần chạy được đẩy trong ĐÚNG MỘT lô sau khi ghi kho — đủ cả span gốc + span con kiểm chứng, đúng thứ tự", async () => {
     const traceStore = new MemTraceStore38();
     const exporter = new CapturingExporter();
     const { kernel } = makeKernel38(
@@ -3473,8 +3477,10 @@ describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38)", (
     });
     await kernel.runHeartbeat(1);
     expect(traceStore.spans).toHaveLength(2);
-    // Bộ xuất nhận đúng các span của kho, cùng thứ tự ghi.
-    expect(exporter.spans).toEqual(traceStore.spans);
+    // Gom lô (cải tiến 42): đúng MỘT lần gọi bộ xuất cho cả lần
+    // chạy, lô chứa đúng các span của kho, cùng thứ tự ghi.
+    expect(exporter.batches).toHaveLength(1);
+    expect(exporter.batches[0]).toEqual(traceStore.spans);
     expect(exporter.spans[0]?.parentSpanId).toBeUndefined();
     expect(exporter.spans[1]?.parentSpanId).toBe(exporter.spans[0]?.spanId);
   });
@@ -3496,7 +3502,7 @@ describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38)", (
     await kernel.runHeartbeat(1);
     expect(exporter.spans).toHaveLength(1);
     const payloadJson = JSON.stringify(
-      exporter.spans.map((span) => buildOtlpTracePayload(span)),
+      exporter.batches.map((batch) => buildOtlpTracePayloadForSpans(batch)),
     );
     expect(payloadJson).not.toContain("PROMPT-BI-MAT-GIA-67890");
     expect(payloadJson).not.toContain("đã xử lý prompt");
@@ -3505,7 +3511,7 @@ describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38)", (
     expect(payloadJson).toContain("model-gia-1");
   });
 
-  it("(c) bộ xuất LỖI: việc vẫn done, nhật ký có job.trace.export_failed cho TỪNG span, không có job.trace.error", async () => {
+  it("(c) bộ xuất LỖI: việc vẫn done, nhật ký có ĐÚNG MỘT job.trace.export_failed cho cả lô (ghi rõ số span), không có job.trace.error", async () => {
     const traceStore = new MemTraceStore38();
     const { kernel, journal } = makeKernel38(
       exportOn,
@@ -3529,7 +3535,10 @@ describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38)", (
     const exportFailures = journal.entries.filter(
       (entry) => entry.event === "job.trace.export_failed",
     );
-    expect(exportFailures).toHaveLength(2);
+    // Gom lô: cả lần chạy hỏng xuất chung một sự kiện, thông
+    // điệp nói rõ lô có 2 span và mang lý do của bộ xuất.
+    expect(exportFailures).toHaveLength(1);
+    expect(exportFailures[0]?.message).toContain("lô 2 span");
     expect(exportFailures[0]?.message).toContain("collector giả lập");
     expect(
       journal.entries.filter((entry) => entry.event === "job.trace.error"),
