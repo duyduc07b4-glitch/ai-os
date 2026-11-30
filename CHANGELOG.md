@@ -9,6 +9,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 29: OpenTelemetry GenAI tracing (JSONL spans).**
+  Every finished job run can now also be recorded as spans in
+  `<data>/traces.jsonl` — one JSON object per line, hand-written
+  to the OpenTelemetry GenAI semantic conventions (no OTel
+  library, no new dependency). A run produces one root span —
+  `invoke_agent` for agent jobs, `execute_tool` for shell/mock
+  jobs (a shell command executed by the OS is a tool execution
+  from a GenAI system's point of view; the span name stops at
+  the operation because the kernel has no single trustworthy
+  agent/tool target name — the configured agent command is
+  already journaled, masked, as `job.agent`) — plus a child
+  `execute_tool` span for the run's verification step
+  (improvement 27) when it ran, linked by `parentSpanId` and
+  marked `ai_os.verify: true`. Span shape follows OTLP/JSON
+  (hex `traceId`/`spanId`, `startTimeUnixNano`/
+  `endTimeUnixNano` as strings, `status.code` of
+  `STATUS_CODE_OK`/`STATUS_CODE_ERROR` carrying the run's
+  *effective* outcome — a verify-failed run is an ERROR span
+  with `ai_os.verify_failed: true`, a timeout carries
+  `ai_os.timed_out: true`) with two documented
+  simplifications: attributes are a flat key→value object
+  instead of OTLP's `{key, value}` array, and `kind` is the
+  string `"internal"` (every run is a local child process).
+  Attributes: `gen_ai.operation.name`, `ai_os.job.id`,
+  `ai_os.job.kind`, `ai_os.exit_code` when present, and
+  `ai_os.prompt.chars`/`ai_os.output.chars` — character
+  *lengths* only. **Content capture is OFF, absolutely:** no
+  prompt, output or command text ever lands in a span (the
+  GenAI content attributes are opt-in upstream; ai-os never
+  writes them). Gated by the new `tracing` policy switch
+  (default **off**; a non-boolean value in `config.json`
+  aborts startup with a `ConfigFileError`, like
+  `outputFilter`/`agentMemory`) — off means no spans and no
+  trace file, behaviour exactly as before. The store follows
+  the journal's corruption discipline (truncated last line
+  tolerated with a `readWarning()`, mid-file corruption or a
+  malformed span is a hard `TraceCorruptionError`) but has no
+  hash chain: it is observability data, not the audit log,
+  and a failed trace write degrades to a `job.trace.error`
+  journal event and **never changes a run's outcome**.
+  Operator surface: `trace <jobId>` prints the per-run
+  timeline (span, duration computed from the spans' own
+  timestamps, status, model/token figures when present), and
+  `stats` appends a per-job token section aggregated from
+  the trace file that states its coverage. **Honest limits:**
+  token counts and the model name appear only when a worker
+  reports them through the new optional `WorkerResult.usage`
+  port field (`gen_ai.request.model`,
+  `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`)
+  — and no current worker does: the bundled
+  `adapters/openai-agent.mjs` receives `usage` from the API
+  but discards it, because an agent command's stdout/stderr
+  are merged into the job's output (which feeds dependency
+  context and memory harvest), leaving no clean side
+  channel; the kernel never estimates tokens from text
+  length, so today's real spans carry no token attributes
+  and `stats` says so instead of printing a fake zero. Span
+  timestamps come from the OS wall clock at millisecond
+  precision (the nano fields end in six zeroes), and
+  trace/span ids are derived deterministically from the
+  run's identity (job id + start time + attempt number) —
+  unique per run, not cryptographic. Tests 509 → 534
+  passed / 5 skipped.
 - **Improvement 28: long-term project memory for agent jobs.**
   A shared, per-project memory store so agent runs stop
   starting from a blank slate. The store lives at
