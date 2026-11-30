@@ -4,6 +4,7 @@
 import { resolve } from "node:path";
 import { formatTimeoutSeconds, type JobKind } from "../domain/job.js";
 import { verifyChain } from "../domain/journalChain.js";
+import { memoryEntryId } from "../domain/memory.js";
 import {
   formatWeekday,
   parseDailyTime,
@@ -22,7 +23,7 @@ import {
   spanDurationMs,
   summarizeTraceUsage,
 } from "../domain/tracing.js";
-import type { TraceSpan } from "../domain/ports.js";
+import type { MemoryEntry, TraceSpan } from "../domain/ports.js";
 import { startDashboardServer } from "./dashboard.js";
 
 export interface CliDeps {
@@ -194,7 +195,11 @@ Lệnh:
                                   các mục nhớ do các lần chạy agent trước
                                   để lại và mục chủ thêm tay — chủ đề,
                                   nguồn (id việc hoặc "cli"), thời gian ghi,
-                                  nội dung. Kho do OS quản lý ngoài hộp cát
+                                  nội dung, và ĐỊNH DANH (id) của từng mục
+                                  (cải tiến 32: id suy từ chính nội dung
+                                  mục, ổn định — không đổi khi mục khác bị
+                                  xoá; dùng id này cho memory remove). Kho
+                                  do OS quản lý ngoài hộp cát
                                   của việc: việc agent chỉ NHẬN mục liên
                                   quan được tiêm vào prompt và ĐỀ XUẤT mục
                                   mới bằng dòng "AIOS-MEMORY: <chủ đề> |
@@ -214,6 +219,15 @@ Lệnh:
                                   true trong config.json (mặc định TẮT) —
                                   lệnh memory của chủ lúc nào cũng dùng
                                   được, không lệ thuộc công tắc
+  memory remove "<id>"            Chủ XOÁ một mục nhớ khỏi kho theo định
+                                  danh (cải tiến 32; id xem ở memory list).
+                                  Mục đã xoá không còn được tiêm vào việc
+                                  agent nữa; việc xoá ghi nhật ký
+                                  memory.removed (id + chủ đề + đoạn đầu
+                                  nội dung) nên truy vết được từ sổ có
+                                  chuỗi băm. Id không tồn tại là báo lỗi
+                                  rõ ràng và kho không đổi. Cũng không lệ
+                                  thuộc công tắc agentMemory
   trace <jobId>                   DÒNG THỜI GIAN các lần chạy của một việc,
                                   đọc từ FILE VẾT <data>/traces.jsonl (cải
                                   tiến 29): mỗi lần chạy là một vết gồm
@@ -864,9 +878,12 @@ async function cmdServe(
 /**
  * Lệnh `memory` — mặt CLI của KHO BỘ NHỚ DỰ ÁN (cải tiến 28), đi
  * qua nhân (ui không chạm thẳng kho): `list` in toàn bộ kho theo
- * thứ tự ghi, `add` thêm một mục với nguồn "cli" (nhân áp đúng
- * các trần ghi như với đề xuất của agent, nhưng vượt trần là LỖI
- * in rõ thay vì bỏ qua lặng lẽ), `search` lọc theo một từ khoá.
+ * thứ tự ghi kèm ĐỊNH DANH của từng mục (cải tiến 32), `add`
+ * thêm một mục với nguồn "cli" (nhân áp đúng các trần ghi như
+ * với đề xuất của agent, nhưng vượt trần là LỖI in rõ thay vì
+ * bỏ qua lặng lẽ), `search` lọc theo một từ khoá, `remove` xoá
+ * một mục theo định danh (nhân ghi nhật ký memory.removed; id
+ * không tồn tại là lỗi rõ ràng, kho không đổi).
  * Lỗi của nhân (kho chưa lắp, vượt trần...) in nguyên văn, mã 1.
  */
 async function cmdMemory(
@@ -875,10 +892,10 @@ async function cmdMemory(
   out: (text: string) => void,
 ): Promise<number> {
   const [sub, ...rest] = args;
-  const printEntries = (entries: { topic: string; content: string; source: string; at: string }[]) => {
+  const printEntries = (entries: MemoryEntry[]) => {
     for (const entry of entries) {
       out(
-        `- [${entry.topic}] (nguồn: ${entry.source}, lúc ${entry.at})\n  ${entry.content}\n`,
+        `- [${entry.topic}] (id: ${memoryEntryId(entry)}, nguồn: ${entry.source}, lúc ${entry.at})\n  ${entry.content}\n`,
       );
     }
   };
@@ -926,8 +943,22 @@ async function cmdMemory(
       printEntries(entries);
       return 0;
     }
+    if (sub === "remove") {
+      const id = rest[0];
+      if (!id) {
+        out(
+          'Thiếu tham số: cần <id>. Cách dùng: ai-os memory remove "<id>" (id xem ở lệnh memory list).\n',
+        );
+        return 1;
+      }
+      const removed = await deps.kernel.removeMemory(id);
+      out(
+        `Đã xoá mục nhớ "${removed.topic}" (id: ${memoryEntryId(removed)}) khỏi kho bộ nhớ dự án.\n`,
+      );
+      return 0;
+    }
     out(
-      `Không rõ lệnh con của memory: ${sub ?? "(trống)"} (chỉ có list | add | search). Xem "ai-os help".\n`,
+      `Không rõ lệnh con của memory: ${sub ?? "(trống)"} (chỉ có list | add | search | remove). Xem "ai-os help".\n`,
     );
     return 1;
   } catch (err) {

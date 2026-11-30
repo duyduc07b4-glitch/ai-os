@@ -22,6 +22,7 @@ import type {
   WorkerRunner,
   WorktreeApplier,
 } from "../domain/ports.js";
+import { memoryEntryId } from "../domain/memory.js";
 import { defaultPolicyConfig, type PolicyConfig } from "../domain/policy.js";
 import { runCli, type CliDeps } from "./cli.js";
 
@@ -821,6 +822,16 @@ describe("CLI — lệnh memory: kho bộ nhớ dự án (cải tiến 28)", () 
     async append(entry: MemoryEntry): Promise<void> {
       this.entries.push(entry);
     }
+    async remove(id: string): Promise<MemoryEntry | null> {
+      const index = this.entries.findIndex(
+        (entry) => memoryEntryId(entry) === id,
+      );
+      if (index < 0) {
+        return null;
+      }
+      const [removed] = this.entries.splice(index, 1);
+      return removed ?? null;
+    }
   }
 
   function makeMemoryDeps() {
@@ -927,6 +938,68 @@ describe("CLI — lệnh memory: kho bộ nhớ dự án (cải tiến 28)", () 
     expect(out.text()).toContain("Không thêm được mục nhớ");
     expect(out.text()).toContain("1000");
     expect(memoryStore.entries).toHaveLength(0);
+  });
+
+  it("(32) list hiện ĐỊNH DANH (id) của từng mục; remove theo id đó → mã 0, mục biến khỏi kho + sự kiện memory.removed", async () => {
+    const { deps, memoryStore, journal } = makeMemoryDeps();
+    await runCli(
+      ["memory", "add", "deploy demo-app", "Luôn kiểm chứng trước khi phát hành."],
+      deps,
+      collect().out,
+    );
+    await runCli(
+      ["memory", "add", "staging", "Staging ở https://staging.example.invalid"],
+      deps,
+      collect().out,
+    );
+    expect(memoryStore.entries).toHaveLength(2);
+    const first = memoryStore.entries[0] as MemoryEntry;
+    const firstId = memoryEntryId(first);
+
+    const listOut = collect();
+    expect(await runCli(["memory", "list"], deps, listOut.out)).toBe(0);
+    expect(listOut.text()).toContain(`id: ${firstId}`);
+    expect(listOut.text()).toContain(
+      `id: ${memoryEntryId(memoryStore.entries[1] as MemoryEntry)}`,
+    );
+
+    const removeOut = collect();
+    const removeCode = await runCli(
+      ["memory", "remove", firstId],
+      deps,
+      removeOut.out,
+    );
+    expect(removeCode).toBe(0);
+    expect(removeOut.text()).toContain("Đã xoá mục nhớ");
+    expect(removeOut.text()).toContain("deploy demo-app");
+    expect(memoryStore.entries).toHaveLength(1);
+    expect(memoryStore.entries[0]?.topic).toBe("staging");
+    expect(journal.entries.map((e) => e.event)).toContain("memory.removed");
+  });
+
+  it("(32) remove id không tồn tại → mã 1 kèm lý do, kho không đổi; remove thiếu id → mã 1 thiếu tham số", async () => {
+    const { deps, memoryStore } = makeMemoryDeps();
+    await runCli(
+      ["memory", "add", "deploy demo-app", "Luôn kiểm chứng trước khi phát hành."],
+      deps,
+      collect().out,
+    );
+    const before = [...memoryStore.entries];
+
+    const missOut = collect();
+    const missCode = await runCli(
+      ["memory", "remove", "0000000000000000"],
+      deps,
+      missOut.out,
+    );
+    expect(missCode).toBe(1);
+    expect(missOut.text()).toContain("không có mục nào mang id");
+    expect(memoryStore.entries).toEqual(before);
+
+    const shortOut = collect();
+    expect(await runCli(["memory", "remove"], deps, shortOut.out)).toBe(1);
+    expect(shortOut.text()).toContain("Thiếu tham số");
+    expect(memoryStore.entries).toEqual(before);
   });
 });
 
