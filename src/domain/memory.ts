@@ -41,11 +41,38 @@ export const MEMORY_MAX_WRITES_PER_RUN = 5;
  * Trần TỔNG dung lượng kho (ký tự — tổng độ dài chủ đề + nội dung
  * của mọi mục): kho đầy thì mục mới bị bỏ qua. Kho là bộ nhớ làm
  * việc, không phải kho lưu trữ vô hạn; 200.000 ký tự ≈ 200 mục ở
- * trần nội dung — đủ cho một dự án, và lệnh `memory list` cho chủ
- * thấy toàn bộ để tự dọn bằng cách... hiện chưa có lệnh xoá: mục
- * sai thì ghi mục đính chính (kho chỉ-ghi-thêm như nhật ký).
+ * trần nội dung — đủ cho một dự án. Chủ dọn kho bằng lệnh
+ * `memory remove <id>` (cải tiến 32): việc GHI vẫn chỉ-ghi-thêm,
+ * còn xoá là hành động tường minh của chủ qua CLI, có ghi nhật
+ * ký memory.removed để truy vết.
  */
 export const MEMORY_STORE_MAX_CHARS = 200_000;
+
+/**
+ * ĐỊNH DANH ỔN ĐỊNH của một mục nhớ (cải tiến 32): 16 ký tự hex
+ * thường, suy THUẦN từ bốn trường của mục (at + source + topic +
+ * content) bằng FNV-1a 64-bit — cùng họ bộ sinh id với vết/span
+ * của tracing (domain/tracing.ts), nhưng cài riêng ở đây để hai
+ * module domain không lệ thuộc nhau. Id KHÔNG được lưu trong
+ * file kho: nó là hàm của chính mục, nên mục ghi từ bản #28
+ * (chưa từng có khái niệm id) tự có id ngay khi đọc, định dạng
+ * entries.jsonl không đổi một byte, và id của một mục không đổi
+ * khi các mục KHÁC bị xoá hay kho được ghi lại. Hai mục trùng
+ * hệt cả bốn trường vốn đã bị trần "duplicate" của
+ * planMemoryWrites từ chối khi ghi, nên trong kho thực tế mỗi
+ * id chỉ đúng một mục. Đây là định danh để CHỈ ĐỊCH DANH (lệnh
+ * `memory list` hiện kèm, `memory remove` nhận), không phải
+ * băm mật mã và không phải bí mật.
+ */
+export function memoryEntryId(entry: MemoryEntry): string {
+  const seed = `${entry.at}\n${entry.source}\n${entry.topic}\n${entry.content}`;
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= BigInt(seed.charCodeAt(i));
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
 
 /**
  * Trần ký tự nội dung MỖI mục khi tiêm vào prompt (mục dài hơn bị

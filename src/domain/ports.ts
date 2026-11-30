@@ -121,18 +121,31 @@ export interface MemoryEntry {
  * quan được nhân tiêm vào prompt lúc bắt đầu chạy, và (b) ĐỀ XUẤT
  * mục mới bằng dòng đánh dấu `AIOS-MEMORY:` trong đầu ra, nhân
  * trích xuất + áp trần + ghi thay. Nhờ vậy kho không thể bị một
- * lần chạy hỏng ghi đè hay phá định dạng. Chỉ-ghi-thêm như nhật
- * ký (không sửa, không xoá mục đã ghi — mục sai thì ghi mục mới
- * đính chính), nhưng KHÔNG mang chuỗi băm: đây là kho làm việc,
- * không phải sổ kiểm toán; việc ghi/bỏ mục nào đều đã được ghi
- * vào nhật ký có chuỗi băm (sự kiện job.memory.* / memory.added)
- * nên truy vết được từ sổ đó.
+ * lần chạy hỏng ghi đè hay phá định dạng. Việc GHI là chỉ-ghi-
+ * thêm như nhật ký (không sửa mục đã ghi); riêng việc XOÁ là
+ * hành động tường minh của CHỦ qua lệnh `memory remove`
+ * (cải tiến 32) — nhân uỷ quyền xuống cổng remove() dưới đây và
+ * ghi sự kiện memory.removed vào nhật ký. Kho KHÔNG mang chuỗi
+ * băm: đây là kho làm việc, không phải sổ kiểm toán; việc ghi/
+ * bỏ/xoá mục nào đều đã được ghi vào nhật ký có chuỗi băm (sự
+ * kiện job.memory.* / memory.added / memory.removed) nên truy
+ * vết được từ sổ đó.
  */
 export interface MemoryStore {
   /** Mọi mục nhớ theo thứ tự ghi (cũ → mới). Kho chưa có mục nào thì mảng rỗng. */
   list(): Promise<MemoryEntry[]>;
   /** Ghi thêm một mục vào cuối kho. */
   append(entry: MemoryEntry): Promise<void>;
+  /**
+   * Xoá (các) mục mang ĐỊNH DANH cho trước (memoryEntryId ở
+   * domain/memory.ts) khỏi kho và trả về mục đã xoá đầu tiên;
+   * không mục nào mang định danh đó thì trả null và kho không
+   * đổi. Trên thực tế mỗi định danh chỉ ứng với tối đa một mục
+   * (mục trùng hệt bị từ chối ngay khi ghi). Cổng này chỉ phục
+   * vụ lệnh `memory remove` của chủ qua nhân — việc agent không
+   * bao giờ chạm tới nó.
+   */
+  remove(id: string): Promise<MemoryEntry | null>;
   /**
    * Cảnh báo của lần đọc gần nhất (tuỳ chọn — như cổng Journal):
    * khác null khi lần đọc vừa rồi gặp DÒNG CUỐI BỊ CỤT do ghi dở

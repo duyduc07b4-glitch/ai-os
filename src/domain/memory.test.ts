@@ -11,6 +11,7 @@ import {
   MEMORY_TOPIC_MAX_CHARS,
   buildMemoryContext,
   extractMemoryWrites,
+  memoryEntryId,
   planMemoryWrites,
   scoreMemoryEntry,
   tokenizeForMatch,
@@ -322,5 +323,44 @@ describe("memory — planMemoryWrites (các trần ghi)", () => {
     );
     expect(plan.toWrite).toEqual([]);
     expect(plan.skipped[0]?.reason).toBe("store-full");
+  });
+});
+
+describe("memory — memoryEntryId (định danh ổn định, cải tiến 32)", () => {
+  it("cùng một mục luôn cho cùng một id; dạng 16 ký tự hex thường", () => {
+    const e = entry({ topic: "deploy", content: "nội dung giả" });
+    expect(memoryEntryId(e)).toMatch(/^[0-9a-f]{16}$/);
+    expect(memoryEntryId({ ...e })).toBe(memoryEntryId(e));
+    expect(memoryEntryId(e)).toBe(memoryEntryId(e));
+  });
+
+  it("đổi BẤT KỲ trường nào trong bốn trường (at/source/topic/content) cũng đổi id, và các biến thể phân biệt nhau", () => {
+    const base = entry({});
+    const variants = [
+      entry({ topic: "chủ đề khác" }),
+      entry({ content: "nội dung khác" }),
+      entry({ source: "nguồn khác" }),
+      entry({ at: "2026-11-29T01:00:00.000Z" }),
+    ];
+    for (const variant of variants) {
+      expect(memoryEntryId(variant)).not.toBe(memoryEntryId(base));
+    }
+    expect(new Set(variants.map(memoryEntryId)).size).toBe(variants.length);
+  });
+
+  it("id của mục còn lại KHÔNG đổi khi mục khác bị xoá khỏi kho (id không lệ thuộc vị trí)", () => {
+    const a = entry({ topic: "mục một" });
+    const b = entry({
+      topic: "mục hai",
+      content: "nội dung hai",
+      at: "2026-11-29T02:00:00.000Z",
+    });
+    const idBBefore = memoryEntryId(b);
+    // Mô phỏng xoá: lọc bỏ a khỏi mảng kho — id của b phải nguyên vẹn.
+    const remaining = [a, b].filter(
+      (candidate) => memoryEntryId(candidate) !== memoryEntryId(a),
+    );
+    expect(remaining).toEqual([b]);
+    expect(memoryEntryId(remaining[0] as MemoryEntry)).toBe(idBBefore);
   });
 });

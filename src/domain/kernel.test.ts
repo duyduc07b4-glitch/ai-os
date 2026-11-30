@@ -17,6 +17,7 @@ import type {
   WorkerRunInput,
   WorkerRunner,
 } from "./ports.js";
+import { memoryEntryId } from "./memory.js";
 import { defaultPolicyConfig, type PolicyConfig } from "./policy.js";
 
 /**
@@ -2552,6 +2553,16 @@ describe("Kernel — bộ nhớ dài hạn cho việc agent (cải tiến 28)", 
     async append(entry: MemoryEntry): Promise<void> {
       this.entries.push(entry);
     }
+    async remove(id: string): Promise<MemoryEntry | null> {
+      const index = this.entries.findIndex(
+        (entry) => memoryEntryId(entry) === id,
+      );
+      if (index < 0) {
+        return null;
+      }
+      const [removed] = this.entries.splice(index, 1);
+      return removed ?? null;
+    }
   }
 
   /** Worker agent giả: ghi lại prompt đã nhận, trả đầu ra cố định do test đặt. */
@@ -2814,6 +2825,146 @@ describe("Kernel — bộ nhớ dài hạn cho việc agent (cải tiến 28)", 
     ).rejects.toThrow("trùng hệt");
     expect(await kernel.searchMemory("KIỂM CHỨNG")).toEqual([entry]);
     expect(await kernel.searchMemory("không-tồn-tại")).toEqual([]);
+  });
+});
+
+describe("Kernel — xoá mục nhớ theo định danh (cải tiến 32)", () => {
+  /** Kho nhớ giả — bản sao tối thiểu của bản trong describe cải tiến 28. */
+  class MemMemoryStore32 implements MemoryStore {
+    entries: MemoryEntry[] = [];
+    async list(): Promise<MemoryEntry[]> {
+      return [...this.entries];
+    }
+    async append(entry: MemoryEntry): Promise<void> {
+      this.entries.push(entry);
+    }
+    async remove(id: string): Promise<MemoryEntry | null> {
+      const index = this.entries.findIndex(
+        (entry) => memoryEntryId(entry) === id,
+      );
+      if (index < 0) {
+        return null;
+      }
+      const [removed] = this.entries.splice(index, 1);
+      return removed ?? null;
+    }
+  }
+
+  /** Worker agent giả: ghi lại prompt đã nhận. */
+  class RecordingAgentWorker implements WorkerRunner {
+    readonly receivedPrompts: string[] = [];
+    async run(job: Job): Promise<WorkerResult> {
+      this.receivedPrompts.push(job.commandLine);
+      return { ok: true, exitCode: 0, output: "agent: xong." };
+    }
+  }
+
+  function makeKernel32(
+    config: PolicyConfig,
+    workers: Partial<Record<JobKind, WorkerRunner>>,
+    memoryStore?: MemMemoryStore32,
+  ) {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    const stop = new MemStop();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers,
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config,
+      ...(memoryStore ? { memoryStore } : {}),
+    });
+    return { kernel, journal };
+  }
+
+  const entryDeploy: MemoryEntry = {
+    topic: "deploy demo-app",
+    content: "Deploy demo-app phải chạy kiểm chứng trước khi phát hành.",
+    source: "job-cu-1",
+    at: "2026-11-29T01:00:00.000Z",
+  };
+  const entryWeather: MemoryEntry = {
+    topic: "thời tiết Okinawa",
+    content: "Mùa mưa kéo dài tới giữa tháng bảy, trời rất ẩm.",
+    source: "job-cu-2",
+    at: "2026-11-29T02:00:00.000Z",
+  };
+
+  it("(a)+(c) removeMemory: xoá đúng mục theo id, mục khác nguyên vẹn, sự kiện memory.removed kèm id + chủ đề vào nhật ký", async () => {
+    const memoryStore = new MemMemoryStore32();
+    memoryStore.entries.push(entryDeploy, entryWeather);
+    // Công tắc agentMemory TẮT (config mặc định): đường xoá của chủ vẫn chạy.
+    const { kernel, journal } = makeKernel32(
+      defaultPolicyConfig,
+      {},
+      memoryStore,
+    );
+    const id = memoryEntryId(entryDeploy);
+    const removed = await kernel.removeMemory(id);
+    expect(removed).toEqual(entryDeploy);
+    expect(await kernel.listMemory()).toEqual([entryWeather]);
+    expect(memoryStore.entries).toEqual([entryWeather]);
+
+    const events = journal.entries.filter((e) => e.event === "memory.removed");
+    expect(events).toHaveLength(1);
+    expect(events[0]?.jobId).toBeNull();
+    expect(events[0]?.message).toContain(id);
+    expect(events[0]?.message).toContain("deploy demo-app");
+    expect(events[0]?.message).toContain("phải chạy kiểm chứng");
+  });
+
+  it("(d) removeMemory với id không tồn tại → ném lỗi rõ ràng, kho không đổi, không có sự kiện memory.removed", async () => {
+    const memoryStore = new MemMemoryStore32();
+    memoryStore.entries.push(entryDeploy);
+    const { kernel, journal } = makeKernel32(
+      defaultPolicyConfig,
+      {},
+      memoryStore,
+    );
+    await expect(kernel.removeMemory("0000000000000000")).rejects.toThrow(
+      "không có mục nào mang id",
+    );
+    await expect(kernel.removeMemory("   ")).rejects.toThrow("thiếu định danh");
+    expect(memoryStore.entries).toEqual([entryDeploy]);
+    expect(
+      journal.entries.filter((e) => e.event === "memory.removed"),
+    ).toHaveLength(0);
+  });
+
+  it("(b) mục đã xoá KHÔNG còn được tiêm vào prompt của việc agent nữa", async () => {
+    const memoryStore = new MemMemoryStore32();
+    memoryStore.entries.push(entryDeploy, entryWeather);
+    const agentWorker = new RecordingAgentWorker();
+    const memoryOn: PolicyConfig = {
+      ...defaultPolicyConfig,
+      agentMemory: true,
+    };
+    const { kernel, journal } = makeKernel32(
+      memoryOn,
+      { agent: agentWorker },
+      memoryStore,
+    );
+    await kernel.removeMemory(memoryEntryId(entryDeploy));
+    const job = await kernel.enqueue({
+      title: "Deploy bản mới",
+      kind: "agent",
+      commandLine: "Deploy demo-app lên staging giúp tôi",
+    });
+    await kernel.runHeartbeat(1);
+    expect(agentWorker.receivedPrompts).toHaveLength(1);
+    const received = agentWorker.receivedPrompts[0] ?? "";
+    expect(received).not.toContain("phải chạy kiểm chứng trước khi phát hành");
+    expect(
+      journal.entries.filter((e) => e.event === "job.memory.injected"),
+    ).toHaveLength(0);
+    const after = (await kernel.listJobs()).find((j) => j.id === job.id);
+    expect(after?.status).toBe("done");
   });
 });
 
@@ -3100,6 +3251,16 @@ describe("Kernel — trần tiêm lấy từ cấu hình (cải tiến 31)", () 
     }
     async append(entry: MemoryEntry): Promise<void> {
       this.entries.push(entry);
+    }
+    async remove(id: string): Promise<MemoryEntry | null> {
+      const index = this.entries.findIndex(
+        (entry) => memoryEntryId(entry) === id,
+      );
+      if (index < 0) {
+        return null;
+      }
+      const [removed] = this.entries.splice(index, 1);
+      return removed ?? null;
     }
   }
 

@@ -765,6 +765,55 @@ export class Kernel {
   }
 
   /**
+   * Chủ XOÁ một mục nhớ khỏi kho (lệnh CLI `memory remove`,
+   * cải tiến 32): chỉ đích danh bằng ĐỊNH DANH ổn định của mục
+   * (memoryEntryId ở domain/memory.ts — `memory list` hiện kèm
+   * để chủ lấy). Khác hẳn đường ghi của agent (chỉ-ghi-thêm,
+   * lỗi là bỏ qua lặng lẽ): đây là hành động tường minh của chủ
+   * nên id không tồn tại là LỖI ném ra rõ ràng và kho không đổi.
+   * Xoá thành công được ghi vào nhật ký bằng sự kiện
+   * memory.removed kèm id + chủ đề + đoạn đầu nội dung (cắt ở
+   * 80 ký tự — nhật ký là sổ truy vết, không phải bản sao của
+   * kho) + nguồn gốc của mục, để việc xoá truy được từ sổ có
+   * chuỗi băm dù file kho không còn mục đó nữa. Như addMemory,
+   * đường xoá của chủ KHÔNG lệ thuộc công tắc agentMemory.
+   */
+  async removeMemory(id: string): Promise<MemoryEntry> {
+    return this.withDataLock(() => this.removeMemoryLocked(id));
+  }
+
+  private async removeMemoryLocked(id: string): Promise<MemoryEntry> {
+    const store = this.deps.memoryStore;
+    if (!store) {
+      throw new Error(
+        "Kho bộ nhớ dự án chưa được lắp ở điểm lắp ráp — lệnh memory không khả dụng trong cấu hình chạy này.",
+      );
+    }
+    const cleanId = id.trim().toLowerCase();
+    if (cleanId === "") {
+      throw new Error(
+        'Không xoá được mục nhớ: thiếu định danh (id). Xem "ai-os memory list" để lấy id của mục cần xoá.',
+      );
+    }
+    const removed = await store.remove(cleanId);
+    if (!removed) {
+      throw new Error(
+        `Không xoá được mục nhớ: không có mục nào mang id "${cleanId}" trong kho. Xem "ai-os memory list" để lấy id đúng.`,
+      );
+    }
+    const preview =
+      removed.content.length > 80
+        ? `${removed.content.slice(0, 80)}…`
+        : removed.content;
+    await this.log(
+      "memory.removed",
+      null,
+      `Chủ xoá mục nhớ khỏi kho bộ nhớ dự án: id ${cleanId}, chủ đề "${removed.topic}", nội dung bắt đầu "${preview}" (nguồn gốc: ${removed.source}, ghi lúc ${removed.at}).`,
+    );
+    return removed;
+  }
+
+  /**
    * Toàn bộ FILE VẾT theo thứ tự ghi (lần chạy cũ → mới) — phục
    * vụ lệnh CLI `trace` và mục token của lệnh `stats` (cải tiến
    * 29). Kho chưa được lắp ở điểm lắp ráp thì ném lỗi rõ ràng
