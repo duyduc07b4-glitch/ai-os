@@ -658,13 +658,16 @@ npm run check   # lint + typecheck + dependency rules + 658 tests
 
 ## Status
 
-v0.5.0 — fifth release (2026-11-30). New in v0.5.0: a remove
+v0.6.0 — sixth release (2026-11-30). New in v0.6.0:
+verification duration on the web dashboard (41), batched
+OTLP trace export (42), and the project-memory write caps
+moved into config (44) — each written up in the Newest
+paragraphs below. New in v0.5.0: a remove
 command for project memory (32), the trace timeline
 (waterfall) on the dashboard (33), verification duration in
 the effort ledger (34), selective per-file worktree merge
 (35), a `--version` flag for the CLI (36), and OTLP trace
-export over HTTP (38) — each written up in the Newest
-paragraphs below. New in v0.4.0: a third sandbox backend
+export over HTTP (38). New in v0.4.0: a third sandbox backend
 (local microVMs, improvement 23), the embedded tok-forge
 output filter (24) with dependency-context injection (25),
 a key-hiding proxy for agent jobs (26), a per-job

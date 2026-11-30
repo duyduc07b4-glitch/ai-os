@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.6.0] — 2026-11-30
+
+### Added
+
 - **Improvement 41: verification duration on the web dashboard.**
   Improvement 34 recorded each run's verification-step duration
   in the effort ledger and showed it in the `stats` command, but
