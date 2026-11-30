@@ -864,7 +864,7 @@ describe("Bảng điều khiển — cột Thời lượng (sổ công sức)", 
   });
 });
 
-describe("Bảng điều khiển — thời lượng kiểm chứng ở cột Thời lượng (cải tiến 41)", () => {
+describe("Bảng điều khiển — thời lượng kiểm chứng ở cột Thời lượng (cải tiến 41, mở rộng 45)", () => {
   const durJob = createJob({
     id: "job-ver-1",
     title: "Việc có kiểm chứng",
@@ -904,7 +904,7 @@ describe("Bảng điều khiển — thời lượng kiểm chứng ở cột Th
     );
   });
 
-  it("durationLabel: không có mục kiểm chứng (hoặc tổng không đo được) thì nhãn giữ nguyên như trước", () => {
+  it("durationLabel: không có mục kiểm chứng thì nhãn giữ nguyên như trước", () => {
     const plain = "gần nhất 1.5s · tổng 4s (3 lần chạy)";
     expect(durationLabel(durJob, durSummary)).toBe(plain);
     expect(durationLabel(durJob, durSummary, {})).toBe(plain);
@@ -917,9 +917,9 @@ describe("Bảng điều khiển — thời lượng kiểm chứng ở cột Th
         },
       }),
     ).toBe(plain);
-    // Mục có mặt nhưng tổng là null (không lần nào đo được): không
-    // hiện số giả — buildStatusReport vốn không tạo mục như vậy,
-    // đây là khoá phòng thủ ở chính hàm nhãn.
+  });
+
+  it("durationLabel: kiểm chứng có chạy nhưng chưa lần nào đo được thì hiện đoạn phân biệt, không hiện tổng (cải tiến 45)", () => {
     expect(
       durationLabel(durJob, durSummary, {
         "job-ver-1": {
@@ -928,10 +928,37 @@ describe("Bảng điều khiển — thời lượng kiểm chứng ở cột Th
           totalVerifyDurationMs: null,
         },
       }),
-    ).toBe(plain);
+    ).toBe(
+      "gần nhất 1.5s · tổng 4s (3 lần chạy) · kiểm chứng: 1 lần (chưa đo được thời lượng)",
+    );
+    // Nhiều lần chạy, vẫn không lần nào đo được: số lần là số
+    // lần kiểm chứng ĐÃ CHẠY, không phải số lần đo được.
+    expect(
+      durationLabel(durJob, durSummary, {
+        "job-ver-1": {
+          verifiedRuns: 3,
+          measuredVerifiedRuns: 0,
+          totalVerifyDurationMs: null,
+        },
+      }),
+    ).toBe(
+      "gần nhất 1.5s · tổng 4s (3 lần chạy) · kiểm chứng: 3 lần (chưa đo được thời lượng)",
+    );
+    // Mục phòng thủ bất nhất (0 lần chạy mà có trong bản đồ):
+    // không hiện đoạn nào — buildStatusReport vốn không tạo mục
+    // như vậy, đây là khoá phòng thủ ở chính hàm nhãn.
+    expect(
+      durationLabel(durJob, durSummary, {
+        "job-ver-1": {
+          verifiedRuns: 0,
+          measuredVerifiedRuns: 0,
+          totalVerifyDurationMs: null,
+        },
+      }),
+    ).toBe("gần nhất 1.5s · tổng 4s (3 lần chạy)");
   });
 
-  it("buildStatusReport: bản đồ verifications chỉ chứa việc có tổng kiểm chứng đo được", () => {
+  it("buildStatusReport: bản đồ verifications chứa mọi việc có kiểm chứng đã chạy, kể cả chưa đo được (cải tiến 45)", () => {
     const jobs = [
       durJob,
       createJob({
@@ -990,6 +1017,15 @@ describe("Bảng điều khiển — thời lượng kiểm chứng ở cột Th
         measuredVerifiedRuns: 2,
         totalVerifyDurationMs: 500,
       },
+      // Kiểm chứng có chạy 1 lần nhưng không đo được: VẪN có
+      // mục (cải tiến 45) với measuredVerifiedRuns = 0 và tổng
+      // null — việc "job-ver-3" chưa từng kiểm chứng mới là
+      // việc vắng mặt khỏi bản đồ.
+      "job-ver-2": {
+        verifiedRuns: 1,
+        measuredVerifiedRuns: 0,
+        totalVerifyDurationMs: null,
+      },
     });
     // Không truyền sổ công sức: trường verifications vắng hẳn như
     // durations/injections.
@@ -1047,6 +1083,70 @@ describe("Bảng điều khiển — thời lượng kiểm chứng ở cột Th
     );
     expect(pageA).toBe(pageB);
     expect(pageA).not.toContain("kiểm chứng: tổng");
+    expect(pageA).not.toContain("chưa đo được thời lượng");
+  });
+
+  it("trang: việc kiểm chứng có chạy nhưng chưa đo được hiện đoạn phân biệt; việc chưa từng kiểm chứng thì không (cải tiến 45)", () => {
+    const jobs = [
+      durJob,
+      createJob({
+        id: "job-ver-9",
+        title: "Việc chưa từng kiểm chứng",
+        kind: "shell",
+        commandLine: "echo z",
+        cost: 1,
+        createdAt: "2026-11-28T00:00:00.000Z",
+      }),
+    ];
+    const entry = (
+      jobId: string,
+      verifyDurationMs?: number | null,
+    ): JournalEntry => ({
+      at: "2026-11-28T01:00:00.000Z",
+      event: "job.done",
+      jobId,
+      message: "fake: hoàn thành.",
+      metrics: {
+        durationMs: 1000,
+        exitCode: 0,
+        signal: null,
+        cpuMs: null,
+        peakMemoryBytes: null,
+        ...(verifyDurationMs !== undefined ? { verifyDurationMs } : {}),
+      },
+    });
+    const runStats = computeRunStats(
+      [entry("job-ver-1", null), entry("job-ver-9")],
+      jobs,
+    );
+    const report = buildStatusReport(
+      jobs,
+      [],
+      false,
+      defaultPolicyConfig,
+      runStats,
+    );
+    expect(report.verifications).toEqual({
+      "job-ver-1": {
+        verifiedRuns: 1,
+        measuredVerifiedRuns: 0,
+        totalVerifyDurationMs: null,
+      },
+    });
+    const chain = {
+      ok: true,
+      total: 0,
+      protectedCount: 0,
+      unprotectedCount: 0,
+      brokenAt: null,
+      reason: null,
+    };
+    const page = renderDashboardPage(report, chain, "2026-11-30T03:00:00.000Z");
+    // Đoạn phân biệt hiện đúng 1 lần (chỉ hàng của việc đã kiểm
+    // chứng), và không có tổng thời lượng nào bị bịa ra.
+    expect(page.split("chưa đo được thời lượng").length - 1).toBe(1);
+    expect(page).toContain("kiểm chứng: 1 lần (chưa đo được thời lượng)");
+    expect(page).not.toContain("kiểm chứng: tổng");
   });
 
   it("đầu-cuối: việc chạy qua nhân có lệnh kiểm chứng hiện đoạn kiểm chứng trên trang; việc thường thì không", async () => {

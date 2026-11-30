@@ -212,16 +212,20 @@ export function scheduleLabel(job: Job): string {
  * kê) thì lùi về hiệu finishedAt − startedAt của lần chạy đang ghi
  * trên hồ sơ việc; việc chưa chạy xong lần nào thì "—".
  *
- * Tham số `verifications` (cải tiến 41): bản đồ thời lượng KIỂM
- * CHỨNG theo việc (StatusReport.verifications, số liệu của cải
- * tiến 34). Việc có mục trong bản đồ — tức có ít nhất một lần
- * kiểm chứng ĐO ĐƯỢC — thì nhãn nối thêm đoạn " · kiểm chứng:
- * tổng <z> (M lần đo được)", trong đó tổng chỉ cộng các lần đo
- * được và M là đúng số lần đó. Việc không có mục (chưa từng kiểm
- * chứng, hoặc kiểm chứng có chạy mà không đo được) giữ nguyên
- * nhãn như trước — không hiện số giả cho bước không đo được.
- * Bản đồ chỉ có ý nghĩa trên nhánh "có sổ" (mọi khoá của nó đều
- * là khoá của `durations`, xem buildStatusReport).
+ * Tham số `verifications` (cải tiến 41, mở rộng ở cải tiến 45):
+ * bản đồ thời lượng KIỂM CHỨNG theo việc
+ * (StatusReport.verifications, số liệu của cải tiến 34). Việc
+ * có mục trong bản đồ — tức bước kiểm chứng đã chạy ít nhất
+ * một lần — thì nhãn nối thêm đoạn kiểm chứng theo đúng tình
+ * trạng đo: có ít nhất một lần ĐO ĐƯỢC thì " · kiểm chứng:
+ * tổng <z> (M lần đo được)", trong đó tổng chỉ cộng các lần
+ * đo được và M là đúng số lần đó; chưa lần nào đo được thì
+ * " · kiểm chứng: N lần (chưa đo được thời lượng)" với N là
+ * số lần kiểm chứng đã chạy — phân biệt rõ với việc chưa từng
+ * kiểm chứng (không có mục, giữ nguyên nhãn như trước) mà vẫn
+ * không hiện số giả cho bước không đo được. Bản đồ chỉ có ý
+ * nghĩa trên nhánh "có sổ" (mọi khoá của nó đều là khoá của
+ * `durations`, xem buildStatusReport).
  */
 export function durationLabel(
   job: Job,
@@ -238,6 +242,15 @@ export function durationLabel(
       label +=
         ` · kiểm chứng: tổng ${formatDurationMs(verify.totalVerifyDurationMs)}` +
         ` (${verify.measuredVerifiedRuns} lần đo được)`;
+    } else if (
+      verify !== undefined &&
+      verify.verifiedRuns > 0 &&
+      verify.measuredVerifiedRuns === 0
+    ) {
+      // Kiểm chứng có chạy nhưng chưa lần nào đo được (cải tiến
+      // 45): hiện số lần kèm ghi chú, KHÔNG hiện tổng — tránh
+      // đọc nhầm thành "đã kiểm chứng 0ms".
+      label += ` · kiểm chứng: ${verify.verifiedRuns} lần (chưa đo được thời lượng)`;
     }
     return label;
   }
