@@ -125,8 +125,12 @@ interface ZonedParts {
   second: number;
 }
 
-/** Mốc UTC này đang là ngày/giờ nào trên đồng hồ của `timeZone`. */
-function zonedParts(utcMs: number, timeZone: string): ZonedParts {
+/**
+ * Mốc UTC này đang là ngày/giờ nào trên đồng hồ của `timeZone`.
+ * Xuất ra cho domain/cron.ts dùng chung — bộ tính lịch cron cũng quét
+ * theo ngày/giờ ĐỊA PHƯƠNG như các lịch tường ở đây.
+ */
+export function zonedParts(utcMs: number, timeZone: string): ZonedParts {
   const parts = formatterFor(timeZone).formatToParts(new Date(utcMs));
   const byType = new Map(parts.map((part) => [part.type, part.value]));
   return {
@@ -158,9 +162,10 @@ function zoneOffsetMs(utcMs: number, timeZone: string): number {
  * Mốc UTC tương ứng với một giờ treo tường (năm/tháng/ngày/giờ/phút,
  * giây = 0) trong `timeZone`. Ngày tháng truyền vào là ngày ĐỊA PHƯƠNG
  * (cho phép tràn — Date.UTC tự chuẩn hoá, ví dụ ngày 32 của tháng 12
- * thành ngày 1 của tháng 1 năm sau).
+ * thành ngày 1 của tháng 1 năm sau). Xuất ra cho domain/cron.ts dùng
+ * chung (mọi ứng viên giờ-phút của lịch cron đều dịch qua đây).
  */
-function wallTimeToUtcMs(
+export function wallTimeToUtcMs(
   year: number,
   month: number,
   day: number,
@@ -235,13 +240,20 @@ export function nextDailyOccurrence(
   return new Date(candidate).toISOString();
 }
 
-/** Thứ trong tuần (0 = Chủ nhật … 6 = Thứ bảy) của một ngày trên LỊCH — thuần lịch, không dính múi giờ. */
-function weekdayOfDate(year: number, month: number, day: number): number {
+/**
+ * Thứ trong tuần (0 = Chủ nhật … 6 = Thứ bảy) của một ngày trên LỊCH —
+ * thuần lịch, không dính múi giờ. Xuất ra cho domain/cron.ts dùng chung.
+ */
+export function weekdayOfDate(year: number, month: number, day: number): number {
   return new Date(Date.UTC(year, month - 1, day)).getUTCDay();
 }
 
-/** Cộng `deltaDays` ngày vào một ngày lịch (Date.UTC tự chuẩn hoá tràn tháng/năm). */
-function shiftDate(
+/**
+ * Cộng `deltaDays` ngày vào một ngày lịch (Date.UTC tự chuẩn hoá tràn
+ * tháng/năm). Xuất ra cho domain/cron.ts dùng chung (quét ngày địa
+ * phương khi tìm lần chạy kế tiếp).
+ */
+export function shiftDate(
   year: number,
   month: number,
   day: number,

@@ -1264,6 +1264,153 @@ describe("Kernel — lịch theo giờ tường (wall-clock: --at / --daily)", (
     expect(wallclockEvents[0]?.message).toContain("hằng tháng ngày 31 09:00");
   });
 
+  it("--cron: lần đầu là lần khớp kế tiếp; chưa tới thì hoãn; chạy xong xếp lịch sang lần khớp sau (cùng sự kiện wallclock)", async () => {
+    const clock = new MutableClock("2026-11-28T08:10:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    const job = await kernel.enqueue({
+      title: "Việc mỗi 30 phút",
+      kind: "mock",
+      commandLine: "date",
+      cronExpr: "*/30 * * * *",
+    });
+    expect(job.cronExpr).toBe("*/30 * * * *");
+    expect(job.dailyAt).toBeNull();
+    expect(job.nextRunAt).toBe("2026-11-28T08:30:00.000Z");
+    // Nhật ký nạp việc ghi rõ lịch cron + lần chạy đầu.
+    const enqueued = journal.entries.find((e) => e.event === "job.enqueued");
+    expect(enqueued?.message).toContain('lịch cron "*/30 * * * *"');
+    expect(enqueued?.message).toContain("2026-11-28T08:30:00.000Z");
+
+    // 08:10 chưa tới hẹn: hoãn, không lỗi.
+    const s1 = await kernel.runHeartbeat(1);
+    expect(s1[0]?.ran).toBe(0);
+    expect(s1[0]?.deferred).toBe(1);
+
+    // 08:30: chạy; xong thì quay lại queued với hẹn 09:00 (lần khớp
+    // sau tuyệt đối sau lúc hoàn thành), sự kiện wallclock chung.
+    clock.advanceMs(20 * 60_000);
+    const s2 = await kernel.runHeartbeat(1);
+    expect(s2[0]?.ran).toBe(1);
+    const current = (await kernel.listJobs())[0];
+    expect(current?.status).toBe("queued");
+    expect(current?.nextRunAt).toBe("2026-11-28T09:00:00.000Z");
+    const wallclockEvents = journal.entries.filter(
+      (e) => e.event === "job.rescheduled.wallclock",
+    );
+    expect(wallclockEvents).toHaveLength(1);
+    expect(wallclockEvents[0]?.jobId).toBe(job.id);
+    expect(wallclockEvents[0]?.message).toContain(
+      'lịch cron "*/30 * * * *"',
+    );
+    expect(wallclockEvents[0]?.message).toContain("2026-11-28T09:00:00.000Z");
+    expect(
+      journal.entries.filter((e) => e.event === "job.rescheduled"),
+    ).toHaveLength(0);
+  });
+
+  it("--cron theo múi giờ của tiến trình (Asia/Tokyo) và biểu thức được chuẩn hoá khi lưu", async () => {
+    // 00:30Z = 09:30 giờ Tokyo ngày 28/11: hẹn 10:00 Tokyo = 01:00Z.
+    const clock = new MutableClock("2026-11-28T00:30:00.000Z");
+    const { kernel } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "Asia/Tokyo",
+    );
+    const job = await kernel.enqueue({
+      title: "Việc 10 giờ Tokyo theo cron",
+      kind: "mock",
+      commandLine: "date",
+      cronExpr: "  0   10 * * * ",
+    });
+    expect(job.cronExpr).toBe("0 10 * * *");
+    expect(job.nextRunAt).toBe("2026-11-28T01:00:00.000Z");
+    clock.advanceMs(30 * 60_000);
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.ran).toBe(1);
+    expect((await kernel.listJobs())[0]?.nextRunAt).toBe(
+      "2026-11-29T01:00:00.000Z",
+    );
+  });
+
+  it("--cron failed hết lượt: dừng hẳn ở failed, ghi job.reschedule.skipped như các lịch tường khác", async () => {
+    // Nạp đúng phút khớp (08:30 với */30) để việc chạy ngay.
+    const clock = new MutableClock("2026-11-28T08:30:00.000Z");
+    const { kernel, journal } = makeKernel(
+      defaultPolicyConfig,
+      undefined,
+      noSleep,
+      clock,
+      "UTC",
+    );
+    await kernel.enqueue({
+      title: "Cron hay lỗi",
+      kind: "mock",
+      commandLine: "mock-fail",
+      cronExpr: "*/30 * * * *",
+      maxRetries: 0,
+    });
+    await kernel.runHeartbeat(1);
+    const job = (await kernel.listJobs())[0];
+    expect(job?.status).toBe("failed");
+    const events = journal.entries.map((e) => e.event);
+    expect(events).toContain("job.reschedule.skipped");
+    expect(events).not.toContain("job.rescheduled.wallclock");
+
+    // Tới phút khớp kế tiếp cũng không sống lại.
+    clock.advanceMs(30 * 60_000);
+    const s = await kernel.runHeartbeat(1);
+    expect(s[0]?.ran).toBe(0);
+    expect((await kernel.listJobs())[0]?.status).toBe("failed");
+  });
+
+  it("--cron sai hoặc xung đột bị từ chối ngay lúc tạo với lý do nêu rõ trường sai", async () => {
+    const { kernel } = makeKernel();
+    await expect(
+      kernel.enqueue({
+        title: "Phút ngoài khoảng",
+        kind: "mock",
+        commandLine: "date",
+        cronExpr: "61 * * * *",
+      }),
+    ).rejects.toThrow("trường phút (trường 1)");
+    await expect(
+      kernel.enqueue({
+        title: "Thừa trường giây",
+        kind: "mock",
+        commandLine: "date",
+        cronExpr: "0 0 9 * * *",
+      }),
+    ).rejects.toThrow("không có trường giây");
+    await expect(
+      kernel.enqueue({
+        title: "Trùng cron + daily",
+        kind: "mock",
+        commandLine: "date",
+        cronExpr: "0 9 * * *",
+        dailyAt: "09:00",
+      }),
+    ).rejects.toThrow("Xung đột lịch");
+    await expect(
+      kernel.enqueue({
+        title: "Trùng cron + every",
+        kind: "mock",
+        commandLine: "date",
+        cronExpr: "0 9 * * *",
+        everyMs: 60_000,
+      }),
+    ).rejects.toThrow("Xung đột lịch");
+    // Không lần nạp sai nào lọt vào hàng đợi.
+    expect(await kernel.listJobs()).toHaveLength(0);
+  });
+
   it("--weekly failed hết lượt: dừng hẳn ở failed, ghi job.reschedule.skipped như --daily", async () => {
     // Nạp đúng phút hẹn (Thứ bảy 09:00) để việc chạy ngay.
     const clock = new MutableClock("2026-11-28T09:00:00.000Z");

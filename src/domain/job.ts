@@ -2,6 +2,7 @@
 // tiến trình trong hệ điều hành thường. Mọi thay đổi trạng thái đều đi qua
 // hàm transition() để không trạng thái nào bị nhảy tắt trái luật.
 
+import { nextCronOccurrence, parseCronExpression } from "./cron.js";
 import {
   formatDailyTime,
   nextDailyOccurrence,
@@ -174,6 +175,16 @@ export interface Job {
    */
   monthlyAt: string | null;
   /**
+   * Biểu thức CRON 5 trường ĐÃ CHUẨN HOÁ của việc hẹn lặp theo cron —
+   * đặt qua CLI bằng --cron; null = việc không hẹn kiểu này. Ngữ
+   * nghĩa đầy đủ ở domain/cron.ts (gồm quy tắc OR kinh điển khi cả
+   * ngày-trong-tháng và ngày-trong-tuần cùng bị giới hạn). Chạy xong
+   * ("done"), nhân xếp lịch lại sang lần khớp kế tiếp của biểu thức
+   * (sự kiện job.rescheduled.wallclock như các lịch tường khác);
+   * failed hết lượt thử lại thì dừng hẳn, không xếp lịch.
+   */
+  cronExpr: string | null;
+  /**
    * Thời điểm chạy kế tiếp (ISO); nhân không nhận việc trước thời điểm
    * này — việc ở yên "queued", không tính là lỗi. Với việc một lần
    * không hẹn giờ, trường này luôn null; với việc định kỳ --every mới
@@ -182,7 +193,8 @@ export interface Job {
    * xuất hiện kế tiếp của giờ hẹn (hôm nay nếu chưa qua, mai nếu đã qua);
    * với việc --weekly/--monthly nó là lần xuất hiện kế tiếp của thứ/ngày
    * hẹn kèm giờ hẹn (tuần/tháng này nếu chưa tới, kỳ sau nếu đã qua —
-   * tháng thiếu ngày hẹn thì nhảy sang tháng có ngày đó).
+   * tháng thiếu ngày hẹn thì nhảy sang tháng có ngày đó); với việc
+   * --cron nó là lần khớp kế tiếp của biểu thức.
    */
   nextRunAt: string | null;
   /**
@@ -337,6 +349,14 @@ export interface NewJobInput {
   monthlyDay?: number;
   /** Giờ tường "HH:MM" của lịch hằng tháng — đi cặp với monthlyDay. */
   monthlyAt?: string;
+  /**
+   * Biểu thức CRON 5 trường (ví dụ lịch mỗi 15 phút trong giờ
+   * hành chính, Thứ hai–Thứ sáu) — có thì việc hẹn chạy theo lịch
+   * cron; createJob đọc + kiểm tra ngay tại cổng (biểu thức sai bị
+   * từ chối với lỗi nêu rõ trường/mục sai) và lưu dạng ĐÃ CHUẨN
+   * HOÁ vào hồ sơ.
+   */
+  cronExpr?: string;
   /**
    * Múi giờ dùng để dịch giờ tường (hằng ngày/tuần/tháng) sang mốc ISO
    * (mặc định "UTC"); nhân truyền múi giờ của tiến trình vào đây (xem
@@ -505,15 +525,25 @@ export function createJob(input: NewJobInput): Job {
     monthlyDay = input.monthlyDay;
     monthlyAt = formatDailyTime(parsedMonthly);
   }
+  // Lịch CRON: đọc + kiểm tra toàn bộ biểu thức ngay tại cổng tạo
+  // việc (domain/cron.ts nêu rõ trường/mục sai trong lỗi); hồ sơ lưu
+  // dạng ĐÃ CHUẨN HOÁ để hiển thị và tính lần chạy sau nói cùng một
+  // biểu thức với người dùng đã gõ.
+  let cronExpr: string | null = null;
+  if (input.cronExpr !== undefined) {
+    cronExpr = parseCronExpression(input.cronExpr).expression;
+  }
   // Một việc chỉ mang MỘT kiểu lịch: lặp theo khoảng (--every) và hẹn
-  // theo giờ tường (--at/--daily/--weekly/--monthly) loại trừ nhau —
-  // trộn vào một việc thì "lần chạy kế tiếp" không còn một nghĩa duy nhất.
+  // theo giờ tường (--at/--daily/--weekly/--monthly/--cron) loại trừ
+  // nhau — trộn vào một việc thì "lần chạy kế tiếp" không còn một
+  // nghĩa duy nhất.
   const scheduleKinds = [
     everyMs !== null ? "--every" : null,
     runAt !== null ? "--at" : null,
     dailyAt !== null ? "--daily" : null,
     weeklyAt !== null ? "--weekly" : null,
     monthlyAt !== null ? "--monthly" : null,
+    cronExpr !== null ? "--cron" : null,
   ].filter((kind) => kind !== null);
   if (scheduleKinds.length > 1) {
     throw new Error(
@@ -536,7 +566,8 @@ export function createJob(input: NewJobInput): Job {
   // Lần chạy đầu tiên của mỗi kiểu lịch: --every là tới hẹn ngay;
   // --at là chính mốc đích (quá khứ cũng giữ nguyên — việc được coi là
   // đã tới hẹn và chạy ở chu kỳ đầu tiên); --daily/--weekly/--monthly
-  // là lần xuất hiện kế tiếp của lịch hẹn theo múi giờ của tiến trình.
+  // là lần xuất hiện kế tiếp của lịch hẹn theo múi giờ của tiến trình;
+  // --cron là lần khớp kế tiếp của biểu thức theo cùng múi giờ đó.
   const timeZone = input.timeZone ?? "UTC";
   const firstRunAt =
     everyMs !== null
@@ -559,7 +590,9 @@ export function createJob(input: NewJobInput): Job {
                   monthlyAt,
                   timeZone,
                 )
-              : null;
+              : cronExpr !== null
+                ? nextCronOccurrence(input.createdAt, cronExpr, timeZone)
+                : null;
   // Lệnh kiểm chứng: chuẩn hoá ngay tại cổng tạo việc — cắt khoảng
   // trắng hai đầu; rỗng sau khi cắt = không có lệnh kiểm chứng (null),
   // để mọi lớp sau chỉ phải xét null hay không.
@@ -587,6 +620,7 @@ export function createJob(input: NewJobInput): Job {
     weeklyAt,
     monthlyDay,
     monthlyAt,
+    cronExpr,
     nextRunAt: firstRunAt,
     // Khử trùng lặp ngay tại đây để invariant "mỗi phụ thuộc chỉ liệt kê
     // một lần" giữ ở mọi đường tạo việc.
@@ -626,7 +660,7 @@ const ALLOWED: Record<JobStatus, JobStatus[]> = {
   queued: ["running", "blocked"],
   running: ["done", "failed"],
   // Việc có lịch chạy lại (--every theo khoảng, hoặc lịch giờ tường
-  // --daily/--weekly/--monthly) chạy xong được nhân xếp lại vào hàng
+  // --daily/--weekly/--monthly/--cron) chạy xong được nhân xếp lại vào hàng
   // đợi cho lần chạy kế tiếp (kèm nextRunAt mới) — đây là đường "done"
   // duy nhất không phải trạng thái cuối, và chỉ nhân mới được đi đường này.
   done: ["queued"],

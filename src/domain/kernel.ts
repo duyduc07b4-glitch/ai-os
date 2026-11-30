@@ -4,6 +4,7 @@
 // Nhân không biết việc được lưu ở đâu hay worker chạy bằng cách nào —
 // tất cả qua cổng (port), nên thay hạ tầng không đổi được hành vi nhân.
 import { evaluateDependencies, indexById } from "./dependencies.js";
+import { nextCronOccurrence } from "./cron.js";
 import {
   createJob,
   formatTimeoutSeconds,
@@ -172,9 +173,10 @@ export interface KernelDeps {
   config: PolicyConfig;
   /**
    * Múi giờ của TIẾN TRÌNH, dùng để dịch lịch giờ tường (--daily
-   * "HH:MM", --weekly, --monthly) sang mốc ISO — quy tắc chọn múi giờ
-   * ghi ở domain/wallclock.ts (điểm lắp ráp truyền biến TZ nếu có,
-   * không thì múi giờ hệ thống). Thiếu thì nhân dùng "UTC".
+   * "HH:MM", --weekly, --monthly) và lịch cron (--cron) sang mốc
+   * ISO — quy tắc chọn múi giờ ghi ở domain/wallclock.ts (điểm
+   * lắp ráp truyền biến TZ nếu có, không thì múi giờ hệ thống).
+   * Thiếu thì nhân dùng "UTC".
    */
   timeZone?: string;
 }
@@ -235,6 +237,17 @@ export interface EnqueueInput {
   monthlyDay?: number;
   /** Giờ tường "HH:MM" của lịch hằng tháng — đi cặp với monthlyDay. */
   monthlyAt?: string;
+  /**
+   * Biểu thức CRON 5 trường (ví dụ lịch mỗi 15 phút trong giờ
+   * hành chính, Thứ hai–Thứ sáu) của lịch CRON: có thì việc hẹn
+   * chạy theo biểu thức đó (theo múi giờ của tiến trình — xem
+   * domain/cron.ts, gồm quy tắc OR kinh điển khi cả
+   * ngày-trong-tháng và ngày-trong-tuần cùng bị giới hạn); chạy
+   * xong tự xếp lịch sang lần khớp kế tiếp. Biểu thức sai bị
+   * createJob từ chối ngay tại cổng nạp. Không kết hợp với các
+   * lịch khác.
+   */
+  cronExpr?: string;
   /**
    * Thư mục NGUỒN worktree (đường dẫn tuyệt đối): có thì việc là
    * việc worktree — mỗi lần chạy làm trong một bản sao riêng của
@@ -649,6 +662,7 @@ export class Kernel {
       weeklyAt: input.weeklyAt,
       monthlyDay: input.monthlyDay,
       monthlyAt: input.monthlyAt,
+      cronExpr: input.cronExpr,
       worktreeSource: input.worktreeSource,
       verifyCommand: input.verifyCommand,
       timeZone: this.timeZone,
@@ -691,6 +705,11 @@ export class Kernel {
     if (job.monthlyDay !== null && job.monthlyAt !== null) {
       notes.push(
         `lịch tường hằng tháng ngày ${job.monthlyDay} ${job.monthlyAt} (${this.timeZone}), chạy đầu lúc ${job.nextRunAt ?? "—"}`,
+      );
+    }
+    if (job.cronExpr !== null) {
+      notes.push(
+        `lịch cron "${job.cronExpr}" (${this.timeZone}), chạy đầu lúc ${job.nextRunAt ?? "—"}`,
       );
     }
     if (job.worktreeSource !== null) {
@@ -1411,7 +1430,9 @@ export class Kernel {
    *    được xếp lịch lại sang ngày mai cùng giờ tường (sự kiện RIÊNG
    *    job.rescheduled.wallclock); việc --weekly/--monthly "done" cũng
    *    xếp lịch lại bằng chính sự kiện đó (sang tuần/tháng kế tiếp —
-   *    tháng thiếu ngày hẹn thì bỏ qua tháng đó); việc có lịch giờ
+   *    tháng thiếu ngày hẹn thì bỏ qua tháng đó); việc --cron "done"
+   *    cũng xếp lịch lại bằng chính sự kiện đó (sang lần khớp kế
+   *    tiếp của biểu thức — xem domain/cron.ts); việc có lịch giờ
    *    tường "failed" hết lượt thử lại cũng dừng hẳn (cùng sự kiện
    *    job.reschedule.skipped).
    * 5) GHI VẾT (cải tiến 29): khi công tắc tracing bật và kho vết
@@ -2051,6 +2072,38 @@ export class Kernel {
           `Việc lịch tường "${planned.title}" đã chạy xong — xếp lịch lại: lần chạy kế tiếp lúc ${nextRunAt} (hằng tháng ngày ${finished.monthlyDay} ${finished.monthlyAt} theo giờ ${this.timeZone}).`,
         );
       }
+      if (
+        effectiveOk &&
+        finished.cronExpr !== null &&
+        finished.finishedAt !== null
+      ) {
+        // Việc CRON chạy xong: cùng cơ chế như các lịch tường khác —
+        // xếp lịch sang lần khớp kế tiếp của biểu thức, tính từ lúc
+        // hoàn thành theo chế độ "sau tuyệt đối" (lần chạy vừa xong
+        // không tự kích hoạt lại mình trong cùng phút khớp), cùng
+        // sự kiện job.rescheduled.wallclock.
+        const nextRunAt = nextCronOccurrence(
+          finished.finishedAt,
+          finished.cronExpr,
+          this.timeZone,
+          { strictlyAfter: true },
+        );
+        const rescheduled = transition(finished, "queued", {
+          attempts: 0,
+          startedAt: null,
+          finishedAt: null,
+          exitCode: null,
+          verified: null,
+          nextRunAt,
+        });
+        jobs = replace(jobs, rescheduled);
+        await this.deps.store.save(jobs);
+        await this.log(
+          "job.rescheduled.wallclock",
+          planned.id,
+          `Việc lịch tường "${planned.title}" đã chạy xong — xếp lịch lại: lần chạy kế tiếp lúc ${nextRunAt} (lịch cron "${finished.cronExpr}" theo giờ ${this.timeZone}).`,
+        );
+      }
       if (!effectiveOk) {
         failed += 1;
         // Thử lại: còn lượt (attempts < maxRetries) thì xếp việc lại vào
@@ -2075,12 +2128,14 @@ export class Kernel {
           finished.everyMs !== null ||
           finished.dailyAt !== null ||
           finished.weeklyAt !== null ||
-          finished.monthlyAt !== null
+          finished.monthlyAt !== null ||
+          finished.cronExpr !== null
         ) {
           // Việc có lịch chạy lại (định kỳ theo khoảng hoặc lịch giờ
-          // tường hằng ngày/tuần/tháng) đã hết lượt thử lại: dừng hẳn ở
-          // "failed", KHÔNG xếp lịch lại — ghi rõ vào nhật ký để không
-          // ai tưởng nó sẽ tự sống lại ở chu kỳ sau.
+          // tường hằng ngày/tuần/tháng, hoặc lịch cron) đã hết lượt
+          // thử lại: dừng hẳn ở "failed", KHÔNG xếp lịch lại — ghi
+          // rõ vào nhật ký để không ai tưởng nó sẽ tự sống lại ở
+          // chu kỳ sau.
           await this.log(
             "job.reschedule.skipped",
             planned.id,
