@@ -490,7 +490,21 @@ only metadata. The operator reads traces with
 `trace <jobId>` (a per-run timeline: span, duration,
 status, and model/token figures when present) and `stats`
 gains a per-job token section aggregated from the trace
-file, which states its own coverage. The file follows the
+file, which states its own coverage. The web dashboard
+renders the same spans as a **timeline (waterfall)**
+(improvement 33): the most recent runs with spans (at most
+five, newest first), one block per run with bars positioned
+and sized by time inside the run's window — the root span
+plus the verification child span indented — coloured by
+status (green OK, red ERROR) and labelled with duration
+and, when the span carries them, model and token figures.
+The section is read-only and does not depend on the
+`tracing` switch (the switch governs *writing* spans);
+when the trace file has no spans the section is simply
+absent and the page is unchanged, and a trace read error
+likewise leaves it absent — read errors are reported by
+the `trace` command, following the `stats` precedent that
+an observability extra never breaks the main surface. The file follows the
 journal's corruption discipline (a truncated last line is
 tolerated with a warning, mid-file corruption is a hard
 error) but carries no hash chain — it is observability
@@ -559,7 +573,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 587 tests
+npm run check   # lint + typecheck + dependency rules + 594 tests
 ```
 
 ## Status
@@ -897,6 +911,32 @@ append-only; removal is an operator-only path that
 agent jobs never reach, and like the other `memory`
 commands it works whether or not the `agentMemory`
 switch is on. Tests 573 → 587 passed / 5 skipped.
+Newest (trace timeline on the dashboard, improvement 33):
+the spans of the trace file (improvement 29) are no longer
+CLI-only — the web dashboard renders the most recent runs
+as a **timeline (waterfall)**, at most five runs, newest
+first. Each run is a block titled with the job's title,
+the run's start time and the trace id; inside it, every
+span is a labelled row (GenAI span name, OK/ERROR status,
+duration computed from the span's own nano timestamps,
+plus model/token/exit-code figures only when the span
+carries them) above a bar positioned and sized by time
+within the run's window, coloured green for OK and red
+for ERROR; the verification child span is indented under
+its root. The dashboard reads spans through the same
+`TraceStore` port the `trace` command uses
+(`Kernel.listTraces`) and never consults the `tracing`
+switch — the switch governs writing, not reading. With no
+spans the section is absent and the page is byte-for-byte
+what it was; a trace read error (store not wired in this
+composition, mid-file corruption) also leaves it absent,
+following the `stats` token-section precedent — the
+`trace` command remains the surface that reports read
+errors. The bars are plain server-rendered HTML/CSS with
+inline styles only (no new stylesheet rules, no
+JavaScript), and span data (span names, model names) is
+HTML-escaped like every other value on the page.
+Tests 587 → 594 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted

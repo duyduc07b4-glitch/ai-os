@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 33: trace timeline (waterfall) on the
+  dashboard.** The tracing spans of improvement 29 were
+  only readable through the CLI `trace` command; the web
+  dashboard now renders them as a timeline section,
+  "Dòng thời gian lần chạy gần nhất". It shows the most
+  recent runs that have spans (at most five, newest
+  first): each run is a block titled with the job's
+  title, the run's start time and the trace id, and each
+  span is a labelled row — GenAI span name, OK/ERROR
+  status, duration computed from the span's own nano
+  timestamps, and model/token/exit-code figures only
+  when the span carries them — above a bar positioned
+  and sized by time within the run's window, coloured
+  green for OK and red for ERROR. The verification
+  child span is indented under its root span and marked
+  as the verification step. The dashboard reads spans
+  through the same `TraceStore` port as the CLI
+  (`Kernel.listTraces` via `fetchDashboardPage`) and,
+  like the other read surfaces, does not depend on the
+  `tracing` switch — the switch governs writing spans,
+  not reading them. With no spans the section is absent
+  and the page is byte-for-byte unchanged (the bars use
+  inline styles only, so not even a stylesheet rule is
+  added); a trace read error — store not wired in this
+  composition, or mid-file corruption — likewise leaves
+  the section absent, following the precedent of the
+  token section in `stats`: an observability extra
+  never breaks the main surface, and the `trace`
+  command remains the surface that reports read errors.
+  Pure server-rendered HTML/CSS (no JavaScript, no new
+  dependency), and span data (span names, model names)
+  is HTML-escaped like every other value on the page.
+  Tests 587 → 594 passed / 5 skipped.
+
 - **Improvement 32: memory remove command.** The project
   memory store (improvement 28) was append-only: a wrong
   entry could only be corrected by appending a newer one.
