@@ -432,6 +432,17 @@ const sandboxBackend =
         })
       : namespaceBackend;
 
+// Worker shell — dùng cho việc loại shell VÀ cho bước KIỂM CHỨNG
+// (cải tiến 27): lệnh kiểm chứng của một việc là một dòng lệnh shell,
+// nên nhân mượn đúng bộ chạy này (cùng cổng môi trường, cùng backend
+// sandbox, cùng trần bộ nhớ) để chạy nó trong thư mục riêng của việc
+// sau mỗi lần chạy thành công.
+const shellWorker = new ShellWorker(config.workerTimeoutMs, {
+  environment: workerEnvironment,
+  memoryLimitMb: config.workerMemoryLimitMb,
+  backend: sandboxBackend,
+});
+
 const kernel = new Kernel({
   store,
   journal,
@@ -453,11 +464,7 @@ const kernel = new Kernel({
   workers: {
     // Worker shell chạy qua cổng môi trường trên, giới hạn bộ nhớ từ
     // cấu hình, và backend sandbox dùng chung ở trên.
-    shell: new ShellWorker(config.workerTimeoutMs, {
-      environment: workerEnvironment,
-      memoryLimitMb: config.workerMemoryLimitMb,
-      backend: sandboxBackend,
-    }),
+    shell: shellWorker,
     mock: new MockWorker(),
     // Worker agent chỉ được lắp khi config.json có mục "agentWorker" —
     // chưa cấu hình thì việc loại agent failed kèm lý do rõ ràng từ nhân.
@@ -477,6 +484,11 @@ const kernel = new Kernel({
         }
       : {}),
   },
+  // Bộ chạy LỆNH KIỂM CHỨNG (cải tiến 27): chính worker shell ở
+  // trên — lệnh kiểm chứng chạy trong thư mục riêng của việc, qua
+  // cùng hộp cát, sau mỗi lần chạy thành công của việc có đặt lệnh
+  // kiểm chứng (add --verify).
+  verifyWorker: shellWorker,
   clock: systemClock,
   idGen: uuidGen,
   sleeper: { sleep },
