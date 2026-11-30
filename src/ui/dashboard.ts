@@ -225,6 +225,46 @@ export function durationLabel(
 }
 
 /**
+ * Mục ĐẦU RA của các việc gần nhất trên bảng điều khiển: mỗi việc
+ * đã chạy (có đầu ra) hiện bản THÔ trong một khối <pre>; khi bản
+ * dành cho agent (`agentOutput`, bộ lọc đầu ra của cải tiến 24 —
+ * bản việc agent ở khâu sau thật sự đọc làm ngữ cảnh, cải tiến 25)
+ * KHÁC bản thô, trang hiện thêm khối bản đã lọc ngay bên dưới kèm
+ * số byte tiết kiệm được tính trên hai bản đang lưu trong hồ sơ.
+ * Hai bản bằng nhau (lọc tắt, hoặc đầu ra không nén được) thì chỉ
+ * hiện bản thô — hiện hai khối giống hệt nhau là thừa. Không việc
+ * nào có đầu ra thì cả mục vắng mặt. Mọi nội dung đều qua
+ * escapeHtml như mọi dữ liệu người dùng khác trên trang.
+ */
+export function renderJobOutputsSection(jobs: Job[]): string {
+  const withOutput = jobs.filter((job) => job.output !== "");
+  if (withOutput.length === 0) {
+    return "";
+  }
+  const byteLength = (text: string) =>
+    new TextEncoder().encode(text).length;
+  const blocks = withOutput
+    .map((job) => {
+      const rawBytes = byteLength(job.output);
+      let html =
+        `<div class="job-output"><h3>${escapeHtml(job.title)} ` +
+        `<small>(${job.status})</small></h3>` +
+        `<p>Đầu ra thô (${rawBytes} byte):</p>` +
+        `<pre>${escapeHtml(job.output)}</pre>`;
+      if (job.agentOutput !== "" && job.agentOutput !== job.output) {
+        const agentBytes = byteLength(job.agentOutput);
+        html +=
+          `<p>Đầu ra cho agent (đã lọc, ${agentBytes} byte — ` +
+          `tiết kiệm ${rawBytes - agentBytes} byte):</p>` +
+          `<pre>${escapeHtml(job.agentOutput)}</pre>`;
+      }
+      return html + "</div>";
+    })
+    .join("\n");
+  return `\n<h2>Đầu ra của việc gần nhất</h2>\n${blocks}\n`;
+}
+
+/**
  * Dựng trang HTML của bảng điều khiển từ báo cáo + kết quả kiểm chứng
  * chuỗi băm. Hàm thuần (không I/O) để test kiểm chứng nội dung trực tiếp.
  * Có `controls` (phiên đã đăng nhập) thì trang kèm form điều khiển và
@@ -303,6 +343,9 @@ export function renderDashboardPage(
   .bad { color: #b00020; font-weight: 600; }
   code { font-size: 0.85em; }
   form { display: inline; }
+  .job-output pre { background: #f4f4f4; border: 1px solid #ccc; padding: 0.5rem; overflow-x: auto; white-space: pre-wrap; margin: 0.25rem 0 0.75rem; }
+  .job-output h3 { margin: 1rem 0 0.25rem; }
+  .job-output p { margin: 0.25rem 0; }
 </style>
 </head>
 <body>
@@ -325,7 +368,7 @@ ${gateLine}
   <tr><th>Tên việc</th><th>Trạng thái</th><th>Ưu tiên</th><th>Đã thử lại</th><th>Lịch</th><th>Thời lượng</th>${controls ? "<th>Hành động</th>" : ""}</tr>
       ${jobRows}
 </table>
-
+${renderJobOutputsSection(recentJobs)}
 <h2>Nhật ký gần nhất (${report.recentJournal.length} sự kiện)</h2>
 <ul>
       ${journalItems}

@@ -13,6 +13,7 @@ import type {
   JobStore,
   Sleeper,
   StopSignal,
+  WorkerResult,
   WorkerRunner,
   WorktreeApplier,
 } from "../domain/ports.js";
@@ -498,5 +499,102 @@ describe("CLI — cảnh báo dòng cụt nhật ký ở lệnh verify (cải ti
     expect(code).toBe(1);
     expect(run.text()).toContain("Lỗi:");
     expect(run.text()).toContain("HỎNG Ở GIỮA file");
+  });
+});
+
+describe("CLI — lệnh status hiện bản đầu ra đã lọc cho agent (cải tiến 25)", () => {
+  // Đầu ra `git log` GIẢ (repo demo-app, hash + email bịa) — bộ lọc
+  // nén còn một dòng mỗi commit nên agentOutput khác hẳn output.
+  const GIT_LOG_OUTPUT = Array.from({ length: 12 }, (_, i) =>
+    [
+      `commit ${String(i).padStart(4, "0")}abcdef0123456789abcdef0123456789`,
+      "Author: Demo Dev <dev@example.invalid>",
+      "Date:   Sat Nov 28 10:00:00 2026 +0900",
+      "",
+      `    demo commit number ${i + 1}`,
+      "",
+      "    Body text that an agent does not need to read.",
+      "",
+    ].join("\n"),
+  ).join("\n");
+
+  class GitLogWorker implements WorkerRunner {
+    async run(): Promise<WorkerResult> {
+      return { ok: true, exitCode: 0, output: GIT_LOG_OUTPUT };
+    }
+  }
+
+  class EchoWorker implements WorkerRunner {
+    async run(job: Job): Promise<WorkerResult> {
+      return { ok: true, exitCode: 0, output: `echo: ${job.commandLine}` };
+    }
+  }
+
+  function makeDepsWithWorkers(): CliDeps {
+    const journal = new MemJournal();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const stop: StopSignal = { isStopped: async () => false };
+    const kernel = new Kernel({
+      store: new MemStore(),
+      journal,
+      stopSignal: stop,
+      workers: { shell: new GitLogWorker(), mock: new EchoWorker() },
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: defaultPolicyConfig,
+    });
+    const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+    return {
+      kernel,
+      journal,
+      hasher,
+      config: defaultPolicyConfig,
+      isStopped: async () => false,
+      engageStop: async () => {},
+      releaseStop: async () => {},
+      dashboardToken: null,
+    };
+  }
+
+  it("việc có bản đã lọc khác bản thô: status hiện dòng 'đầu ra cho agent (đã lọc)' kèm số byte tiết kiệm", async () => {
+    const deps = makeDepsWithWorkers();
+    await deps.kernel.enqueue({
+      title: "Xem lịch sử demo",
+      kind: "shell",
+      commandLine: "git log",
+    });
+    await deps.kernel.runHeartbeat(1);
+    const run = collect();
+    const code = await runCli(["status"], deps, run.out);
+    expect(code).toBe(0);
+    const text = run.text();
+    expect(text).toContain("đầu ra cho agent (đã lọc):");
+    expect(text).toContain("tiết kiệm");
+    // Số byte tiết kiệm khớp hai bản đang lưu trong hồ sơ việc.
+    const [job] = await deps.kernel.listJobs();
+    const rawBytes = new TextEncoder().encode(job?.output ?? "").length;
+    const agentBytes = new TextEncoder().encode(job?.agentOutput ?? "")
+      .length;
+    expect(agentBytes).toBeLessThan(rawBytes);
+    expect(text).toContain(
+      `tiết kiệm ${rawBytes - agentBytes} byte so với bản thô: ${rawBytes} → ${agentBytes} byte`,
+    );
+  });
+
+  it("việc có hai bản bằng nhau (đầu ra không nén được): status KHÔNG hiện dòng đã lọc", async () => {
+    const deps = makeDepsWithWorkers();
+    await deps.kernel.enqueue({
+      title: "Việc thường",
+      kind: "mock",
+      commandLine: "echo xin chào",
+    });
+    await deps.kernel.runHeartbeat(1);
+    const run = collect();
+    const code = await runCli(["status"], deps, run.out);
+    expect(code).toBe(0);
+    expect(run.text()).toContain("đầu ra:");
+    expect(run.text()).not.toContain("đầu ra cho agent");
   });
 });

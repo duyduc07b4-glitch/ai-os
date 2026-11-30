@@ -30,6 +30,7 @@ import { defaultPolicyConfig } from "../domain/policy.js";
 import {
   durationLabel,
   fetchDashboardPage,
+  renderJobOutputsSection,
   startDashboardServer,
   type DashboardDeps,
 } from "./dashboard.js";
@@ -853,5 +854,56 @@ describe("Bảng điều khiển — cột Thời lượng (sổ công sức)", 
     // Chưa chạy lần nào:
     expect(durationLabel(base)).toBe("—");
     expect(durationLabel(base, {})).toBe("—");
+  });
+});
+
+describe("Bảng điều khiển — mục đầu ra cho agent (cải tiến 25)", () => {
+  function doneJob(output: string, agentOutput: string): Job {
+    const base = createJob({
+      id: "job-out-1",
+      title: "Việc có đầu ra",
+      kind: "shell",
+      commandLine: "git log",
+      cost: 1,
+      createdAt: "2026-11-28T00:00:00.000Z",
+    });
+    return { ...base, status: "done", output, agentOutput };
+  }
+
+  it("bản đã lọc khác bản thô: hiện CẢ HAI khối cạnh nhau kèm số byte tiết kiệm", () => {
+    const raw = "commit abcdef0\nAuthor: Demo Dev <dev@example.invalid>\n\n    demo commit\n";
+    const filtered = "abcdef0 demo commit\n";
+    const html = renderJobOutputsSection([doneJob(raw, filtered)]);
+    expect(html).toContain("Đầu ra của việc gần nhất");
+    expect(html).toContain("Đầu ra thô");
+    expect(html).toContain("Author: Demo Dev");
+    expect(html).toContain("Đầu ra cho agent (đã lọc");
+    expect(html).toContain("abcdef0 demo commit");
+    const rawBytes = new TextEncoder().encode(raw).length;
+    const agentBytes = new TextEncoder().encode(filtered).length;
+    expect(html).toContain(`tiết kiệm ${rawBytes - agentBytes} byte`);
+  });
+
+  it("hai bản bằng nhau: chỉ hiện bản thô, không hiện khối đã lọc", () => {
+    const html = renderJobOutputsSection([
+      doneJob("fake: chạy xong.", "fake: chạy xong."),
+    ]);
+    expect(html).toContain("Đầu ra thô");
+    expect(html).not.toContain("Đầu ra cho agent");
+  });
+
+  it("không việc nào có đầu ra: cả mục vắng mặt", () => {
+    expect(renderJobOutputsSection([doneJob("", "")])).toBe("");
+    expect(renderJobOutputsSection([])).toBe("");
+  });
+
+  it("trang đầy đủ (qua fetchDashboardPage): việc đã chạy hiện mục đầu ra với bản thô", async () => {
+    const fx = makeFixture();
+    await seedScenario(fx);
+    const html = await fetchDashboardPage(fx.deps);
+    expect(html).toContain("Đầu ra của việc gần nhất");
+    expect(html).toContain("fake: chạy xong.");
+    // Worker giả cho đầu ra ngắn không nén được → không có khối đã lọc.
+    expect(html).not.toContain("Đầu ra cho agent (đã lọc");
   });
 });

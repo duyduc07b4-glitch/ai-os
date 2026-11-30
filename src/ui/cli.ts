@@ -922,6 +922,21 @@ async function cmdStatus(
       const firstLine = job.output.split("\n")[0] ?? "";
       lines.push(`    đầu ra: ${firstLine.slice(0, 120)}`);
     }
+    if (job.agentOutput && job.agentOutput !== job.output) {
+      // Bản đầu ra ĐÃ LỌC dành cho agent (cải tiến 24, được việc
+      // agent ở khâu sau đọc làm ngữ cảnh — cải tiến 25): chỉ hiện
+      // khi KHÁC bản thô, kèm số byte tiết kiệm được tính trên hai
+      // bản đang lưu trong hồ sơ; hai bản bằng nhau thì hiện thêm
+      // là thừa. Số byte đầy đủ của lần chạy (trước cắt hồ sơ) nằm
+      // trong sổ công sức ở nhật ký.
+      const rawBytes = new TextEncoder().encode(job.output).length;
+      const agentBytes = new TextEncoder().encode(job.agentOutput).length;
+      const firstLine = job.agentOutput.split("\n")[0] ?? "";
+      lines.push(`    đầu ra cho agent (đã lọc): ${firstLine.slice(0, 120)}`);
+      lines.push(
+        `    (bản cho agent tiết kiệm ${rawBytes - agentBytes} byte so với bản thô: ${rawBytes} → ${agentBytes} byte)`,
+      );
+    }
   }
   const journalWarning = deps.journal.readWarning?.() ?? null;
   if (journalWarning) {
