@@ -286,6 +286,28 @@ loopback (those keep using the `envPassthrough` path). Default
 off; a malformed `keyProxy` block aborts startup like the
 other safety switches.
 
+**Token usage (side channel):** the endpoint's `usage` figures
+never travel over the agent's stdout — that stream *is* the
+job's output. Instead, the agent worker sets an
+`AIOS_USAGE_FILE` environment variable on every agent run.
+Its value is just a file name (`.aios-usage.json`) resolved
+against the run's working directory — the job's private
+directory under every sandbox backend, at whatever absolute
+path that backend mounts it (`/work` in the jail, Docker and
+microVM backends) — so the one bare name works everywhere.
+The bundled adapter writes `{model, inputTokens,
+outputTokens}` there after a successful call (mapping the
+response's `prompt_tokens`/`completion_tokens`), only when
+the response carries a usable count, and a failed write
+never fails the run. The worker then reads the file back,
+validates it strictly (one malformed field discards the
+whole file), reports it through `WorkerResult.usage` —
+feeding the tracing spans and the `stats` token totals
+(improvements 29/30) — and deletes it before artifact
+inventory, so it never appears in a job's record, output or
+artifacts. Any agent command may write the same file to
+report its own usage; commands that don't are unaffected.
+
 **Dependency context:** when an agent job declares
 dependencies (`add --after <id>`), the kernel appends the
 finished dependencies' output to the prompt before handing
@@ -442,15 +464,19 @@ error) but carries no hash chain — it is observability
 data, not the audit log; a failed trace write degrades to
 a `job.trace.error` journal event and never changes a
 run's outcome. Honest limits: **token counts exist only
-when a worker reports them** through the new optional
+when a worker reports them** through the optional
 `WorkerResult.usage` port field (`gen_ai.request.model`,
-`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`)
-— and no current worker does: the bundled
-`adapters/openai-agent.mjs` receives `usage` from the API
-but discards it, because an agent command's stdout/stderr
-are merged into the job's output (which feeds dependency
-context and memory harvest), leaving no clean side channel.
-So today's real spans carry **no** token attributes — the
+`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`).
+Since improvement 30 the agent worker *does* report them
+for the bundled adapter, through a clean side channel (see
+"Token usage" under Agent workers): the adapter writes the
+endpoint's `usage` figures to a small file in the run's
+working directory instead of printing them — an agent
+command's stdout/stderr are merged into the job's output,
+so anything printed there would corrupt the output (and
+the dependency-context / memory-harvest inputs built on
+it). Spans from custom agent commands that never write
+that file still carry **no** token attributes — the
 absence is the honest "not measured", and the kernel never
 estimates tokens from text length. Span timestamps come
 from the OS wall clock (millisecond precision; the nano
@@ -499,7 +525,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 534 tests
+npm run check   # lint + typecheck + dependency rules + 559 tests
 ```
 
 ## Status
@@ -728,17 +754,53 @@ capture is off**: no prompt, output or command text is
 ever recorded, only character lengths and, when a worker
 reports them through the new optional `WorkerResult.usage`
 port field, the model name and token counts
-(`gen_ai.request.model`, `gen_ai.usage.*`). No current
-worker reports usage yet (the bundled API adapter receives
-`usage` from the endpoint but discards it — an agent
-command's stdout/stderr are merged into the job output,
-leaving no clean side channel), so real spans today carry
-no token attributes and the kernel never estimates them.
-The operator surface is `trace <jobId>` (per-run timeline)
-plus a per-job token section in `stats` that states its
-own coverage; trace-write failures degrade to
-`job.trace.error` journal events and never change a run's
-outcome. Tests 509 → 534 passed / 5 skipped.
+(`gen_ai.request.model`, `gen_ai.usage.*`). When the run
+went through the agent worker with the bundled adapter,
+those figures are real endpoint numbers delivered over
+the improvement-30 side channel (see the newest status
+entry below); other workers report nothing and their
+spans carry no token attributes — the kernel never
+estimates them. The operator surface is `trace <jobId>`
+(per-run timeline) plus a per-job token section in
+`stats` that states its own coverage; trace-write
+failures degrade to `job.trace.error` journal events and
+never change a run's outcome. Tests 509 → 534 passed /
+5 skipped.
+Newest (real token counts for agent runs, improvement
+30): the side channel the tracing entry above was waiting
+for. The agent worker now sets an `AIOS_USAGE_FILE`
+environment variable on every agent run — its value is
+just a *file name* (`.aios-usage.json`), resolved against
+the run's working directory, because every sandbox
+backend makes the job's private directory the working
+directory but at a different absolute path (the real path
+for direct/namespace runs, `/work` inside the jail, a
+Docker container or a microVM), so a bare name is the
+only form that is valid everywhere. The bundled adapter,
+after a successful call, writes the endpoint's `usage`
+(`prompt_tokens` → `inputTokens`, `completion_tokens` →
+`outputTokens`, plus the responding model) to that file
+— never to stdout — and only when the response actually
+carries a usable count; a failed write is swallowed and
+never fails the run. After the run, the worker reads the
+file back, validates it strictly (one malformed field
+discards the whole file: counts must be non-negative
+safe integers, the model a short control-character-free
+string, at least one count present), fills
+`WorkerResult.usage`, and deletes the file before the
+kernel inventories artifacts or diffs a worktree, so the
+usage JSON never lands in a job's record, output or
+artifacts. A stale file from a previous attempt of the
+same job is removed before the run starts, so old numbers
+are never misread as new ones. Custom agent commands
+that know the convention can write the same file; ones
+that don't behave exactly as before. Verified end to end
+through the real CLI against a local OpenAI-format stub
+(fixed usage 123 in / 45 out): the span carries exactly
+those figures and the stub's model, `stats` totals them
+with 1/1 coverage — and the same flow through the
+key-hiding proxy (improvement 26) and inside the
+filesystem jail. Tests 534 → 559 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted

@@ -9,6 +9,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 30: real token counts for agent runs (usage
+  side channel).** Improvement 29's spans could only carry
+  token attributes when a worker reported them through
+  `WorkerResult.usage` — and none did, because an agent
+  command's stdout/stderr are merged into the job's output
+  (which also feeds dependency context and memory harvest),
+  leaving no clean channel back. This improvement builds
+  that channel as a small file. On every agent run the
+  agent worker sets an `AIOS_USAGE_FILE` environment
+  variable whose value is just a *file name*
+  (`.aios-usage.json`), resolved against the run's working
+  directory: every sandbox backend makes the job's private
+  directory the working directory but at a different
+  absolute path (the real path for direct/namespace runs,
+  `/work` inside the filesystem jail, a Docker container
+  or a microVM), so a bare name is the only form valid
+  everywhere — a host absolute path was the first design
+  and was caught, before release, not existing inside the
+  jail at all. The bundled `adapters/openai-agent.mjs`
+  now, after a successful call, writes the endpoint's
+  usage figures to that file — `prompt_tokens` →
+  `inputTokens`, `completion_tokens` → `outputTokens`,
+  plus the model that actually responded (falling back to
+  the configured model when the response omits it) — and
+  only when the response carries at least one usable
+  count; it never prints usage to stdout/stderr, and a
+  failed write is swallowed so reporting can never fail a
+  successful run. The worker reads the file when the run
+  settles, validates it strictly (the file is untrusted
+  third-party output: malformed JSON, a non-object root,
+  a non-integer/negative/unsafe token count, or a model
+  that is not a short control-character-free string each
+  discard the *whole* file; at least one count must be
+  present; unknown fields are ignored), fills
+  `WorkerResult.usage`, and deletes the file in the same
+  settle step — before the kernel inventories artifacts
+  or diffs a worktree, so the usage JSON never lands in a
+  job's record, output or artifacts. A same-named file
+  left by a previous attempt of the same job (the private
+  directory is shared across attempts) is removed before
+  the run starts, so stale numbers are never misread.
+  Custom agent commands may write the same file to report
+  their own usage; commands that never write it behave
+  exactly as before, and the key-hiding proxy
+  (improvement 26) is untouched — usage rides in the API
+  response body, which the adapter reads the same way
+  through the proxy. Verified end to end through the real
+  CLI against a local OpenAI-format stub returning fixed
+  usage (123 in / 45 out, model `stub-model-e2e`): the
+  job's `invoke_agent` span carries exactly those figures,
+  `trace` prints them, `stats` totals them with 1/1
+  coverage, the job output is the stub's answer only, and
+  no usage file remains — repeated through the key-hiding
+  proxy and with a usage-writing agent inside the
+  filesystem jail (working directory `/work`). Honest
+  limits: an agent that changes its own working directory
+  before writing, or a CLI agent that re-invokes the
+  adapter from a different directory, writes the file
+  somewhere the worker never looks — usage is then simply
+  absent, never wrong; endpoints that omit `usage` from
+  their responses likewise report nothing. Tests 534 →
+  559 passed / 5 skipped.
 - **Improvement 29: OpenTelemetry GenAI tracing (JSONL spans).**
   Every finished job run can now also be recorded as spans in
   `<data>/traces.jsonl` — one JSON object per line, hand-written
