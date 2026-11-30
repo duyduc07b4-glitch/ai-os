@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 25: dependency context injection + filtered-output
+  display.** The filtered output of improvement 24 now has
+  consumers. (1) *Injection*: when an **agent job** has
+  dependencies, the kernel appends each finished dependency's
+  `agentOutput` to the prompt handed to the agent worker
+  (falling back to the raw `output` when no filtered copy
+  exists, e.g. `outputFilter` off or a legacy record), so a
+  chained agent job actually reads what the previous steps
+  produced. The stored job record keeps the original prompt;
+  the enriched prompt exists only for that run, passed as a
+  copy. Caps are documented constants in `domain/kernel.ts`:
+  3,000 characters per dependency, 8,000 characters total;
+  a truncated section carries an in-prompt note, and
+  dependencies skipped because the total cap was reached are
+  counted in a closing note. The policy gate still evaluates
+  the job's own prompt exactly as before — injected text is
+  output data from already-gated, completed jobs, not a new
+  command. Shell jobs are never injected into. A dedicated
+  `job.context` journal event lists each dependency's
+  injected byte count, and the run-end ledger metrics gain
+  `injectedContextBytes` (absent when nothing was injected;
+  the canonical hash-chain content is unchanged, so existing
+  journals still verify). (2) *Display*: the CLI `status`
+  view and the web dashboard now show the filtered copy next
+  to the raw output, with the byte saving, whenever the two
+  differ; when they are equal only the raw output is shown,
+  as before. Measured end to end with the built CLI kernel
+  and a stub agent worker (fake 60-commit `git log`): raw
+  dependency output 12,110 bytes → filtered 1,791 bytes
+  injected into a 2,031-byte prompt (the raw text would have
+  made it 10,319 bytes longer). Tests 439 → 451 passed /
+  5 skipped.
 - **Improvement 24: embedded output filter (from tok-forge).**
   The output filters of the companion tool tok-forge are ported
   to TypeScript as a pure domain module

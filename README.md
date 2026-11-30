@@ -240,6 +240,21 @@ Sample `config.json` for the adapter path:
 }
 ```
 
+**Dependency context:** when an agent job declares
+dependencies (`add --after <id>`), the kernel appends the
+finished dependencies' output to the prompt before handing
+it to the agent worker, so a chained agent job actually
+reads what the previous steps produced. It reads the
+**filtered** copy (`agentOutput`, improvement 24) when one
+exists and the raw output otherwise; each dependency
+contributes at most 3,000 characters and all of them at
+most 8,000 in total, with any truncation announced inside
+the prompt. The job record keeps the original prompt — the
+enriched prompt exists only for that run — and the journal
+records what was injected (`job.context` event +
+`injectedContextBytes` in the run's ledger metrics). Jobs
+without dependencies and non-agent jobs are unaffected.
+
 **Worktree jobs:** `add --worktree <source-dir>` makes a job work
 on a **private copy** of a directory instead of in its empty
 private directory (the git-worktree pattern, as in Orca: one copy
@@ -312,7 +327,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 439 tests
+npm run check   # lint + typecheck + dependency rules + 451 tests
 ```
 
 ## Status
@@ -433,6 +448,27 @@ behaviour exactly as before. Measured end-to-end on a fake
 60-commit repository through the real CLI: `git log`
 17,862 → 1,791 bytes handed to agents (**−90.0%**) and
 `git status` on a dirty tree 605 → 74 bytes (**−87.8%**).
+Newest (dependency context for agent jobs, improvement 25):
+the filtered copy now has consumers. When an **agent job**
+has dependencies, the kernel attaches each finished
+dependency's `agentOutput` (falling back to the raw output
+when no filtered copy exists) to the prompt the agent
+worker receives — the stored job record keeps the original
+prompt; the enriched prompt exists only for that run.
+Injection is capped (3,000 characters per dependency,
+8,000 characters total, constants documented in
+`domain/kernel.ts`), truncations are announced inside the
+prompt itself, a dedicated `job.context` journal event
+lists the per-dependency byte counts, and the run's
+ledger metrics carry `injectedContextBytes`. Shell jobs
+are never injected into (a command line is not a prompt).
+Measured end to end with a stub agent worker: a shell
+job's 12,110-byte `git log` output reached the dependent
+agent job as 1,791 filtered bytes inside a 2,031-byte
+prompt — 10,319 bytes smaller than injecting the raw
+output. The CLI `status` view and the web dashboard now
+also show the filtered copy next to the raw output (with
+the byte saving) whenever the two differ.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
