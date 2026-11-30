@@ -20,6 +20,23 @@
 //   đó trong môi trường của tiến trình ai-os (xem README, mục
 //   "Agent workers").
 //
+// SỐ TOKEN — kênh phụ AIOS_USAGE_FILE (cải tiến 30):
+// - Trường `usage` của phản hồi API (prompt_tokens/completion_
+//   tokens) là dữ kiện thật quý giá cho sổ sách của ai-os, nhưng
+//   stdout của script là ĐẦU RA CỦA VIỆC (còn là nguyên liệu cho
+//   ngữ cảnh phụ thuộc + thu hoạch bộ nhớ) nên usage TUYỆT ĐỐI
+//   không được in ra đó. Thay vào đó: khi biến môi trường
+//   AIOS_USAGE_FILE được đặt (ai-os AgentWorker đặt cho mọi lần
+//   chạy agent; giá trị chỉ là TÊN FILE hiểu theo thư mục làm
+//   việc của lần chạy — thư mục riêng của việc ở mọi backend
+//   sandbox), script ghi vào file đó một JSON nhỏ
+//   {model, inputTokens, outputTokens} — và chỉ khi phản hồi có
+//   ít nhất một số token hợp lệ; API không trả usage thì không
+//   ghi file nào. Ghi file là việc phụ TỐT-NHẤT-CÓ-THỂ: lỗi ghi
+//   (đường dẫn không ghi được...) bị nuốt lặng lẽ, câu trả lời
+//   vẫn in và mã thoát vẫn 0 — usage không bao giờ được phép làm
+//   hỏng một lần chạy thành công.
+//
 // Cách dùng:
 //   node adapters/openai-agent.mjs --url <endpoint> --model <model> \
 //     [--key-env <TÊN_BIẾN>] [--system <văn bản>] [--timeout <giây>]
@@ -29,8 +46,57 @@
 // Mã thoát: 0 = có câu trả lời; 2 = thiếu cấu hình (khoá/URL/model);
 // 1 = gọi API hỏng (mạng, timeout, HTTP khác 2xx, phản hồi sai dạng).
 
+import { writeFileSync } from "node:fs";
+
 const DEFAULT_KEY_ENV = "AIOS_AGENT_API_KEY";
 const DEFAULT_TIMEOUT_SECONDS = 120;
+
+/** Tên biến môi trường mang đường dẫn file kênh phụ usage (xem đầu file). */
+const USAGE_FILE_ENV = "AIOS_USAGE_FILE";
+
+/**
+ * Ghi số token thật của lần gọi vào file kênh phụ khi ai-os xin
+ * (biến AIOS_USAGE_FILE được đặt): map prompt_tokens →
+ * inputTokens, completion_tokens → outputTokens theo đúng tên
+ * trường WorkerUsage của ai-os; model lấy từ phản hồi, thiếu thì
+ * lùi về model đã cấu hình. Chỉ ghi khi có ÍT NHẤT MỘT số token
+ * hợp lệ (số nguyên ≥ 0) — phản hồi không có usage thì không ghi
+ * file nào, để phía ai-os hiểu là "không đo được" thay vì nhận
+ * một file rỗng nghĩa. Mọi lỗi đều bị nuốt: đây là kênh báo cáo
+ * phụ, không bao giờ được làm hỏng lần chạy.
+ */
+function writeUsageFile(payload, configuredModel) {
+  const usagePath = process.env[USAGE_FILE_ENV];
+  if (typeof usagePath !== "string" || usagePath.length === 0) {
+    return;
+  }
+  const rawUsage = payload?.usage;
+  const validCount = (value) =>
+    typeof value === "number" && Number.isInteger(value) && value >= 0
+      ? value
+      : null;
+  const inputTokens = validCount(rawUsage?.prompt_tokens);
+  const outputTokens = validCount(rawUsage?.completion_tokens);
+  if (inputTokens === null && outputTokens === null) {
+    return;
+  }
+  const model =
+    typeof payload?.model === "string" && payload.model.length > 0
+      ? payload.model
+      : configuredModel;
+  const record = { model };
+  if (inputTokens !== null) {
+    record.inputTokens = inputTokens;
+  }
+  if (outputTokens !== null) {
+    record.outputTokens = outputTokens;
+  }
+  try {
+    writeFileSync(usagePath, `${JSON.stringify(record)}\n`, "utf8");
+  } catch {
+    // Nuốt lặng lẽ — xem kỷ luật ở đầu hàm.
+  }
+}
 
 function parseArgs(argv) {
   const parsed = {
@@ -212,6 +278,9 @@ async function main() {
     );
     return;
   }
+  // Kênh phụ usage (cải tiến 30): ghi số token vào file AIOS_USAGE_FILE
+  // NẾU ai-os xin — không bao giờ in ra stdout/stderr, lỗi ghi bị nuốt.
+  writeUsageFile(payload, model);
   process.stdout.write(content.endsWith("\n") ? content : `${content}\n`);
 }
 
