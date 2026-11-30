@@ -2,6 +2,9 @@
 // Kho giả định nghĩa ngay trong test (lớp ui không import infra, đúng
 // cổng của khung); nhật ký được nạp sẵn các sự kiện kết thúc lần chạy
 // có số đo để kiểm chứng tổng hợp đầu-cuối qua đúng đường CLI.
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Job } from "../domain/job.js";
 import { Kernel } from "../domain/kernel.js";
 import type {
@@ -25,6 +28,7 @@ import type {
 import { memoryEntryId } from "../domain/memory.js";
 import { defaultPolicyConfig, type PolicyConfig } from "../domain/policy.js";
 import { runCli, type CliDeps } from "./cli.js";
+import { isVersionRequest, packageVersion, versionLine } from "./version.js";
 
 class MemStore implements JobStore {
   private jobs: Job[] = [];
@@ -1336,5 +1340,82 @@ describe("CLI — lệnh trace + mục token của stats: file vết OpenTelemet
     expect(await runCli(["stats"], deps, out.out)).toBe(0);
     expect(out.text()).toContain("Chưa có lần chạy nào báo số token");
     expect(out.text()).not.toContain("TỔNG TOKEN");
+  });
+});
+
+describe("CLI — cờ xem phiên bản --version / -v / version (cải tiến 36)", () => {
+  // Phiên bản kỳ vọng đọc từ package.json THẬT của gói — test
+  // không chép cứng số nào, nên bump version là test tự theo.
+  const expectedVersion = (
+    JSON.parse(
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "..",
+          "..",
+          "package.json",
+        ),
+        "utf8",
+      ),
+    ) as { version: string }
+  ).version;
+
+  it("packageVersion() đọc đúng trường version của package.json thật", () => {
+    expect(packageVersion()).toBe(expectedVersion);
+    expect(versionLine()).toBe(`${expectedVersion}\n`);
+  });
+
+  it.each([["--version"], ["-v"], ["version"]])(
+    "%s in đúng một dòng phiên bản khớp package.json và thoát 0",
+    async (flag) => {
+      const deps = makeDeps(new MemJournal());
+      const out = collect();
+      expect(await runCli([flag], deps, out.out)).toBe(0);
+      expect(out.text()).toBe(`${expectedVersion}\n`);
+    },
+  );
+
+  it("chạy được với kho hoàn toàn trống (chưa init gì) và không đụng vào nhân/nhật ký", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const out = collect();
+    expect(await runCli(["--version"], deps, out.out)).toBe(0);
+    expect(out.text()).toBe(`${expectedVersion}\n`);
+    // Không việc nào được tạo, không sự kiện nào được ghi: xem
+    // phiên bản không phải là một thao tác của OS.
+    expect(await deps.kernel.listJobs()).toHaveLength(0);
+    expect(journal.entries).toHaveLength(0);
+  });
+
+  it("isVersionRequest chỉ nhận diện ở vị trí đối số đầu tiên", () => {
+    expect(isVersionRequest(["--version"])).toBe(true);
+    expect(isVersionRequest(["-v"])).toBe(true);
+    expect(isVersionRequest(["version"])).toBe(true);
+    expect(isVersionRequest(["version", "--data", "x"])).toBe(true);
+    expect(isVersionRequest([])).toBe(false);
+    expect(isVersionRequest(["add", "--version"])).toBe(false);
+    expect(isVersionRequest(["list", "-v"])).toBe(false);
+    expect(isVersionRequest(["--data", "x", "--version"])).toBe(false);
+  });
+
+  it("--version sau lệnh con giữ nguyên ngữ nghĩa của lệnh con (không bị chặn thành phiên bản)", async () => {
+    const deps = makeDeps(new MemJournal());
+    // add --version: vẫn là add thiếu tham số như trước cải tiến.
+    const outAdd = collect();
+    expect(await runCli(["add", "--version"], deps, outAdd.out)).toBe(1);
+    expect(outAdd.text()).toContain("Thiếu tham số");
+    expect(outAdd.text()).not.toContain(expectedVersion);
+    // list --version: list bỏ qua đối số lạ như trước, in hàng đợi.
+    const outList = collect();
+    expect(await runCli(["list", "--version"], deps, outList.out)).toBe(0);
+    expect(outList.text()).toContain("Hàng đợi trống.");
+  });
+
+  it("help có dòng về --version/version và banner giữ nguyên", async () => {
+    const deps = makeDeps(new MemJournal());
+    const out = collect();
+    expect(await runCli(["help"], deps, out.out)).toBe(0);
+    expect(out.text()).toContain("--version | -v | version");
+    expect(out.text()).toContain("AI OS v0.4 — hệ điều hành cho đội agent tự hành");
   });
 });

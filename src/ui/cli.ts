@@ -25,6 +25,7 @@ import {
 } from "../domain/tracing.js";
 import type { MemoryEntry, TraceSpan } from "../domain/ports.js";
 import { startDashboardServer } from "./dashboard.js";
+import { isVersionRequest, versionLine } from "./version.js";
 
 export interface CliDeps {
   kernel: Kernel;
@@ -276,6 +277,17 @@ Lệnh:
                                   bị sửa/gãy chuỗi (mã thoát 1 nếu gãy)
   stop                            Bật công tắc dừng khẩn cấp (file STOP)
   resume                          Tắt công tắc dừng, OS hoạt động lại
+  --version | -v | version        In PHIÊN BẢN của gói rồi thoát 0: đúng
+                                  một dòng chứa số phiên bản lấy từ trường
+                                  "version" của package.json của chính gói
+                                  (nguồn duy nhất — không chép cứng ở đâu
+                                  khác). Chạy được ở BẤT KỲ thư mục nào:
+                                  điểm khởi động trả lời TRƯỚC khi nạp cấu
+                                  hình, nên không cần thư mục dữ liệu tồn
+                                  tại hay config.json hợp lệ. Chỉ nhận diện
+                                  ở vị trí đối số ĐẦU TIÊN — sau một lệnh
+                                  con (vd add --version) nó vẫn là tham số
+                                  của lệnh con đó như trước
   help                            Hiện trợ giúp này
 `;
 
@@ -305,6 +317,16 @@ async function dispatchCli(
   deps: CliDeps,
   out: (text: string) => void,
 ): Promise<number> {
+  // Yêu cầu xem phiên bản (cải tiến 36): nhận diện ở đối số ĐẦU
+  // TIÊN và trả lời ngay, không đụng vào nhân/nhật ký/cấu hình —
+  // xem phiên bản không bao giờ là việc của OS. Điểm khởi động
+  // (main.ts) còn chặn TRƯỚC cả khâu nạp cấu hình để tiến trình
+  // thật chạy được ở nơi cấu hình hỏng; nhánh này giữ cùng hành
+  // vi cho đường gọi runCli trực tiếp (test, nhúng).
+  if (isVersionRequest(argv)) {
+    out(versionLine());
+    return 0;
+  }
   const [command, ...rest] = argv;
   switch (command) {
     case "add":
