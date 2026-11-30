@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.5.0] — 2026-11-30
+
+### Added
+
 - **Improvement 38: OTLP trace export over HTTP.**
   Improvement 29 recorded spans only to the local
   `<data>/traces.jsonl`; they can now also be shipped

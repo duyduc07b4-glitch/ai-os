@@ -637,15 +637,21 @@ npm run check   # lint + typecheck + dependency rules + 637 tests
 
 ## Status
 
-v0.4.0 — fourth release (2026-11-30). New in v0.4.0: a third
-sandbox backend (local microVMs, improvement 23), the embedded
-tok-forge output filter (24) with dependency-context injection
-(25), a key-hiding proxy for agent jobs (26), a per-job
-verification step (27), long-term project memory for agent jobs
-(28), OpenTelemetry GenAI tracing (29) with real token counts
-delivered by the bundled adapter (30), and configurable
-injection caps with injected-bytes display (31) — each written
-up in the Newest paragraphs below. The core runs and is verified end-to-end (see
+v0.5.0 — fifth release (2026-11-30). New in v0.5.0: a remove
+command for project memory (32), the trace timeline
+(waterfall) on the dashboard (33), verification duration in
+the effort ledger (34), selective per-file worktree merge
+(35), a `--version` flag for the CLI (36), and OTLP trace
+export over HTTP (38) — each written up in the Newest
+paragraphs below. New in v0.4.0: a third sandbox backend
+(local microVMs, improvement 23), the embedded tok-forge
+output filter (24) with dependency-context injection (25),
+a key-hiding proxy for agent jobs (26), a per-job
+verification step (27), long-term project memory for agent
+jobs (28), OpenTelemetry GenAI tracing (29) with real token
+counts delivered by the bundled adapter (30), and
+configurable injection caps with injected-bytes display
+(31). The core runs and is verified end-to-end (see
 `KET-QUA-CHAY-THAT.md` for real recorded runs: safe jobs executed, a
 forbidden job blocked by the gate, STOP engaged and released, job
 priorities/retries, dependencies, recurring jobs, wall-clock schedules
