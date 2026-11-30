@@ -653,15 +653,16 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 660 tests
+npm run check   # lint + typecheck + dependency rules + 692 tests
 ```
 
 ## Status
 
-v0.7.0 — seventh release (2026-11-30). New in v0.7.0:
+v0.8.0 — eighth release (2026-11-30). New in v0.8.0:
+full cron-expression schedules (46) — written up in the
+Newest paragraphs below. New in v0.7.0:
 unmeasured verification is now visible on the web
-dashboard (45) — written up in the Newest paragraphs
-below. New in v0.6.0:
+dashboard (45). New in v0.6.0:
 verification duration on the web dashboard (41), batched
 OTLP trace export (42), and the project-memory write caps
 moved into config (44). New in v0.5.0: a remove

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.8.0] — 2026-11-30
+
+### Added
+
 - **Improvement 46: full cron-expression schedules.** Jobs can
   now carry a standard 5-field cron expression (`add --cron
   "<expr>"`, or the optional cron field on the dashboard's add
