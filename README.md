@@ -380,7 +380,29 @@ node dist/main.js run --cycles 1
 node dist/main.js artifacts <jobId>            # the change manifest: what the copy changed
 node dist/main.js apply-worktree <jobId> --dry-run   # verified merge plan, source untouched
 node dist/main.js apply-worktree <jobId>             # merge it back into the source
+node dist/main.js apply-worktree <jobId> --files README.md,src/app.ts   # selective merge: only these manifest paths
 ```
+
+**Selective merge (improvement 35):** `--files` takes a
+comma-separated list of manifest paths (relative, as shown by
+`artifacts`) and merges only those. Only the selected entries are
+conflict-checked and written — including deletions: a selected
+file the run deleted in the copy is deleted at the source, exactly
+as in a full merge — while a conflict on an unselected file does
+not block the merge, and the result output states that explicitly.
+Everything unselected stays untouched in the source. The job
+record remembers the selectively merged paths
+(`worktreeAppliedFiles`) instead of marking the manifest applied,
+so the remaining paths can be merged later with another `--files`
+call, or with a plain `apply-worktree`, which then merges only
+what remains; re-selecting an already-merged path is a clear
+error rather than a fake conflict, and the manifest is marked
+applied only once every path has been merged. The selection is
+validated before anything is planned or written — absolute paths,
+paths containing `..`, and paths not in the manifest are rejected
+and nothing is merged. The `job.worktree.applied` journal event of
+a selective merge lists the merged files and how many changes were
+skipped.
 
 **Verification step (verify command):** `add --verify "<command>"`
 gives a job a judge of its own (the planner/worker/judge pattern).
@@ -547,7 +569,7 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 | `add --title <t> --kind agent --prompt <p>` | Enqueue an agent job (same options); the prompt goes over stdin to the configured external agent command — or into its argv at the `"{prompt}"` placeholder if the configured args contain one. |
 | `list` | List all jobs and their states (done jobs include their artifact count). |
 | `artifacts <jobId>` | List a done job's output files: name, full path, size, SHA-256, mtime. Files over 100 MB are listed without a hash. For a **worktree job**, also prints the change manifest of the latest run against its source directory (added / modified / deleted with the copy-side SHA-256; files over the hash threshold are compared by size only) — printed even when the job failed, because the manifest is the basis for the operator's merge-or-discard decision. |
-| `apply-worktree <jobId> [--dry-run]` | Merge a worktree job's latest change manifest back into its source directory — operator-invoked only, the OS never merges on its own. First **verifies the source is untouched since the run**: modified/deleted files must still match the source-side SHA-256 recorded in the manifest (symlinks: the recorded target), added files must still be absent, and the content to write (snapshotted when the manifest was computed) must still match the copy-side hash. Any conflict or unverifiable entry **aborts the whole merge — nothing is written** — and is listed with its reason. Files over the 100 MB hash threshold have no content snapshot and are reported as not mergeable. Manifests recorded before this feature lack source-side hashes and are refused by default. On success the job record is marked as applied (a second merge is refused) and a `job.worktree.applied` journal event records the counts. `--dry-run` prints the verified plan only. |
+| `apply-worktree <jobId> [--dry-run] [--files <p1,p2,...>]` | Merge a worktree job's latest change manifest back into its source directory — operator-invoked only, the OS never merges on its own. First **verifies the source is untouched since the run**: modified/deleted files must still match the source-side SHA-256 recorded in the manifest (symlinks: the recorded target), added files must still be absent, and the content to write (snapshotted when the manifest was computed) must still match the copy-side hash. Any conflict or unverifiable entry **aborts the whole merge — nothing is written** — and is listed with its reason. Files over the 100 MB hash threshold have no content snapshot and are reported as not mergeable. Manifests recorded before this feature lack source-side hashes and are refused by default. On success the job record is marked as applied (a second merge is refused) and a `job.worktree.applied` journal event records the counts. `--dry-run` prints the verified plan only. `--files` merges selectively: only the listed manifest paths are verified and written (conflicts on unselected files do not block; a selected deletion deletes at the source), the rest stays untouched and unmarked so it can be merged later; absolute paths, `..` escapes and unknown paths are rejected before anything is written. |
 | `run [--cycles <n>]` | Run n heartbeat cycles (default 1). |
 | `serve [--interval <s>] [--max-cycles <n>]` | Daemon mode: heartbeat loops, picking up jobs enqueued mid-run; ends at the cycle cap (default 0 = unlimited) or the moment STOP engages. |
 | `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. For agent jobs whose latest run had context injected, one extra line per job: `ngữ cảnh đã tiêm: X byte (phụ thuộc) + Y byte (bộ nhớ)` (each side shown only when that side was actually injected; the dashboard's outputs section shows the same figures). |
@@ -965,6 +987,37 @@ verification segment on a job's line — and on the totals
 line — only when that job actually has verified runs, so
 output for never-verified jobs is unchanged.
 Tests 594 → 603 passed / 5 skipped.
+Newest (selective per-file worktree merge,
+improvement 35): `apply-worktree` (improvement 19)
+gains `--files <path1,path2,...>` to merge only some of
+a worktree job's manifest paths back to the source.
+Only the selected entries are conflict-checked and
+written — a file the run deleted is deleted at the
+source when selected, while a conflict on an
+UNSELECTED file does not block the merge and the
+result output says exactly that. Unselected changes
+stay untouched in the source. The job record gains
+`worktreeAppliedFiles` (old records load with an
+empty list): the paths merged selectively are
+remembered instead of the manifest being marked
+applied, so the rest can be merged later with another
+`--files` call — or a plain `apply-worktree`, which
+then merges only what remains. Re-selecting an
+already-merged path is a clear error, not a fake
+conflict; the manifest is marked applied only once
+every path has been merged. Paths are validated
+before anything is planned or written: absolute
+paths, `..` escapes and paths not in the manifest are
+rejected with nothing merged (atomic at the decision
+level). Without `--files` on a never-partially-merged
+manifest, behaviour, messages and journal events are
+exactly improvement 19's. The `job.worktree.applied`
+journal event of a selective merge lists the merged
+files and the number of skipped changes, and the CLI
+prints the same selection note. Selection state lives
+on the job record only — the merge engine itself is
+unchanged apart from taking an optional path filter.
+Tests 603 → 612 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted

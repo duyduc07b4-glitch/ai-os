@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 35: selective per-file worktree merge.**
+  `apply-worktree` (improvement 19) gains
+  `--files <path1,path2,...>`: only the listed manifest
+  paths are conflict-checked and merged back to the
+  source — a selected file the run deleted in the copy
+  is deleted at the source exactly as in a full merge —
+  while unselected changes stay untouched in the source
+  and a conflict on an unselected file does not block
+  the merge (the CLI note and the refusal/success
+  messages say so explicitly). The selection is
+  validated by a pure helper before anything is planned
+  or written: absolute paths, backslash/drive-letter
+  forms, `..` segments escaping the tree, empty entries
+  and paths not present in the manifest are all clear
+  errors with nothing merged (atomic at the decision
+  level); the merge applier re-checks the selection as
+  defense in depth, and its deletion-geometry guard now
+  considers only the selected deletions. The job record
+  gains `worktreeAppliedFiles` (pre-35 records load
+  with an empty list): a selective merge records the
+  merged paths there instead of marking the manifest
+  applied, so the remaining paths can be merged later —
+  by another `--files` call or by a plain
+  `apply-worktree`, which then targets only what
+  remains. Re-selecting an already-merged path is a
+  clear error rather than a fake conflict, and the
+  manifest is marked applied only when the merged set
+  covers every manifest path. The `job.worktree.applied`
+  journal event of a selective merge lists the merged
+  files and the number of skipped changes; a completing
+  merge's event says the manifest is now fully merged.
+  Without `--files` on a never-partially-merged
+  manifest, behaviour, messages and journal events are
+  byte-for-byte improvement 19's (locked by an exact
+  message assertion in the tests). `artifacts` also
+  notes which paths were already merged selectively.
+  Tests 603 → 612 passed / 5 skipped.
 - **Improvement 34: verification duration in the effort
   ledger.** The verification step of improvement 27 was
   the one part of a run the effort ledger did not
