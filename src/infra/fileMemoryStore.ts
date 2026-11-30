@@ -29,9 +29,26 @@
 // ráp truyền cùng một thể hiện khoá với nhân và nhật ký — tính
 // lồng nhau của khoá xử lý việc nhân gọi kho trong lúc đang giữ
 // khoá của chu kỳ). Không có khoá (test) thì ghi thẳng.
+//
+// XOÁ MỤC (cải tiến 32, cổng remove): ghi LẠI toàn bộ file trừ
+// mục bị xoá, bằng bộ ghi NGUYÊN TỬ của OS (infra/atomicWrite —
+// file tạm cùng thư mục + fsync + đổi tên + fsync thư mục, đúng
+// kỷ luật của file hàng đợi): OS tắt giữa chừng thì người đọc
+// thấy hoặc bản cũ nguyên vẹn hoặc bản mới nguyên vẹn, không
+// bao giờ thấy file viết dở — tính chịu-hỏng của file JSONL
+// được giữ, và định dạng không đổi (file sau xoá vẫn chỉ chứa
+// dòng-mục thuần, tầng đọc không phải biết gì về việc xoá).
+// KHÔNG dùng dòng "tombstone" đánh dấu đã xoá: nó thêm một
+// dạng dòng thứ hai vào file khiến mọi bộ đọc phải gánh mãi,
+// và một tombstone bị CỤT do ghi dở sẽ bị tầng đọc bỏ qua —
+// mục đã xoá lặng lẽ sống lại. Dấu vết kiểm toán của việc xoá
+// nằm ở NHẬT KÝ có chuỗi băm (sự kiện memory.removed do nhân
+// ghi), không nằm trong file kho này.
 import { mkdir, open, readFile, truncate } from "node:fs/promises";
 import { dirname } from "node:path";
+import { memoryEntryId } from "../domain/memory.js";
 import type { DataLock, MemoryEntry, MemoryStore } from "../domain/ports.js";
+import { writeFileAtomic } from "./atomicWrite.js";
 
 /** Lỗi kho nhớ hỏng Ở GIỮA file — khác hẳn dòng cụt cuối do ghi dở. */
 export class MemoryCorruptionError extends Error {
@@ -128,6 +145,44 @@ export class FileMemoryStore implements MemoryStore {
       return;
     }
     await write();
+  }
+
+  /**
+   * Xoá (các) mục mang định danh `id` (cổng MemoryStore.remove,
+   * cải tiến 32): đọc + tách file như list(), lọc bỏ mục khớp
+   * định danh, rồi ghi lại phần còn lại bằng writeFileAtomic —
+   * xem ghi chú ở đầu file về lý do chọn ghi-lại-nguyên-tử thay
+   * vì tombstone. Không mục nào khớp → trả null và KHÔNG ghi
+   * lại gì (file giữ nguyên từng byte). File có đoạn cụt cuối
+   * do ghi dở: đoạn cụt vốn đã bị tầng đọc bỏ qua, và lần ghi
+   * lại này dọn nó luôn (cảnh báo vẫn được lưu vào
+   * lastTruncatedTail như ở append). Toàn bộ bước đọc-lọc-ghi
+   * nằm trong khoá dữ liệu như append, nên một lần xoá không
+   * bao giờ chen giữa hai lần ghi thêm của tiến trình khác.
+   */
+  async remove(id: string): Promise<MemoryEntry | null> {
+    const run = async (): Promise<MemoryEntry | null> => {
+      const parsed = this.parseRaw(await this.readRaw());
+      this.lastTruncatedTail = parsed.truncatedTail;
+      const removed = parsed.entries.filter(
+        (entry) => memoryEntryId(entry) === id,
+      );
+      if (removed.length === 0) {
+        return null;
+      }
+      const remaining = parsed.entries.filter(
+        (entry) => memoryEntryId(entry) !== id,
+      );
+      const content = remaining
+        .map((entry) => `${JSON.stringify(entry)}\n`)
+        .join("");
+      await writeFileAtomic(this.filePath, content);
+      return removed[0] ?? null;
+    };
+    if (this.lock) {
+      return this.lock.withLock(run);
+    }
+    return run();
   }
 
   /** Đọc thô file kho; chưa có file thì coi như rỗng. */
