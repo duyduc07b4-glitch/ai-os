@@ -1341,6 +1341,18 @@ Still on the roadmap:
 a remote microVM sandbox backend, and a dedicated restricted
 OS user for workers on the namespace backend.
 
+Also on the roadmap: **plugging in a real AI brain later**.
+ai-os is deliberately designed so that an external agent/model
+can be attached afterwards and the system becomes
+self-operating — scanning for work, proposing its own jobs,
+running them under verification, and recording lessons into
+project memory. The design (in Vietnamese) is written up in
+[`BRAIN-DESIGN.md`](BRAIN-DESIGN.md): stage A (this design) is
+done; stage B (building the director/senses/learning-loop
+frame, runnable with any external agent command, no API key
+needed) and stage C (attaching a real brain — the owner's
+decision on API key and spend) are **designed, not built**.
+
 Design document (Vietnamese): [`KIEN-TRUC.md`](KIEN-TRUC.md).
 
 ## License

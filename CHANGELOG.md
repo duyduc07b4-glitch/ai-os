@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Brain-plug design document (`BRAIN-DESIGN.md`) — design
+  only, not a runnable feature.** A Vietnamese design for
+  attaching a real AI brain to ai-os later: the closed
+  self-operating loop (scan → brain evaluates → enqueue →
+  sandboxed run → verification → lessons into project
+  memory), the sockets that already exist for it
+  (improvements 22, 26, 27, 28/32/44, 29/30, 31/44, 46, 47),
+  the four pieces designed here but **not built** (a
+  "director" job kind whose output is new jobs under a strict
+  in/out contract and per-run generation caps, standardized
+  "sense" scan commands with structured output, a learning
+  loop turning verification results and the effort ledger
+  into memory entries with measurable criteria, and the
+  safety fence for a brain: per-cycle budgets, network off by
+  default, the existing policy gate, everything in the
+  hash-chained journal), and a three-stage roadmap (A design
+  — this document; B frame, runnable with any external agent
+  command and no API key; C a real brain, gated on the
+  owner's API-key and spending decision). No code changed.
 - **Improvement 47: multiple queues.** Jobs can now belong to
   a named queue (`add --queue <name>`, or the optional queue
   field on the dashboard's add form); the job record gains a
