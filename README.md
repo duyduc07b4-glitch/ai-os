@@ -179,7 +179,7 @@ these keys out changes nothing:
 | --- | --- | --- | --- |
 | `agentContextPerDependencyChars` | 3,000 | integer 1 – 100,000 | Max characters of *each* finished dependency's output injected into an agent prompt (improvement 25). |
 | `agentContextTotalChars` | 8,000 | integer 1 – 1,000,000 | Max characters of dependency output injected in total. Each part's effective cap is `min(per-dependency, remaining total)`, so a total below the per-part cap is valid — the total is then the binding one. |
-| `memoryPerEntryChars` | 1,000 | integer 1 – 100,000 | Max characters of *each* project-memory entry injected into an agent prompt (improvement 28). Injection (read) cap only — the memory *write* caps stay hard-coded. |
+| `memoryPerEntryChars` | 1,000 | integer 1 – 100,000 | Max characters of *each* project-memory entry injected into an agent prompt (improvement 28). Injection (read) cap only — the memory *write* caps are the separate keys in the next table (improvement 44). |
 | `memoryTotalChars` | 4,000 | integer 1 – 1,000,000 | Max characters of memory content injected in total; same `min(...)` rule as the dependency pair. |
 
 A non-integer or out-of-range value is a startup error
@@ -187,6 +187,24 @@ A non-integer or out-of-range value is a startup error
 value) — the OS refuses to start rather than silently misread a
 cap. Truncation notes inside the prompt name the *effective* total
 cap, so an agent can tell a configured 250 from the default 8,000.
+
+**Memory write caps (improvement 44):** the three limits on the
+*write* side of the project-memory store (improvement 28) are
+configurable with the same discipline — the defaults are exactly
+the values that used to be hard-coded constants, so leaving these
+keys out changes nothing:
+
+| Key | Default | Valid range | Meaning |
+| --- | --- | --- | --- |
+| `memoryWriteMaxEntriesPerRun` | 5 | integer 1 – 1,000 | Max memory entries one agent run may write into the store; further proposals are skipped with a `job.memory.skipped` journal event, as before. |
+| `memoryWriteMaxEntryChars` | 1,000 | integer 1 – 100,000 | Max characters of one entry's content at write time; longer content is skipped whole (never truncated — cutting mid-sentence would corrupt a fact). |
+| `memoryWriteMaxStoreChars` | 200,000 | integer 1 – 10,000,000 | Max total store size in characters (topic + content of every entry); once reached, new entries are skipped until the operator removes some with `memory remove`. |
+
+Out-of-range values fail startup exactly like the injection caps
+above, and the skip reasons recorded in the journal name the
+*effective* cap, so a configured limit is distinguishable from the
+default in the log. The operator's own `memory add` goes through
+the same three caps, as it always has.
 
 **Agent workers:** jobs of kind `agent` carry a prompt instead of
 a shell command. Configure an external agent command in the same
@@ -635,7 +653,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 647 tests
+npm run check   # lint + typecheck + dependency rules + 658 tests
 ```
 
 ## Status
@@ -1149,6 +1167,31 @@ partial trace. The `tracingExport` config is
 unchanged — same shape, same validation, absent or
 `null` still means no exporter and no network.
 Tests 642 → 647 passed / 5 skipped.
+Newest (memory write caps in config, improvement 44):
+improvement 31 moved the memory *injection* (read) caps
+into config but left the three *write* caps of the
+project-memory store as constants in the domain. They
+are config keys now — `memoryWriteMaxEntriesPerRun`
+(5), `memoryWriteMaxEntryChars` (1,000) and
+`memoryWriteMaxStoreChars` (200,000) — with defaults
+exactly equal to the old constants, so an existing
+config.json behaves byte-for-byte as before. The
+kernel builds the effective write-cap set from
+`PolicyConfig` and hands it to the same pure planner
+(`planMemoryWrites`) on both write paths — agent
+harvest and the operator's `memory add` — and the
+skip reasons written to the journal
+(`job.memory.skipped`) name the *effective* cap, not
+the constant. Validation follows the improvement-31
+pattern exactly: a pure finder
+(`findInvalidMemoryWriteCap`) over a ranges table,
+checked at the composition root, where a non-integer
+or out-of-range value is a `ConfigFileError` naming
+the field and refuses startup. The topic cap (120
+characters, topics are truncated labels rather than
+rejected) stays a constant — it is a formatting rule,
+not a capacity limit.
+Tests 647 → 658 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted

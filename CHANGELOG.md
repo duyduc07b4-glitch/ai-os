@@ -56,6 +56,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `tracingExport` config is untouched — same `{url,
   timeoutMs}` shape, same validation, absent/`null` still
   means no exporter and no network at all.
+- **Improvement 44: project-memory write caps moved into
+  config.** Improvement 31 made the memory *injection*
+  (read) caps configurable but left the three *write* caps
+  of the improvement-28 memory store as hard-coded
+  constants. They are now `PolicyConfig` keys —
+  `memoryWriteMaxEntriesPerRun` (default 5, range
+  1–1,000), `memoryWriteMaxEntryChars` (default 1,000,
+  range 1–100,000) and `memoryWriteMaxStoreChars`
+  (default 200,000, range 1–10,000,000) — with defaults
+  exactly equal to the old constants, so a config file
+  without the new keys behaves byte-for-byte as before.
+  `planMemoryWrites` and `describeMemorySkipReason` take
+  an optional `MemoryWriteCaps` set (defaulting to the
+  old constants); the kernel builds the effective set
+  from config and passes it on both write paths (agent
+  harvest and the operator's `memory add`), so journal
+  skip reasons now name the *effective* cap. Validation
+  mirrors improvement 31: `MEMORY_WRITE_CAP_RANGES` +
+  the pure `findInvalidMemoryWriteCap` finder, checked
+  at startup in the composition root — a non-integer or
+  out-of-range value is a `ConfigFileError` naming the
+  field and the OS refuses to start. The 120-character
+  topic cap stays a constant (topics are truncated
+  labels, not rejected content — a formatting rule, not
+  a capacity limit), and the injection caps of
+  improvement 31 are unchanged.
 
 ## [0.5.0] — 2026-11-30
 
