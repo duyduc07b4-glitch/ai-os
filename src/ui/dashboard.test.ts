@@ -23,14 +23,20 @@ import type {
   JobStore,
   Sleeper,
   StopSignal,
+  TraceSpan,
+  TraceStore,
   WorkerResult,
   WorkerRunner,
 } from "../domain/ports.js";
 import { defaultPolicyConfig } from "../domain/policy.js";
+import { buildStatusReport } from "../domain/report.js";
+import { buildRunSpans } from "../domain/tracing.js";
 import {
   durationLabel,
   fetchDashboardPage,
+  renderDashboardPage,
   renderJobOutputsSection,
+  renderTraceTimelineSection,
   startDashboardServer,
   type DashboardDeps,
 } from "./dashboard.js";
@@ -946,5 +952,211 @@ describe("Bảng điều khiển — dòng ngữ cảnh đã tiêm ở mục đ�
     expect(withoutMap).not.toContain("Ngữ cảnh đã tiêm");
     const emptyMap = renderJobOutputsSection([doneJob("agent: xong.")], {});
     expect(emptyMap).not.toContain("Ngữ cảnh đã tiêm");
+  });
+});
+
+describe("Bảng điều khiển — dòng thời gian tracing (cải tiến 33)", () => {
+  function traceJob(): Job {
+    return createJob({
+      id: "job-trace-1",
+      title: "Việc agent giả",
+      kind: "agent",
+      commandLine: "prompt giả",
+      cost: 1,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    });
+  }
+
+  /**
+   * Một lần chạy agent 4 giây (01:00:00 → 01:00:04) kèm bước
+   * kiểm chứng 1 giây ở cuối (01:00:03 → 01:00:04), có usage —
+   * span dựng bằng đúng bộ dựng của domain (cải tiến 29).
+   */
+  function fakeRunSpans(): TraceSpan[] {
+    return buildRunSpans({
+      job: { id: "job-trace-1", kind: "agent" },
+      startedAt: "2026-11-30T01:00:00.000Z",
+      finishedAt: "2026-11-30T01:00:04.000Z",
+      ok: true,
+      timedOut: false,
+      verifyFailed: false,
+      exitCode: 0,
+      usage: { model: "model-gia-1", inputTokens: 120, outputTokens: 45 },
+      promptChars: 42,
+      outputChars: 100,
+      verify: {
+        startedAt: "2026-11-30T01:00:03.000Z",
+        finishedAt: "2026-11-30T01:00:04.000Z",
+        ok: true,
+        exitCode: 0,
+      },
+      seed: "job-trace-1|2026-11-30T01:00:00.000Z|0",
+    });
+  }
+
+  it("(a) có span: mục hiện tên span gốc, trạng thái ĐẠT, thời lượng, model + token, và thanh chiếm toàn cửa sổ", () => {
+    const html = renderTraceTimelineSection(fakeRunSpans(), [traceJob()]);
+    expect(html).toContain("Dòng thời gian lần chạy gần nhất");
+    expect(html).toContain("Việc agent giả");
+    expect(html).toContain("invoke_agent");
+    expect(html).toContain("[ĐẠT]");
+    expect(html).toContain("4s");
+    expect(html).toContain("model model-gia-1");
+    expect(html).toContain("token vào 120, ra 45");
+    // Span gốc phủ toàn bộ cửa sổ của lần chạy: trái 0%, rộng 100%.
+    expect(html).toContain("left:0%;width:100%");
+    expect(html).toContain("background:#0a6c03");
+  });
+
+  it("(b) span con kiểm chứng: thụt vào, có ký hiệu ↳ + nhãn kiểm chứng, thanh đặt đúng tỉ lệ trong cửa sổ", () => {
+    const html = renderTraceTimelineSection(fakeRunSpans(), [traceJob()]);
+    expect(html).toContain('style="margin-left:2rem;"');
+    expect(html).toContain("↳ execute_tool");
+    expect(html).toContain("kiểm chứng");
+    // Kiểm chứng chạy ở giây thứ 3–4 trong cửa sổ 4 giây: trái 75%, rộng 25%.
+    expect(html).toContain("left:75%;width:25%");
+  });
+
+  it("(a') lần chạy lỗi: nhãn LỖI và thanh màu đỏ", () => {
+    const spans = buildRunSpans({
+      job: { id: "job-trace-1", kind: "shell" },
+      startedAt: "2026-11-30T02:00:00.000Z",
+      finishedAt: "2026-11-30T02:00:02.000Z",
+      ok: false,
+      timedOut: false,
+      verifyFailed: false,
+      exitCode: 1,
+      promptChars: 10,
+      outputChars: 20,
+      seed: "job-trace-1|2026-11-30T02:00:00.000Z|1",
+    });
+    const html = renderTraceTimelineSection(spans, [traceJob()]);
+    expect(html).toContain("execute_tool");
+    expect(html).toContain("[LỖI]");
+    expect(html).toContain("background:#b00020");
+    expect(html).toContain("mã thoát 1");
+  });
+
+  it("(c) không có span: mục vắng hẳn — cả ở hàm dựng mục lẫn trang đầy đủ không truyền traces", () => {
+    expect(renderTraceTimelineSection([], [traceJob()])).toBe("");
+    const report = buildStatusReport([], [], false, defaultPolicyConfig);
+    const chain = {
+      ok: true,
+      total: 0,
+      protectedCount: 0,
+      unprotectedCount: 0,
+      brokenAt: null,
+      reason: null,
+    };
+    const page = renderDashboardPage(report, chain, "2026-11-30T03:00:00.000Z");
+    expect(page).not.toContain("Dòng thời gian lần chạy gần nhất");
+    // Trang có truyền traces thì mục xuất hiện đúng vị trí sau mục đầu ra.
+    const withTraces = renderDashboardPage(
+      report,
+      chain,
+      "2026-11-30T03:00:00.000Z",
+      undefined,
+      fakeRunSpans(),
+    );
+    expect(withTraces).toContain("Dòng thời gian lần chạy gần nhất");
+  });
+
+  it("(d) ký tự đặc biệt trong tên model được escape — không phá HTML", () => {
+    const spans = buildRunSpans({
+      job: { id: "job-trace-1", kind: "agent" },
+      startedAt: "2026-11-30T01:00:00.000Z",
+      finishedAt: "2026-11-30T01:00:01.000Z",
+      ok: true,
+      timedOut: false,
+      verifyFailed: false,
+      exitCode: 0,
+      usage: { model: '<script>alert("gia")</script>', inputTokens: 1, outputTokens: 2 },
+      promptChars: 1,
+      outputChars: 1,
+      seed: "job-trace-1|escape|0",
+    });
+    const html = renderTraceTimelineSection(spans, [traceJob()]);
+    expect(html).not.toContain("<script>alert");
+    expect(html).toContain("&lt;script&gt;alert(&quot;gia&quot;)&lt;/script&gt;");
+  });
+
+  it("trần hiển thị: 7 lần chạy có span chỉ hiện 5 lần gần nhất", () => {
+    const spans: TraceSpan[] = [];
+    for (let i = 0; i < 7; i += 1) {
+      spans.push(
+        ...buildRunSpans({
+          job: { id: "job-trace-1", kind: "shell" },
+          startedAt: `2026-11-30T0${i}:00:00.000Z`,
+          finishedAt: `2026-11-30T0${i}:00:01.000Z`,
+          ok: true,
+          timedOut: false,
+          verifyFailed: false,
+          exitCode: 0,
+          promptChars: 1,
+          outputChars: 1,
+          seed: `job-trace-1|run-${i}`,
+        }),
+      );
+    }
+    const html = renderTraceTimelineSection(spans, [traceJob()]);
+    expect(html.split('class="trace-run"')).toHaveLength(6); // 5 khối + phần đầu
+  });
+
+  /** Kho vết giả trong bộ nhớ cho test tích hợp qua fetchDashboardPage. */
+  class MemTraceStore implements TraceStore {
+    spans: TraceSpan[] = [];
+    async list(): Promise<TraceSpan[]> {
+      return [...this.spans];
+    }
+    async append(span: TraceSpan): Promise<void> {
+      this.spans.push(span);
+    }
+  }
+
+  it("tích hợp: nhân có kho vết + tracing bật → trang qua fetchDashboardPage hiện mục dòng thời gian; nhân không lắp kho vết → mục vắng", async () => {
+    const hasher = new StubHasher();
+    const journal = new FakeJournal(hasher);
+    const stop = new FakeStopSignal();
+    const traceStore = new MemTraceStore();
+    const kernel = new Kernel({
+      store: new FakeJobStore(),
+      journal,
+      stopSignal: stop,
+      workers: { mock: new FakeWorker(), shell: new FakeWorker() },
+      clock: new FakeClock(),
+      idGen: new SeqIdGen(),
+      sleeper: { sleep: () => Promise.resolve() } satisfies Sleeper,
+      config: { ...defaultPolicyConfig, tracing: true },
+      traceStore,
+    });
+    await kernel.enqueue({
+      title: "Việc có vết",
+      kind: "mock",
+      commandLine: "echo ok",
+    });
+    await kernel.runHeartbeat(1);
+    expect(traceStore.spans.length).toBeGreaterThan(0);
+    const deps: DashboardDeps = {
+      kernel,
+      journal,
+      hasher,
+      config: defaultPolicyConfig,
+      isStopped: () => stop.isStopped(),
+      engageStop: () => {
+        stop.stopped = true;
+        return Promise.resolve();
+      },
+      authToken: TEST_TOKEN,
+    };
+    const html = await fetchDashboardPage(deps);
+    expect(html).toContain("Dòng thời gian lần chạy gần nhất");
+    expect(html).toContain("execute_tool");
+    expect(html).toContain("Việc có vết");
+
+    // Fixture chuẩn (nhân không lắp kho vết): trang giữ nguyên, mục vắng.
+    const fx = makeFixture();
+    await seedScenario(fx);
+    const plain = await fetchDashboardPage(fx.deps);
+    expect(plain).not.toContain("Dòng thời gian lần chạy gần nhất");
   });
 });

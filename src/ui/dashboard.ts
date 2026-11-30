@@ -41,7 +41,7 @@ import type { Job } from "../domain/job.js";
 import { verifyChain, type ChainReport } from "../domain/journalChain.js";
 import type { Kernel } from "../domain/kernel.js";
 import { formatWeekday } from "../domain/wallclock.js";
-import type { Hasher, Journal } from "../domain/ports.js";
+import type { Hasher, Journal, TraceSpan } from "../domain/ports.js";
 import type { PolicyConfig } from "../domain/policy.js";
 import {
   buildStatusReport,
@@ -50,6 +50,10 @@ import {
   type StatusReport,
 } from "../domain/report.js";
 import { computeRunStats, formatDurationMs } from "../domain/stats.js";
+import {
+  AI_OS_JOB_ID_ATTRIBUTE,
+  spanDurationMs,
+} from "../domain/tracing.js";
 
 /**
  * Các cổng dashboard cần. Khác bản chỉ đọc cũ ở hai điểm: `authToken`
@@ -71,6 +75,8 @@ export interface DashboardDeps {
 export const DASHBOARD_RECENT_JOBS = 10;
 /** Số sự kiện nhật ký gần nhất hiển thị. */
 export const DASHBOARD_RECENT_EVENTS = 10;
+/** Số lần chạy (vết) gần nhất hiển thị ở mục dòng thời gian tracing. */
+export const DASHBOARD_RECENT_TRACES = 5;
 
 /** Tên cookie phiên. Giá trị là mã phiên ngẫu nhiên — không phải token. */
 const SESSION_COOKIE = "ai-os-session";
@@ -290,6 +296,156 @@ export function renderJobOutputsSection(
   return `\n<h2>Đầu ra của việc gần nhất</h2>\n${blocks}\n`;
 }
 
+/** Mốc của span theo mili-giây epoch, đọc từ trường nano dạng chuỗi; null khi không đọc được. */
+function spanStartMs(span: TraceSpan): number | null {
+  try {
+    return Number(BigInt(span.startTimeUnixNano) / 1_000_000n);
+  } catch {
+    return null;
+  }
+}
+
+function spanEndMs(span: TraceSpan): number | null {
+  try {
+    return Number(BigInt(span.endTimeUnixNano) / 1_000_000n);
+  } catch {
+    return null;
+  }
+}
+
+/** Phần trăm làm tròn 2 số lẻ cho style của thanh dòng thời gian. */
+function timelinePct(part: number, whole: number): string {
+  if (whole <= 0) {
+    return "0";
+  }
+  return String(Math.round((part / whole) * 10000) / 100);
+}
+
+/**
+ * Mục DÒNG THỜI GIAN (waterfall) của tracing trên bảng điều
+ * khiển (cải tiến 33): đưa các span của file vết (cải tiến 29 —
+ * trước nay chỉ đọc được bằng lệnh `trace` ở CLI) lên web. Tối
+ * đa DASHBOARD_RECENT_TRACES lần chạy gần nhất có span, lần mới
+ * nhất hiện trước; mỗi lần chạy là một khối: tiêu đề (tên việc
+ * tra từ danh sách việc, mốc bắt đầu, đầu traceId) rồi mỗi span
+ * một hàng — nhãn (tên span theo quy ước GenAI, trạng thái
+ * ĐẠT/LỖI như lệnh `trace`, thời lượng tính từ chính hai mốc
+ * nano của span, model/số token/mã thoát CHỈ khi span mang các
+ * thuộc tính đó) và một thanh ngang đặt theo tỉ lệ thời gian
+ * trong cửa sổ của cả lần chạy. Span con (bước kiểm chứng) thụt
+ * vào 2rem và mang nhãn "(kiểm chứng)". Màu thanh theo trạng
+ * thái: xanh = OK, đỏ = ERROR (đúng hai màu .ok/.bad của trang).
+ *
+ * Thuần HTML/CSS do máy chủ dựng, style để NGAY trong thuộc
+ * tính của từng thanh (không thêm luật CSS nào vào khối <style>
+ * chung) — nên khi không có span nào, hàm trả "" và trang giữ
+ * nguyên từng byte như trước. Mọi dữ liệu lấy từ span (tên
+ * span, model) đều qua escapeHtml như mọi dữ liệu khác trên
+ * trang: span là dữ liệu quan trắc, không phải HTML.
+ */
+export function renderTraceTimelineSection(
+  spans: TraceSpan[],
+  jobs: Job[],
+): string {
+  if (spans.length === 0) {
+    return "";
+  }
+  // Nhóm span theo vết (một lần chạy = một traceId), giữ thứ tự
+  // xuất hiện trong file vết (lần chạy cũ → mới).
+  const traces = new Map<string, TraceSpan[]>();
+  for (const span of spans) {
+    const group = traces.get(span.traceId) ?? [];
+    group.push(span);
+    traces.set(span.traceId, group);
+  }
+  const recent = [...traces.entries()].slice(-DASHBOARD_RECENT_TRACES).reverse();
+  const titleById = new Map(jobs.map((job) => [job.id, job.title]));
+
+  const blocks = recent.map(([traceId, group]) => {
+    // Span gốc trước, span con sau — như lệnh `trace`.
+    const ordered = [...group].sort((a, b) => {
+      if (a.parentSpanId === undefined && b.parentSpanId !== undefined) {
+        return -1;
+      }
+      if (a.parentSpanId !== undefined && b.parentSpanId === undefined) {
+        return 1;
+      }
+      return 0;
+    });
+    const root = ordered.find((span) => span.parentSpanId === undefined);
+    const starts = ordered
+      .map(spanStartMs)
+      .filter((ms): ms is number => ms !== null);
+    const ends = ordered
+      .map(spanEndMs)
+      .filter((ms): ms is number => ms !== null);
+    const windowStart = starts.length > 0 ? Math.min(...starts) : 0;
+    const windowEnd = ends.length > 0 ? Math.max(...ends) : windowStart;
+    const windowMs = windowEnd - windowStart;
+
+    const rootJobId = root?.attributes[AI_OS_JOB_ID_ATTRIBUTE];
+    const jobLabel =
+      typeof rootJobId === "string"
+        ? (titleById.get(rootJobId) ?? rootJobId)
+        : "(không rõ việc)";
+    const rootStart = root ? spanStartMs(root) : null;
+    let html =
+      `<div class="trace-run"><h3>${escapeHtml(jobLabel)} ` +
+      `<small>(trace ${escapeHtml(traceId.slice(0, 8))}…` +
+      (rootStart !== null
+        ? `, bắt đầu ${escapeHtml(new Date(rootStart).toISOString())}`
+        : "") +
+      `)</small></h3>`;
+
+    for (const span of ordered) {
+      const isChild = span.parentSpanId !== undefined;
+      const ok = span.status.code === "STATUS_CODE_OK";
+      const extras: string[] = [];
+      if (span.attributes["ai_os.verify"] === true) {
+        extras.push("kiểm chứng");
+      }
+      const model = span.attributes["gen_ai.request.model"];
+      if (typeof model === "string") {
+        extras.push(`model ${model}`);
+      }
+      const inputTokens = span.attributes["gen_ai.usage.input_tokens"];
+      const outputTokens = span.attributes["gen_ai.usage.output_tokens"];
+      if (typeof inputTokens === "number" || typeof outputTokens === "number") {
+        extras.push(
+          `token vào ${typeof inputTokens === "number" ? inputTokens : "—"}, ra ${typeof outputTokens === "number" ? outputTokens : "—"}`,
+        );
+      }
+      const exitCode = span.attributes["ai_os.exit_code"];
+      if (typeof exitCode === "number") {
+        extras.push(`mã thoát ${exitCode}`);
+      }
+      const start = spanStartMs(span);
+      const duration = spanDurationMs(span);
+      const left =
+        windowMs > 0 && start !== null
+          ? timelinePct(start - windowStart, windowMs)
+          : "0";
+      const width =
+        windowMs > 0
+          ? timelinePct(duration ?? 0, windowMs)
+          : "100";
+      html +=
+        `<div${isChild ? ' style="margin-left:2rem;"' : ""}>` +
+        `<div>${isChild ? "↳ " : ""}${escapeHtml(span.name)} ` +
+        `<span class="${ok ? "ok" : "bad"}">[${ok ? "ĐẠT" : "LỖI"}]</span> ` +
+        `${formatDurationMs(duration)}` +
+        (extras.length > 0 ? ` — ${escapeHtml(extras.join(", "))}` : "") +
+        `</div>` +
+        `<div style="position:relative;height:14px;background:#eee;border:1px solid #ccc;margin:0.15rem 0 0.5rem;">` +
+        `<div style="position:absolute;top:2px;height:10px;left:${left}%;width:${width}%;min-width:2px;background:${ok ? "#0a6c03" : "#b00020"};"></div>` +
+        `</div></div>`;
+    }
+    return html + "</div>";
+  });
+
+  return `\n<h2>Dòng thời gian lần chạy gần nhất</h2>\n${blocks.join("\n")}\n`;
+}
+
 /**
  * Dựng trang HTML của bảng điều khiển từ báo cáo + kết quả kiểm chứng
  * chuỗi băm. Hàm thuần (không I/O) để test kiểm chứng nội dung trực tiếp.
@@ -301,6 +457,7 @@ export function renderDashboardPage(
   chain: ChainReport,
   generatedAtIso: string,
   controls?: DashboardControls,
+  traces?: TraceSpan[],
 ): string {
   const counts = report.counts;
   const countRows = (
@@ -404,7 +561,7 @@ ${gateLine}
       ${jobRows}
 </table>
 ${renderJobOutputsSection(recentJobs, report.injections)}
-<h2>Nhật ký gần nhất (${report.recentJournal.length} sự kiện)</h2>
+${renderTraceTimelineSection(traces ?? [], report.jobs)}<h2>Nhật ký gần nhất (${report.recentJournal.length} sự kiện)</h2>
 <ul>
       ${journalItems}
 </ul>
@@ -458,7 +615,26 @@ export async function fetchDashboardPage(
     deps.config,
     runStats,
   );
-  return renderDashboardPage(report, chain, new Date().toISOString(), controls);
+  // Mục DÒNG THỜI GIAN lấy span từ cùng cổng TraceStore mà lệnh
+  // `trace` dùng (Kernel.listTraces) — chỉ đọc, KHÔNG lệ thuộc
+  // công tắc tracing (công tắc chỉ cai việc ghi span mới). Đọc
+  // lỗi (kho vết chưa lắp ở cấu hình chạy này, file vết hỏng
+  // giữa) thì mục vắng hẳn — tiền lệ mục token của lệnh `stats`:
+  // lớp quan trắc phụ không làm hỏng trang chính, và lỗi đọc
+  // vết có bề mặt báo riêng ở lệnh `trace`.
+  let spans: TraceSpan[] = [];
+  try {
+    spans = await deps.kernel.listTraces();
+  } catch {
+    spans = [];
+  }
+  return renderDashboardPage(
+    report,
+    chain,
+    new Date().toISOString(),
+    controls,
+    spans,
+  );
 }
 
 export interface DashboardHandle {
