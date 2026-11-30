@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.7.0] — 2026-11-30
+
+### Added
+
 - **Improvement 45: unmeasured verification is now visible on
   the web dashboard.** Improvement 41 put a job in the status
   report's `verifications` map only when at least one of its
