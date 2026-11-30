@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 34: verification duration in the effort
+  ledger.** The verification step of improvement 27 was
+  the one part of a run the effort ledger did not
+  measure: the run-end record carried only the main run's
+  metrics. A run that goes through verification now
+  records a separate optional `verifyDurationMs` on the
+  same run-end journal event (`job.done` / `job.failed` —
+  a verify-failed run carries it too, since the step did
+  run). The value follows the ledger's source discipline:
+  the verify worker's own monotonic measurement when it
+  reports one (at the assembly point the verify worker is
+  the shell worker), falling back to the wall-clock span
+  around the verify call, and `null` when the step ran
+  but nothing could measure it — never a fabricated 0.
+  The main `durationMs` is unchanged and never includes
+  verification time, so the two numbers add up to the
+  run's whole machine time without either losing its
+  meaning. The field follows the backward-compatibility
+  discipline of the byte fields of improvements 24/25/28:
+  absent entirely on runs that never went through
+  verification (no verify command, or the main run failed
+  first), and outside the journal hash chain's canonical
+  form, so journals written before this change — with or
+  without the field — verify exactly as before.
+  `computeRunStats` aggregates it per job and system-wide
+  as `verifiedRuns` (runs whose record carries the
+  field), `measuredVerifiedRuns` (of those, the ones with
+  a measurement) and `totalVerifyDurationMs` (sum over
+  measured runs; `null` when no verified run measured —
+  the same "unmeasured is null, never 0" honesty as CPU
+  time), and `ai-os stats` prints a verification segment
+  on a job's line and on the totals line only when
+  verified runs exist, leaving output for never-verified
+  jobs byte-for-byte unchanged. Tests 594 → 603 passed /
+  5 skipped.
+
 - **Improvement 33: trace timeline (waterfall) on the
   dashboard.** The tracing spans of improvement 29 were
   only readable through the CLI `trace` command; the web

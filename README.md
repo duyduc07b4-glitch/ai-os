@@ -404,8 +404,11 @@ verify-failed marker for jobs whose latest run went through
 verification, and the dashboard marks such jobs in the queue
 table. Honest limits: verification runs in the job's private
 directory — for worktree jobs that is *not* inside the run's
-copy; the verify run's own duration is not in the effort ledger
-(the ledger keeps the main run's metrics); and under the Docker
+copy; the verify run's own duration is kept out of the run's
+main `durationMs` but is recorded separately in the effort
+ledger as `verifyDurationMs` on the run-end event and
+aggregated by `stats` (improvement 34, see the Status
+section); and under the Docker
 sandbox backend the stdin text is written to the `docker` client
 process, which does not forward stdin into the container (no
 `-i`), so on that backend a verify command should check the
@@ -573,7 +576,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 594 tests
+npm run check   # lint + typecheck + dependency rules + 603 tests
 ```
 
 ## Status
@@ -937,6 +940,31 @@ inline styles only (no new stylesheet rules, no
 JavaScript), and span data (span names, model names) is
 HTML-escaped like every other value on the page.
 Tests 587 → 594 passed / 5 skipped.
+Newest (verification duration in the effort ledger,
+improvement 34): the verification step (improvement 27)
+now has its duration measured and recorded, closing the
+honest limit noted there. When a run goes through
+verification, the run-end journal event's ledger record
+carries a separate optional `verifyDurationMs` — the
+verify worker's own monotonic measurement when it reports
+one (at the assembly point the verify worker is the shell
+worker), falling back to the wall-clock span around the
+verify call, and `null` when the step ran but nothing
+could measure it. The main `durationMs` still measures
+only the job run itself — the two numbers are never
+merged, so old readings keep their meaning. Like the
+byte fields of improvements 24/25/28, the new field sits
+outside the journal hash chain's canonical form, so
+journals written before this change verify exactly as
+before, and runs that never went through verification
+carry no field at all. `stats` aggregates it per job and
+system-wide (`verifiedRuns`, `measuredVerifiedRuns`,
+`totalVerifyDurationMs`, with the same "unmeasured is
+null, never 0" honesty as CPU time) and prints a
+verification segment on a job's line — and on the totals
+line — only when that job actually has verified runs, so
+output for never-verified jobs is unchanged.
+Tests 594 → 603 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
