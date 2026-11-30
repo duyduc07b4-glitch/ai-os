@@ -4,7 +4,11 @@
 // dùng cấu hình mặc định trong domain), dựng nhân, rồi giao cho CLI.
 import { join, resolve } from "node:path";
 import { Kernel } from "./domain/kernel.js";
-import { defaultPolicyConfig, type PolicyConfig } from "./domain/policy.js";
+import {
+  defaultPolicyConfig,
+  findInvalidInjectionCap,
+  type PolicyConfig,
+} from "./domain/policy.js";
 import {
   AgentWorker,
   type AgentKeyProxyConfig,
@@ -342,6 +346,19 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
   if (typeof policy.tracing !== "boolean") {
     throw new ConfigFileError(
       `File cấu hình ${configPath}: trường "tracing" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(policy.tracing)}. Sửa file rồi chạy lại.`,
+    );
+  }
+  // Bốn khoá TRẦN TIÊM vào prompt agent (cải tiến 31) phải là số
+  // nguyên trong khoảng hợp lệ (bảng INJECTION_CAP_RANGES ở
+  // domain/policy.ts) — giá trị lạ (chuỗi, số lẻ, 0, âm, khổng
+  // lồ) là lỗi cấu hình dừng ngay như các trường trên: một trần
+  // sai hiểu nhầm trong im lặng sẽ hoặc tắt tiêm, hoặc phình
+  // prompt của agent không giới hạn. Việc kiểm nằm ở hàm thuần
+  // findInvalidInjectionCap để kiểm thử độc lập được.
+  const invalidCap = findInvalidInjectionCap(policy);
+  if (invalidCap !== null) {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "${invalidCap.field}" phải là một số nguyên từ ${invalidCap.min} tới ${invalidCap.max} (số ký tự trần tiêm vào prompt) — giá trị hiện tại: ${JSON.stringify(policy[invalidCap.field])}. Sửa file rồi chạy lại.`,
     );
   }
   return {
