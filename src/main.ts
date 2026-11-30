@@ -21,6 +21,7 @@ import { FileJobStore } from "./infra/fileJobStore.js";
 import { FileJournal } from "./infra/fileJournal.js";
 import { FileMemoryStore } from "./infra/fileMemoryStore.js";
 import { FileStopSignal } from "./infra/fileStopSignal.js";
+import { FileTraceStore } from "./infra/fileTraceStore.js";
 import { UnshareIsolator } from "./infra/isolation.js";
 import { MicroVmSandboxBackend } from "./infra/microvmSandbox.js";
 import { MockWorker } from "./infra/mockWorker.js";
@@ -333,6 +334,16 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
       `File cấu hình ${configPath}: trường "agentMemory" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(policy.agentMemory)}. Sửa file rồi chạy lại.`,
     );
   }
+  // Công tắc ghi vết OpenTelemetry (cải tiến 29) cũng phải là
+  // boolean tường minh — cùng kỷ luật với outputFilter/
+  // agentMemory: giá trị lạ là lỗi cấu hình dừng ngay, vì hiểu
+  // nhầm mặc định của nó là file vết phình ra (hoặc mất vết)
+  // trong im lặng.
+  if (typeof policy.tracing !== "boolean") {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "tracing" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(policy.tracing)}. Sửa file rồi chạy lại.`,
+    );
+  }
   return {
     policy,
     agentWorker: agentConfig,
@@ -379,6 +390,14 @@ const memoryStore = new FileMemoryStore(
   join(dataDir, "memory", "entries.jsonl"),
   dataLock,
 );
+// Kho FILE VẾT (cải tiến 29): file traces.jsonl NGAY trong thư
+// mục dữ liệu — mỗi lần chạy việc kết thúc sinh các span theo
+// quy ước GenAI của OpenTelemetry khi công tắc "tracing" trong
+// config.json bật (mặc định tắt, khi đó file không bao giờ được
+// tạo). Chỉ-ghi-thêm + fsync như nhật ký, dùng chung thể hiện
+// khoá thư mục dữ liệu; nhân ghi vết trong chu kỳ, lệnh `trace`
+// đọc qua nhân.
+const traceStore = new FileTraceStore(join(dataDir, "traces.jsonl"), dataLock);
 const stopSignal = new FileStopSignal(join(dataDir, "STOP"));
 
 // Cổng môi trường chạy đã thắt chặt, DÙNG CHUNG cho mọi worker thật:
@@ -512,6 +531,10 @@ const kernel = new Kernel({
   // tắc agentMemory trong config.json bật (mặc định tắt); lệnh
   // CLI `memory` của chủ dùng cùng kho này qua nhân.
   memoryStore,
+  // Kho FILE VẾT (cải tiến 29): nhân ghi span cho mỗi lần chạy
+  // khi công tắc tracing bật; lệnh CLI `trace` + mục token của
+  // `stats` đọc cùng kho này qua nhân.
+  traceStore,
   clock: systemClock,
   idGen: uuidGen,
   sleeper: { sleep },
