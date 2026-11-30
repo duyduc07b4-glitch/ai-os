@@ -5,7 +5,10 @@
 // đây: khoá dùng trong test là chuỗi giả đặt qua biến môi trường
 // của tiến trình con, đúng cách chủ sẽ làm với khoá thật của mình.
 import { spawn } from "node:child_process";
+import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 
@@ -209,5 +212,117 @@ describe("adapters/openai-agent.mjs — bộ chuyển API tương thích OpenAI"
     );
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("choices[0].message.content");
+  });
+
+  // KÊNH PHỤ USAGE (cải tiến 30): số token của phản hồi phải về tay
+  // ai-os qua file AIOS_USAGE_FILE — KHÔNG qua stdout (stdout là đầu
+  // ra của việc).
+  it("AIOS_USAGE_FILE + phản hồi có usage: ghi file JSON map đúng prompt_tokens/completion_tokens, stdout sạch", async () => {
+    responder = () => ({
+      status: 200,
+      body: JSON.stringify({
+        id: "chatcmpl-fake",
+        model: "fake-model-resp",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "Câu trả lời giả lập." },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 111, completion_tokens: 77, total_tokens: 188 },
+      }),
+    });
+    const dir = await mkdtemp(join(tmpdir(), "ai-os-adapter-usage-"));
+    const usagePath = join(dir, ".aios-usage.json");
+    const result = await runAdapter(
+      ENDPOINT_ARGS(),
+      { AIOS_AGENT_API_KEY: FAKE_KEY, AIOS_USAGE_FILE: usagePath },
+      "prompt có usage",
+    );
+    expect(result.code).toBe(0);
+    // Đầu ra của việc vẫn chỉ là câu trả lời — không rò usage.
+    expect(result.stdout).toBe("Câu trả lời giả lập.\n");
+    expect(result.stdout).not.toContain("prompt_tokens");
+    expect(result.stdout).not.toContain("inputTokens");
+    const written = JSON.parse(await readFile(usagePath, "utf8")) as unknown;
+    expect(written).toEqual({
+      model: "fake-model-resp",
+      inputTokens: 111,
+      outputTokens: 77,
+    });
+  });
+
+  it("phản hồi KHÔNG có usage: không ghi file nào, vẫn thoát 0", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ai-os-adapter-usage-"));
+    const usagePath = join(dir, ".aios-usage.json");
+    const result = await runAdapter(
+      ENDPOINT_ARGS(),
+      { AIOS_AGENT_API_KEY: FAKE_KEY, AIOS_USAGE_FILE: usagePath },
+      "prompt không usage",
+    );
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("Câu trả lời giả lập.\n");
+    await expect(stat(usagePath)).rejects.toThrow();
+  });
+
+  it("phản hồi có usage nhưng thiếu model: model trong file lùi về model đã cấu hình", async () => {
+    responder = () => ({
+      status: 200,
+      body: JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "Trả lời." },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 5, completion_tokens: 6 },
+      }),
+    });
+    const dir = await mkdtemp(join(tmpdir(), "ai-os-adapter-usage-"));
+    const usagePath = join(dir, ".aios-usage.json");
+    const result = await runAdapter(
+      ENDPOINT_ARGS(),
+      { AIOS_AGENT_API_KEY: FAKE_KEY, AIOS_USAGE_FILE: usagePath },
+      "prompt",
+    );
+    expect(result.code).toBe(0);
+    const written = JSON.parse(await readFile(usagePath, "utf8")) as unknown;
+    expect(written).toEqual({
+      model: "fake-model",
+      inputTokens: 5,
+      outputTokens: 6,
+    });
+  });
+
+  it("AIOS_USAGE_FILE trỏ vào đường không ghi được: lỗi ghi bị nuốt, vẫn thoát 0 và in câu trả lời", async () => {
+    responder = () => ({
+      status: 200,
+      body: JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "Trả lời." },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 5, completion_tokens: 6 },
+      }),
+    });
+    const result = await runAdapter(
+      ENDPOINT_ARGS(),
+      {
+        AIOS_AGENT_API_KEY: FAKE_KEY,
+        AIOS_USAGE_FILE: join(
+          tmpdir(),
+          "ai-os-thu-muc-khong-ton-tai-xyz",
+          ".aios-usage.json",
+        ),
+      },
+      "prompt",
+    );
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("Trả lời.\n");
   });
 });

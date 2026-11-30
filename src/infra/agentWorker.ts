@@ -82,7 +82,37 @@
 //   như mọi bí mật đã biết). Proxy đóng ở MỌI nhánh kết thúc của
 //   lần chạy. Mặc định TẮT: không cấu hình keyProxy thì hành vi y
 //   như cải tiến 22.
+// - KÊNH PHỤ USAGE (cải tiến 30): worker đặt biến môi trường
+//   AIOS_USAGE_FILE cho MỌI lần chạy agent. Giá trị của biến CHỈ
+//   LÀ TÊN FILE (".aios-usage.json"), hiểu theo thư mục làm việc
+//   của lần chạy — KHÔNG phải đường dẫn tuyệt đối phía máy chủ:
+//   mọi backend đều đặt thư mục làm việc của agent là thư mục
+//   riêng của việc nhưng ở đường dẫn khác nhau (đường dẫn thật ở
+//   chạy trực tiếp/namespace, /work ở jail/Docker/microVM), nên
+//   tên tương-đối-theo-cwd là dạng duy nhất đúng ở mọi backend.
+//   Lệnh agent nào biết số token thật (adapter đóng gói
+//   adapters/openai-agent.mjs đọc trường `usage` của phản hồi
+//   API) ghi vào file đó một JSON nhỏ {model, inputTokens,
+//   outputTokens} thay vì in ra stdout — stdout/stderr của agent
+//   được gộp thành đầu ra của việc nên bất cứ thứ gì in ra đó đều
+//   làm bẩn đầu ra (và nguyên liệu ngữ cảnh phụ thuộc/bộ nhớ).
+//   Khi lần chạy kết thúc, worker đọc file từ thư mục làm việc,
+//   validate CHẶT (parseAgentUsageFile) rồi điền vào
+//   WorkerResult.usage — kênh cấu trúc nhân dùng cho span
+//   tracing (cải tiến 29) — và XOÁ file ngay trong đích kết
+//   thúc, trước khi nhân kiểm kê sản phẩm đầu ra/bảng kê
+//   worktree, nên file không bao giờ lọt vào hồ sơ việc. File
+//   vắng/hỏng/sai dạng → usage vắng lặng lẽ, lần chạy không hề
+//   hấn gì; lệnh agent tuỳ biến không ghi file thì hành vi y
+//   như trước. Trước khi spawn, worker xoá sẵn file cùng tên
+//   còn sót từ lần thử trước của cùng việc (thư mục riêng dùng
+//   chung giữa các lần thử) để không đọc nhầm số cũ. Giới hạn
+//   thành thật: lệnh agent tự đổi thư mục làm việc trước khi
+//   ghi, hoặc một CLI agent gọi adapter từ thư mục khác, thì
+//   file rơi sai chỗ và usage vắng — vô hại, chỉ mất số.
 import { spawn } from "node:child_process";
+import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { formatTimeoutSeconds, type Job } from "../domain/job.js";
 import type {
@@ -92,6 +122,7 @@ import type {
   SandboxLaunch,
   WorkerResult,
   WorkerRunner,
+  WorkerUsage,
 } from "../domain/ports.js";
 import type { JobIsolator } from "./isolation.js";
 import {
@@ -178,6 +209,89 @@ export interface AgentKeyProxyConfig {
 
 /** Chỗ giữ chỗ prompt trong mẫu tham số của lệnh agent (xem AgentWorkerConfig.args). */
 export const PROMPT_PLACEHOLDER = "{prompt}";
+
+/**
+ * Tên biến môi trường của KÊNH PHỤ USAGE (cải tiến 30): worker đặt
+ * biến này cho mọi lần chạy agent, giá trị CHỈ LÀ TÊN FILE (xem
+ * AGENT_USAGE_FILE_NAME) hiểu theo thư mục làm việc của lần chạy —
+ * dạng duy nhất đúng ở mọi backend sandbox (xem ghi chú đầu file).
+ * Adapter đóng gói adapters/openai-agent.mjs đọc đúng tên biến
+ * này — hai phía phải khớp nhau, đổi tên là đổi cả hai nơi.
+ */
+export const AGENT_USAGE_ENV = "AIOS_USAGE_FILE";
+
+/** Tên file usage trong thư mục làm việc của lần chạy (xem AGENT_USAGE_ENV). */
+export const AGENT_USAGE_FILE_NAME = ".aios-usage.json";
+
+/** Trần độ dài tên model trong file usage — tên model thật luôn ngắn hơn nhiều. */
+const MAX_USAGE_MODEL_CHARS = 200;
+
+/**
+ * Validate nội dung file usage do lệnh agent ghi (cải tiến 30) —
+ * hàm thuần để test kiểm chứng mọi nhánh. File là đầu vào KHÔNG
+ * tin cậy (mã bên thứ ba ghi), nên kỷ luật là CHẶT và toàn cục:
+ * một trường có mặt mà sai dạng là CẢ file bị bỏ (trả null), thay
+ * vì nhận nửa vời — số token sai còn tệ hơn không có số. Luật:
+ * - Nội dung phải là JSON, gốc là object (không mảng/không null).
+ * - Ít nhất một trong hai số token phải có mặt; số có mặt phải là
+ *   số nguyên an toàn (Number.isSafeInteger) và ≥ 0.
+ * - `model` vắng cũng được; có mặt thì phải là chuỗi 1..200 ký tự
+ *   sau khi cắt khoảng trắng, không chứa ký tự điều khiển.
+ * - Trường lạ bị bỏ qua (adapter tương lai thêm trường không vỡ).
+ * Trả WorkerUsage chỉ gồm các trường hợp lệ đã có mặt; null = coi
+ * như không có usage — người gọi bỏ qua lặng lẽ, không lỗi việc.
+ */
+export function parseAgentUsageFile(text: string): WorkerUsage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  const usage: WorkerUsage = {};
+  if (record.model !== undefined) {
+    if (typeof record.model !== "string") {
+      return null;
+    }
+    const model = record.model.trim();
+    const hasControlChar = [...model].some((ch) => {
+      const code = ch.codePointAt(0) ?? 0;
+      return code < 0x20 || code === 0x7f;
+    });
+    if (
+      model.length === 0 ||
+      model.length > MAX_USAGE_MODEL_CHARS ||
+      hasControlChar
+    ) {
+      return null;
+    }
+    usage.model = model;
+  }
+  let tokenFields = 0;
+  for (const field of ["inputTokens", "outputTokens"] as const) {
+    const value = record[field];
+    if (value === undefined) {
+      continue;
+    }
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 0
+    ) {
+      return null;
+    }
+    usage[field] = value;
+    tokenFields += 1;
+  }
+  if (tokenFields === 0) {
+    return null;
+  }
+  return usage;
+}
 
 /**
  * Phân giải tham số HIỆU LỰC của một lần chạy agent: có chỗ giữ chỗ
@@ -362,6 +476,16 @@ export class AgentWorker implements WorkerRunner {
     // này. Giá trị được giữ trong bộ nhớ để che giấu khi mô tả lệnh
     // ghi nhật ký (secretValues) — không bao giờ ghi ra đâu khác.
     const launchEnv: Record<string, string> = { ...launch.env };
+    // KÊNH PHỤ USAGE (cải tiến 30): file usage của lần chạy này
+    // nằm trong thư mục làm việc của việc. Xoá sẵn bản còn sót từ
+    // lần thử trước của cùng việc (thư mục riêng dùng chung giữa
+    // các lần thử) để đích kết thúc chỉ đọc số của ĐÚNG lần chạy
+    // này; biến môi trường cho agent chỉ mang TÊN FILE (hiểu theo
+    // thư mục làm việc — xem AGENT_USAGE_ENV) — lệnh agent nào
+    // không biết kênh này thì bỏ qua biến, vô hại.
+    const usageFilePath = join(launch.cwd, AGENT_USAGE_FILE_NAME);
+    await rm(usageFilePath, { force: true }).catch(() => {});
+    launchEnv[AGENT_USAGE_ENV] = AGENT_USAGE_FILE_NAME;
     const secretValues: string[] = [];
     const parentEnv = this.options.parentEnv ?? process.env;
     // PROXY GIẤU KHOÁ (cải tiến 26): cấu hình proxy HIỆU LỰC của lần
@@ -658,10 +782,27 @@ export class AgentWorker implements WorkerRunner {
             cpuMs: sample?.cpuMs ?? null,
             peakMemoryBytes: sample?.peakMemoryBytes ?? null,
           };
+          // KÊNH PHỤ USAGE (cải tiến 30): đọc file usage agent để
+          // lại trong thư mục làm việc (nếu có), validate chặt qua
+          // parseAgentUsageFile rồi gắn vào kết quả cho nhân điền
+          // span tracing; file vắng/hỏng/sai dạng → usage vắng
+          // lặng lẽ. File bị XOÁ ở đây trong mọi trường hợp — đích
+          // kết thúc chạy trước khi nhân kiểm kê sản phẩm đầu ra
+          // và bảng kê worktree, nên file không bao giờ lọt vào hồ
+          // sơ việc.
+          let usage: WorkerUsage | undefined;
+          try {
+            const usageText = await readFile(usageFilePath, "utf8");
+            usage = parseAgentUsageFile(usageText) ?? undefined;
+          } catch {
+            usage = undefined;
+          }
+          await rm(usageFilePath, { force: true }).catch(() => {});
           const withMetrics: WorkerResult = {
             ...result,
             signal,
             metrics,
+            ...(usage !== undefined ? { usage } : {}),
             // Mô tả lệnh agent đã che giấu bí mật — nhân ghi sự
             // kiện job.agent. Gắn ở đích cuối này để MỌI nhánh kết
             // thúc (xong/hỏng/quá trần/cắt đầu ra) đều mang nó.

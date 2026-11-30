@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createJob, type Job } from "../domain/job.js";
@@ -9,12 +9,15 @@ import type {
   SandboxLaunchContext,
 } from "../domain/ports.js";
 import {
+  AGENT_USAGE_FILE_NAME,
   AgentWorker,
   describeAgentCommand,
+  parseAgentUsageFile,
   redactAgentArg,
   resolveAgentArgs,
   type AgentWorkerConfig,
 } from "./agentWorker.js";
+import { jobDirName } from "./jobDir.js";
 import {
   isolationNote,
   type IsolatedLaunch,
@@ -851,5 +854,199 @@ describe("AgentWorker — công tắc mạng chỉ áp cho agent (qua bối cả
     const result = await worker.run(agentJob("prompt qua backend"));
     expect(result.ok).toBe(true);
     expect(contexts[0]?.allowNetwork).toBe(false);
+  });
+});
+
+// Lệnh "agent" đóng vai adapter biết kênh phụ usage (cải tiến 30):
+// ghi JSON usage vào đúng file biến AIOS_USAGE_FILE trỏ tới rồi in
+// một câu trả lời thường — nhờ vậy kiểm chứng được cả đường đi của
+// file lẫn việc đầu ra của việc KHÔNG chứa nội dung file usage.
+function usageWritingAgent(usageJson: string): AgentWorkerConfig {
+  return {
+    command: "node",
+    args: [
+      "-e",
+      "const fs=require('node:fs');" +
+        "let d='';process.stdin.setEncoding('utf8');" +
+        "process.stdin.on('data',(c)=>{d+=c;});" +
+        "process.stdin.on('end',()=>{" +
+        `fs.writeFileSync(process.env.AIOS_USAGE_FILE, ${JSON.stringify(usageJson)});` +
+        "process.stdout.write('AGENT-USAGE-DONE');});",
+    ],
+  };
+}
+
+const USAGE_SANDBOX_ROOT = join(tmpdir(), "ai-os-agent-worker-test");
+
+function usageFilePathFor(jobId: string): string {
+  return join(USAGE_SANDBOX_ROOT, jobDirName(jobId), AGENT_USAGE_FILE_NAME);
+}
+
+describe("AgentWorker — kênh phụ usage AIOS_USAGE_FILE (cải tiến 30)", () => {
+  it("agent ghi file usage hợp lệ → WorkerResult.usage được điền, file bị xoá, đầu ra sạch", async () => {
+    const job = agentJobWithId("job-usage-ok", "prompt có usage");
+    const worker = new AgentWorker(
+      usageWritingAgent(
+        JSON.stringify({
+          model: "model-gia-e2e",
+          inputTokens: 1234,
+          outputTokens: 567,
+        }),
+      ),
+      5000,
+      NO_LIMIT_OPTIONS,
+    );
+    const result = await worker.run(job);
+    expect(result.ok).toBe(true);
+    expect(result.usage).toEqual({
+      model: "model-gia-e2e",
+      inputTokens: 1234,
+      outputTokens: 567,
+    });
+    // Đầu ra của việc là câu trả lời của agent — không chứa file usage.
+    expect(result.output).toBe("AGENT-USAGE-DONE");
+    expect(result.output).not.toContain("inputTokens");
+    // File usage đã bị xoá khỏi thư mục riêng của việc.
+    await expect(stat(usageFilePathFor(job.id))).rejects.toThrow();
+  });
+
+  it("file usage không phải JSON → usage vắng lặng lẽ, việc vẫn xong", async () => {
+    const worker = new AgentWorker(
+      usageWritingAgent("day khong phai json {{{"),
+      5000,
+      NO_LIMIT_OPTIONS,
+    );
+    const result = await worker.run(
+      agentJobWithId("job-usage-hong", "prompt file hỏng"),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.usage).toBeUndefined();
+    await expect(
+      stat(usageFilePathFor("job-usage-hong")),
+    ).rejects.toThrow();
+  });
+
+  it("file usage sai dạng (token âm) → usage vắng, việc vẫn xong", async () => {
+    const worker = new AgentWorker(
+      usageWritingAgent(
+        JSON.stringify({ model: "m", inputTokens: -3, outputTokens: 5 }),
+      ),
+      5000,
+      NO_LIMIT_OPTIONS,
+    );
+    const result = await worker.run(
+      agentJobWithId("job-usage-sai-dang", "prompt số âm"),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.usage).toBeUndefined();
+  });
+
+  it("agent không ghi file usage nào (lệnh tuỳ biến) → usage vắng, hành vi như cũ", async () => {
+    const worker = new AgentWorker(ECHO_AGENT, 5000, NO_LIMIT_OPTIONS);
+    const result = await worker.run(
+      agentJobWithId("job-usage-vang", "Xin chào agent"),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.output).toBe("AGENT-ECHO: Xin chào agent");
+    expect(result.usage).toBeUndefined();
+  });
+
+  it("biến AIOS_USAGE_FILE chỉ mang TÊN FILE hiểu theo thư mục làm việc — dạng đúng ở mọi backend sandbox", async () => {
+    const worker = new AgentWorker(
+      {
+        command: "node",
+        args: [
+          "-e",
+          "process.stdout.write(process.env.AIOS_USAGE_FILE ?? 'VANG');",
+        ],
+      },
+      5000,
+      NO_LIMIT_OPTIONS,
+    );
+    const result = await worker.run(agentJobWithId("job-usage-env", "prompt"));
+    expect(result.ok).toBe(true);
+    expect(result.output).toBe(AGENT_USAGE_FILE_NAME);
+  });
+
+  it("file usage SÓT từ lần thử trước không bị đọc nhầm: worker xoá sẵn trước khi chạy", async () => {
+    const job = agentJobWithId("job-usage-sot", "prompt lần thử mới");
+    const stalePath = usageFilePathFor(job.id);
+    await mkdir(join(USAGE_SANDBOX_ROOT, jobDirName(job.id)), {
+      recursive: true,
+    });
+    await writeFile(
+      stalePath,
+      JSON.stringify({ model: "model-cu", inputTokens: 999, outputTokens: 888 }),
+      "utf8",
+    );
+    const worker = new AgentWorker(ECHO_AGENT, 5000, NO_LIMIT_OPTIONS);
+    const result = await worker.run(job);
+    expect(result.ok).toBe(true);
+    // Agent lần này không ghi gì — số cũ 999/888 KHÔNG được nhận.
+    expect(result.usage).toBeUndefined();
+    await expect(stat(stalePath)).rejects.toThrow();
+  });
+});
+
+describe("parseAgentUsageFile — validate chặt nội dung file usage", () => {
+  it("đầy đủ và hợp lệ → trả đúng ba trường", () => {
+    expect(
+      parseAgentUsageFile(
+        JSON.stringify({ model: "m1", inputTokens: 10, outputTokens: 5 }),
+      ),
+    ).toEqual({ model: "m1", inputTokens: 10, outputTokens: 5 });
+  });
+
+  it("chỉ một phía token + không model → vẫn nhận phần có mặt", () => {
+    expect(parseAgentUsageFile(JSON.stringify({ outputTokens: 7 }))).toEqual({
+      outputTokens: 7,
+    });
+  });
+
+  it("model bị cắt khoảng trắng hai đầu trước khi nhận", () => {
+    expect(
+      parseAgentUsageFile(
+        JSON.stringify({ model: "  m2  ", inputTokens: 1 }),
+      ),
+    ).toEqual({ model: "m2", inputTokens: 1 });
+  });
+
+  it("trường lạ bị bỏ qua, không làm hỏng file", () => {
+    expect(
+      parseAgentUsageFile(
+        JSON.stringify({ model: "m", inputTokens: 3, totalTokens: 9 }),
+      ),
+    ).toEqual({ model: "m", inputTokens: 3 });
+  });
+
+  it.each([
+    ["không phải JSON", "xin chao {{{"],
+    ["gốc là mảng", JSON.stringify([1, 2])],
+    ["gốc là null", "null"],
+    ["chỉ có model, không token nào", JSON.stringify({ model: "m" })],
+    ["token là số thực", JSON.stringify({ inputTokens: 1.5 })],
+    ["token là chuỗi số", JSON.stringify({ inputTokens: "12" })],
+    ["token âm", JSON.stringify({ outputTokens: -1 })],
+    [
+      "token vượt số nguyên an toàn",
+      // Viết tay dạng chuỗi: literal số này trong mã nguồn sẽ bị
+      // eslint chặn (mất chính xác) — JSON thật từ adapter ngoài
+      // đến dạng văn bản, đúng thứ parseAgentUsageFile phải chịu.
+      "{\"inputTokens\": 9007199254740993}",
+    ],
+    [
+      "model quá dài",
+      JSON.stringify({ model: "x".repeat(201), inputTokens: 1 }),
+    ],
+    [
+      "model chứa ký tự điều khiển",
+      JSON.stringify({ model: "m\u0007del", inputTokens: 1 }),
+    ],
+    [
+      "model không phải chuỗi",
+      JSON.stringify({ model: 42, inputTokens: 1 }),
+    ],
+  ])("sai dạng (%s) → null", (_label, text) => {
+    expect(parseAgentUsageFile(text)).toBeNull();
   });
 });
