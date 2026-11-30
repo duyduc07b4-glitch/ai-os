@@ -19,6 +19,7 @@ import {
 } from "./infra/fileWorktree.js";
 import { FileJobStore } from "./infra/fileJobStore.js";
 import { FileJournal } from "./infra/fileJournal.js";
+import { FileMemoryStore } from "./infra/fileMemoryStore.js";
 import { FileStopSignal } from "./infra/fileStopSignal.js";
 import { UnshareIsolator } from "./infra/isolation.js";
 import { MicroVmSandboxBackend } from "./infra/microvmSandbox.js";
@@ -323,6 +324,15 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
       `File cấu hình ${configPath}: trường "outputFilter" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(policy.outputFilter)}. Sửa file rồi chạy lại.`,
     );
   }
+  // Công tắc bộ nhớ dự án cho việc agent (cải tiến 28) cũng phải
+  // là boolean tường minh — cùng kỷ luật với outputFilter: giá
+  // trị lạ là lỗi cấu hình dừng ngay, vì hiểu nhầm mặc định của
+  // công tắc này là prompt của agent bị đổi trong im lặng.
+  if (typeof policy.agentMemory !== "boolean") {
+    throw new ConfigFileError(
+      `File cấu hình ${configPath}: trường "agentMemory" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(policy.agentMemory)}. Sửa file rồi chạy lại.`,
+    );
+  }
   return {
     policy,
     agentWorker: agentConfig,
@@ -361,6 +371,14 @@ const hasher = new Sha256Hasher();
 const dataLock = new FileDataLock(join(dataDir, "LOCK"));
 const store = new FileJobStore(join(dataDir, "queue.json"));
 const journal = new FileJournal(join(dataDir, "journal.jsonl"), hasher, dataLock);
+// Kho BỘ NHỚ DỰ ÁN (cải tiến 28): thư mục con memory/ trong thư
+// mục dữ liệu — do NHÂN quản lý, nằm ngoài hộp cát của mọi việc
+// (hộp cát của việc nằm ở <data>/sandbox). File entries.jsonl
+// chỉ-ghi-thêm, dùng chung thể hiện khoá thư mục dữ liệu.
+const memoryStore = new FileMemoryStore(
+  join(dataDir, "memory", "entries.jsonl"),
+  dataLock,
+);
 const stopSignal = new FileStopSignal(join(dataDir, "STOP"));
 
 // Cổng môi trường chạy đã thắt chặt, DÙNG CHUNG cho mọi worker thật:
@@ -489,6 +507,11 @@ const kernel = new Kernel({
   // cùng hộp cát, sau mỗi lần chạy thành công của việc có đặt lệnh
   // kiểm chứng (add --verify).
   verifyWorker: shellWorker,
+  // Kho BỘ NHỚ DỰ ÁN (cải tiến 28): nhân tiêm mục liên quan vào
+  // prompt việc agent + trích dòng AIOS-MEMORY: vào kho khi công
+  // tắc agentMemory trong config.json bật (mặc định tắt); lệnh
+  // CLI `memory` của chủ dùng cùng kho này qua nhân.
+  memoryStore,
   clock: systemClock,
   idGen: uuidGen,
   sleeper: { sleep },
