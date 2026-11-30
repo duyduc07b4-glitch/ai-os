@@ -30,6 +30,24 @@ export interface JobInjectionSummary {
   memoryBytes: number | null;
 }
 
+/**
+ * Tóm tắt THỜI LƯỢNG KIỂM CHỨNG của MỘT việc (cải tiến 41): số
+ * lần bước kiểm chứng đã chạy, số lần đo được và tổng thời lượng
+ * kiểm chứng đo được — rút từ sổ công sức tổng hợp
+ * (domain/stats.ts, số liệu của cải tiến 34). Việc chỉ có mục
+ * trong bản đồ `verifications` của StatusReport khi tổng đo
+ * được KHÁC null — tức ít nhất một lần kiểm chứng thật sự đo
+ * được; việc chưa từng kiểm chứng, hoặc kiểm chứng có chạy mà
+ * không lần nào đo được, thì KHÔNG có mục — bề mặt hiển thị nhờ
+ * vậy giữ nguyên như cũ, không hiện số giả cho bước không đo
+ * được (đúng kỷ luật "không đo được ≠ 0" của cải tiến 34).
+ */
+export interface JobVerifySummary {
+  verifiedRuns: number;
+  measuredVerifiedRuns: number;
+  totalVerifyDurationMs: number | null;
+}
+
 export interface StatusReport {
   stopped: boolean;
   total: number;
@@ -51,6 +69,16 @@ export interface StatusReport {
    * tiêm ít nhất một phía.
    */
   injections?: Record<string, JobInjectionSummary>;
+  /**
+   * Thời lượng kiểm chứng theo việc (jobId → tóm tắt) cho đoạn
+   * "kiểm chứng" nối vào cột Thời lượng trên dashboard (cải tiến
+   * 41); chỉ có khi nơi gọi truyền sổ công sức vào như durations,
+   * và chỉ chứa việc có ít nhất một lần kiểm chứng ĐO ĐƯỢC (xem
+   * JobVerifySummary). Mọi khoá của bản đồ này đều là khoá của
+   * `durations` — việc có kiểm chứng đo được thì chắc chắn có sổ
+   * lần chạy.
+   */
+  verifications?: Record<string, JobVerifySummary>;
   policy: {
     maxJobsPerCycle: number;
     budgetPerCycle: number;
@@ -97,6 +125,21 @@ export function buildStatusReport(
               },
             ]),
         );
+  const verifications: Record<string, JobVerifySummary> | undefined =
+    runStats === undefined
+      ? undefined
+      : Object.fromEntries(
+          runStats.jobs
+            .filter((stats) => stats.totalVerifyDurationMs !== null)
+            .map((stats) => [
+              stats.jobId,
+              {
+                verifiedRuns: stats.verifiedRuns,
+                measuredVerifiedRuns: stats.measuredVerifiedRuns,
+                totalVerifyDurationMs: stats.totalVerifyDurationMs,
+              },
+            ]),
+        );
   return {
     stopped,
     total: jobs.length,
@@ -105,6 +148,7 @@ export function buildStatusReport(
     recentJournal,
     ...(durations !== undefined ? { durations } : {}),
     ...(injections !== undefined ? { injections } : {}),
+    ...(verifications !== undefined ? { verifications } : {}),
     policy: {
       maxJobsPerCycle: config.maxJobsPerCycle,
       budgetPerCycle: config.budgetPerCycle,
