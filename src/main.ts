@@ -402,7 +402,9 @@ const journal = new FileJournal(join(dataDir, "journal.jsonl"), hasher, dataLock
 // Kho BỘ NHỚ DỰ ÁN (cải tiến 28): thư mục con memory/ trong thư
 // mục dữ liệu — do NHÂN quản lý, nằm ngoài hộp cát của mọi việc
 // (hộp cát của việc nằm ở <data>/sandbox). File entries.jsonl
-// chỉ-ghi-thêm, dùng chung thể hiện khoá thư mục dữ liệu.
+// ghi kiểu chỉ-ghi-thêm (xoá mục qua lệnh memory remove, cải
+// tiến 32, là ghi-lại-nguyên-tử do nhân điều phối), dùng chung
+// thể hiện khoá thư mục dữ liệu.
 const memoryStore = new FileMemoryStore(
   join(dataDir, "memory", "entries.jsonl"),
   dataLock,
