@@ -9,6 +9,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 26: key-hiding proxy for agent jobs.** The
+  second half of the Docker Sandboxes pattern recorded in the
+  scouting log (the disposable-microVM half landed as
+  improvement 23): a host-side credential proxy, so the agent
+  worker never sees the real API key at all. New opt-in block
+  `"agentWorker.keyProxy"` in `config.json` — `enabled`
+  (default **off**; off means behaviour exactly as improvement
+  22), `upstream` (the real API base URL), `keyEnv` (the NAME
+  of the environment variable holding the key — the value is
+  never in the file, per improvement 22's discipline),
+  `urlEnv` (the variable the proxy URL is handed to the agent
+  in; default `AIOS_AGENT_API_URL`, the bundled adapter's
+  variable) and `port` (default 0 = OS-chosen per run). The
+  block is strictly validated at startup like the other safety
+  switches: a non-boolean `enabled`, a non-URL `upstream` or a
+  malformed variable name aborts startup with a
+  `ConfigFileError` instead of silently changing where the key
+  flows. When on, each agent run starts a local HTTP proxy
+  (`src/infra/keyProxy.ts`) bound to `127.0.0.1` only and
+  living exactly as long as the run: the agent's environment
+  receives a randomly generated per-run placeholder in the key
+  variable and the proxy URL in the URL variable — the real
+  key is *not* passed down even when its variable is listed in
+  `envPassthrough`. The proxy forwards method, path, query,
+  headers and body untouched after swapping
+  `Authorization: Bearer <placeholder>` for the real key; a
+  wrong or missing placeholder is refused with a 401 and
+  nothing is forwarded; proxy error messages are scrubbed of
+  the key. A missing key variable fails the job clearly before
+  the agent starts. Verified end to end against a local
+  OpenAI-compatible stub server: the agent sees only the
+  placeholder, the upstream receives the real key, a
+  wrong-token agent gets a 401 with zero upstream requests,
+  proxy-off runs behave exactly as improvement 22, and a
+  kernel-level test scans **every file under the data
+  directory** (queue, hash-chained journal, sandbox) after a
+  proxied run and asserts the real key appears nowhere.
+  Honest limits: the placeholder is a live, credit-spending
+  credential *through the local proxy* for the run's duration
+  (useless at the upstream itself, dead with the run, never
+  written down); only Bearer-token HTTP APIs fit the pattern;
+  and the agent must be able to reach the host loopback, so
+  Docker/microVM sandboxes (which have their own loopback)
+  still use the `envPassthrough` path. Tests 451 → 461
+  passed / 5 skipped.
 - **Improvement 25: dependency context injection + filtered-output
   display.** The filtered output of improvement 24 now has
   consumers. (1) *Injection*: when an **agent job** has

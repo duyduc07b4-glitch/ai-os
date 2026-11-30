@@ -240,6 +240,52 @@ Sample `config.json` for the adapter path:
 }
 ```
 
+**Key-hiding proxy (opt-in):** with `envPassthrough` alone, the
+agent process still *holds* the real key in its environment — a
+prompt-injected or careless agent can print it into the job
+output. Turn on `"agentWorker.keyProxy"` and the key never
+reaches the agent at all (the Docker Sandboxes pattern: a
+host-side proxy swaps a placeholder for the real credential):
+
+```json
+{
+  "agentAllowNetwork": true,
+  "agentWorker": {
+    "command": "node",
+    "args": ["adapters/openai-agent.mjs", "--model", "<model>"],
+    "envPassthrough": ["AIOS_AGENT_API_KEY"],
+    "keyProxy": { "enabled": true, "upstream": "https://api.openai.com", "keyEnv": "AIOS_AGENT_API_KEY" }
+  }
+}
+```
+
+For each agent run, ai-os starts a short-lived HTTP proxy bound
+to `127.0.0.1` only (a random free port, or `"port"` when
+configured). The agent's environment gets the key variable set
+to a per-run **placeholder token** and the API URL variable
+(`"urlEnv"`, default `AIOS_AGENT_API_URL` — the variable the
+bundled adapter reads; in this mode the adapter args must *not*
+pin `--url`, so the env URL wins) pointed at the proxy. The
+proxy checks the placeholder, swaps in the real key (read from
+the OS process's environment under `keyEnv`, as always — never
+from a file) and forwards the request untouched; a wrong or
+missing placeholder gets a 401 and nothing is forwarded. The
+proxy dies with the run. The real key exists only in the ai-os
+process: it is in no config file, no agent environment, no job
+record, journal or artifact — a test scans every file under
+the data directory after a proxied run and asserts the key is
+absent. Honest limits: the placeholder is a live credential
+*for the duration of the run* — anything holding it can spend
+the owner's API credit through the local proxy, though it is
+useless at the upstream itself and is never written down; only
+Bearer-token HTTP APIs fit this pattern; and the agent must be
+able to reach the host's loopback — true for direct runs and
+for the namespace backend with `agentAllowNetwork` on, but
+*not* inside Docker/microVM sandboxes, which have their own
+loopback (those keep using the `envPassthrough` path). Default
+off; a malformed `keyProxy` block aborts startup like the
+other safety switches.
+
 **Dependency context:** when an agent job declares
 dependencies (`add --after <id>`), the kernel appends the
 finished dependencies' output to the prompt before handing
@@ -469,6 +515,23 @@ prompt — 10,319 bytes smaller than injecting the raw
 output. The CLI `status` view and the web dashboard now
 also show the filtered copy next to the raw output (with
 the byte saving) whenever the two differ.
+Newest (key-hiding proxy for agent jobs, improvement 26):
+the second half of the Docker Sandboxes pattern scouted
+earlier — a host-side proxy that swaps a placeholder for
+the real credential. With `"agentWorker.keyProxy"` enabled,
+each agent run gets its own loopback-only HTTP proxy: the
+agent's environment carries a randomly generated per-run
+placeholder token and the proxy's URL instead of the real
+key, the proxy substitutes the real key (environment-only,
+as since improvement 22) when forwarding to the configured
+upstream, and a wrong or missing placeholder is refused
+with a 401 before anything is forwarded. The real key now
+exists only in the ai-os process — a test runs a proxied
+agent job through the real kernel and file stores, then
+scans every file under the data directory (queue,
+hash-chained journal, sandbox) and asserts the key appears
+nowhere. Default off, strictly validated at startup.
+Tests 451 → 461 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
