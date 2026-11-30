@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 46: full cron-expression schedules.** Jobs can
+  now carry a standard 5-field cron expression (`add --cron
+  "<expr>"`, or the optional cron field on the dashboard's add
+  form) alongside the existing wall-clock shorthands. The new
+  pure-domain parser (`src/domain/cron.ts`, no new
+  dependencies) accepts `*`, single values, ranges (`9-17`),
+  lists (`9,17`), steps (`*/15`, `9-17/2`, and `5/20` in the
+  standard a-to-max reading) and English month/weekday
+  abbreviations (`jan`, `mon-fri`); day-of-week `0` and `7`
+  are both Sunday, with `7` normalized to `0`. The expression
+  is validated at enqueue time — an invalid one is refused
+  with an error naming the exact field and item (wrong field
+  count, a 6th seconds field, an out-of-range value, a
+  reversed range, a bad step, an `@macro`) — and stored
+  normalized on the job record as `cronExpr`; queue files
+  written by older versions load with `cronExpr: null`. The
+  next run is computed by scanning local days in the process
+  timezone through the same wall-clock conversion as the
+  daily/weekly/monthly schedules, and after each `done` run
+  the job re-schedules to the next match with the same
+  `job.rescheduled.wallclock` journal event (no journal
+  format change); a cron job that exhausts its retries stops
+  at `failed` with `job.reschedule.skipped`, like the other
+  schedules. The classic cron OR rule is implemented and
+  documented in the README, the CLI help and the dashboard
+  form: when both day-of-month and day-of-week are
+  restricted, a day matches when either matches; a field
+  counts as restricted unless it is a bare `*` with no step
+  anywhere, so `*/2` in the day field is restricted — the
+  same reading as the factory's cron-forge tool. Days that
+  do not exist (31 February) never match, and an expression
+  with no match within ten years fails with a clear error
+  instead of hanging. Honest limits: no seconds field, no
+  `@daily`-style macros, no Quartz extensions (`L`, `W`,
+  `#`, `?`), and local times inside a DST spring-forward gap
+  resolve through the shared wall-clock-to-UTC conversion.
+
 ## [0.7.0] — 2026-11-30
 
 ### Added

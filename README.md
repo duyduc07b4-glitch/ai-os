@@ -619,7 +619,7 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 
 | Command | What it does |
 |---------|--------------|
-| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges on its own — see `apply-worktree`). `--verify <cmd>` (verification step: after each successful run the OS runs `<cmd>` in the job's private directory with the run's full raw output on its stdin; exit 0 → `done` with `verified: true` on the record, non-zero or timeout → the run counts as failed with a `job.verify_failed` journal event and retries re-run job + verification; the policy gate screens it with the same denylist as the main command). |
+| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run), `--cron "<expression>"` (full cron schedule: a standard 5-field expression — minute, hour, day-of-month, month, day-of-week — with `*`, ranges, lists, steps and English month/weekday abbreviations, in the process timezone; day-of-week `0` and `7` are both Sunday; **the classic cron OR rule applies**: when both day-of-month and day-of-week are restricted, a day matches when either matches; an invalid expression is rejected at enqueue time with an error naming the wrong field/item; no seconds field and no `@daily`-style macros). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges on its own — see `apply-worktree`). `--verify <cmd>` (verification step: after each successful run the OS runs `<cmd>` in the job's private directory with the run's full raw output on its stdin; exit 0 → `done` with `verified: true` on the record, non-zero or timeout → the run counts as failed with a `job.verify_failed` journal event and retries re-run job + verification; the policy gate screens it with the same denylist as the main command). |
 | `add --title <t> --kind agent --prompt <p>` | Enqueue an agent job (same options); the prompt goes over stdin to the configured external agent command — or into its argv at the `"{prompt}"` placeholder if the configured args contain one. |
 | `list` | List all jobs and their states (done jobs include their artifact count). |
 | `artifacts <jobId>` | List a done job's output files: name, full path, size, SHA-256, mtime. Files over 100 MB are listed without a hash. For a **worktree job**, also prints the change manifest of the latest run against its source directory (added / modified / deleted with the copy-side SHA-256; files over the hash threshold are compared by size only) — printed even when the job failed, because the manifest is the basis for the operator's merge-or-discard decision. |
@@ -681,7 +681,8 @@ configurable injection caps with injected-bytes display
 `KET-QUA-CHAY-THAT.md` for real recorded runs: safe jobs executed, a
 forbidden job blocked by the gate, STOP engaged and released, job
 priorities/retries, dependencies, recurring jobs, wall-clock schedules
-(one-shot, daily, weekly and monthly), an agent job executed
+(one-shot, daily, weekly and monthly) and full cron-expression
+schedules, an agent job executed
 by a configured external agent command, the tightened worker
 environment, namespace + jail isolation proven live, the
 authenticated dashboard exercised over real HTTP, and job artifacts).
@@ -1217,8 +1218,39 @@ as before, and no total is ever fabricated for an
 unmeasured step: the absence of a measurement is now
 stated, not hidden.
 Tests 658 → 660 passed / 5 skipped.
+Newest (full cron-expression schedules, improvement 46):
+a job can now carry a full standard 5-field cron expression
+(`--cron "<expr>"`, also settable from the dashboard's add
+form) — minutes, hours, day-of-month, month and day-of-week
+with `*`, ranges (`9-17`), lists (`9,17`), steps (`*/15`,
+`9-17/2`, and `5/20` meaning 5-to-max by 20) and English
+month/weekday abbreviations (`jan`, `mon-fri`); day-of-week
+0 and 7 are both Sunday. The expression is parsed and
+rejected at enqueue time with an error naming the exact
+field and item that is wrong, stored normalized on the job
+record, and after each `done` run the job re-schedules to
+the expression's next match (the same
+`job.rescheduled.wallclock` event as the other wall-clock
+schedules) in the process timezone, like every wall-clock
+schedule. The classic cron OR rule is implemented and
+documented: when BOTH day-of-month and day-of-week are
+restricted, a day matches when EITHER matches — `0 0 15 * 1`
+runs on the 15th AND on every Monday; a field counts as
+restricted unless it is a bare `*` with no step anywhere,
+so `*/2` in the day field is restricted (the same reading
+as the factory's cron-forge tool). Days that do not exist
+(31 February) simply never match, and an expression with
+no match inside ten years is rejected with a clear error
+instead of hanging. Honest limits: no seconds field
+(6-field expressions are refused, naming the reason), no
+`@daily`-style macros (the `--daily`/`--weekly`/`--monthly`
+shorthands cover those), no Quartz extensions (`L`, `W`,
+`#`, `?`), and a local time inside a DST spring-forward gap
+resolves through the same wall-clock-to-UTC conversion as
+the other schedules.
+Tests 660 → 692 passed / 5 skipped.
 Still on the roadmap:
-full cron-expression schedules, multiple queues,
+multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
 OS user for workers on the namespace backend.
 
