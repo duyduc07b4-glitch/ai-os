@@ -9,6 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 31: injection caps in config + injected-bytes
+  display.** The four caps that bound what the kernel appends
+  to an agent job's prompt — per-dependency and total
+  characters for dependency context (improvement 25),
+  per-entry and total characters for project memory
+  (improvement 28) — were hard-coded constants; they are now
+  `config.json` keys on `PolicyConfig`:
+  `agentContextPerDependencyChars` (default 3,000),
+  `agentContextTotalChars` (default 8,000),
+  `memoryPerEntryChars` (default 1,000) and
+  `memoryTotalChars` (default 4,000). The defaults are
+  exactly the old constants and `buildDependencyContext` /
+  `buildMemoryContext` take the caps as a parameter whose
+  own default is those constants, so a config file that
+  omits the keys produces byte-for-byte the same injected
+  prompts as before — existing configs load unchanged. Each
+  cap must be an integer in range (per-part caps
+  1 – 100,000; totals 1 – 1,000,000, spec table
+  `INJECTION_CAP_RANGES` in `domain/policy.ts`); the pure
+  `findInvalidInjectionCap` check runs at startup and a
+  wrong-typed or out-of-range value aborts with a
+  `ConfigFileError` naming the field, its range and the
+  current value — the same fail-loud discipline as the
+  boolean behaviour switches. The effective cap of each
+  part stays `min(per-part, remaining total)`, so a total
+  below the per-part cap is valid, and the truncation /
+  omission notes inside the prompt now name the *effective*
+  total instead of the old constant. The memory **write**
+  caps (entry length, writes per run, store size) are
+  deliberately out of scope and remain constants. Display:
+  the run-stats aggregation (`domain/stats.ts`) now also
+  tracks each job's latest-run `injectedContextBytes` /
+  `injectedMemoryBytes` — taken from the run-end ledger
+  record of the *latest* run, so a later run that injects
+  nothing resets them to absent rather than leaving stale
+  figures — and `buildStatusReport` exposes them as an
+  `injections` map containing only jobs that actually
+  injected. `status` prints one extra line for such jobs
+  (`ngữ cảnh đã tiêm: X byte (phụ thuộc) + Y byte (bộ nhớ)`,
+  each side only when that side was injected — it now reads
+  the full journal for the aggregation, like `stats`
+  already did), and the dashboard's outputs section shows
+  the same line per job block; jobs without injection
+  render exactly as before on both surfaces. Verified end
+  to end with the built CLI: a string cap and a zero cap
+  each abort startup with exit 1 and the field/range/value
+  message, a small valid cap pair starts normally. Tests
+  559 → 573 passed / 5 skipped.
 - **Improvement 30: real token counts for agent runs (usage
   side channel).** Improvement 29's spans could only carry
   token attributes when a worker reported them through
