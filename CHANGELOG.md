@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-11-30
+
 ### Added
 
 - **Improvement 31: injection caps in config + injected-bytes
@@ -1134,6 +1136,7 @@ from-scratch operating system.
 - Platform: Node.js ≥ 18 on Linux/macOS. The memory cap relies on
   `ulimit -v`, so it is Unix-only.
 
+[0.4.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.4.0
 [0.3.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.3.0
 [0.2.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.2.0
 [0.1.0]: https://github.com/duyduc07b4-glitch/ai-os/releases/tag/v0.1.0

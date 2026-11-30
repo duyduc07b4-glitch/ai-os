@@ -556,7 +556,15 @@ npm run check   # lint + typecheck + dependency rules + 573 tests
 
 ## Status
 
-v0.3.0 — third release. The core runs and is verified end-to-end (see
+v0.4.0 — fourth release (2026-11-30). New in v0.4.0: a third
+sandbox backend (local microVMs, improvement 23), the embedded
+tok-forge output filter (24) with dependency-context injection
+(25), a key-hiding proxy for agent jobs (26), a per-job
+verification step (27), long-term project memory for agent jobs
+(28), OpenTelemetry GenAI tracing (29) with real token counts
+delivered by the bundled adapter (30), and configurable
+injection caps with injected-bytes display (31) — each written
+up in the Newest paragraphs below. The core runs and is verified end-to-end (see
 `KET-QUA-CHAY-THAT.md` for real recorded runs: safe jobs executed, a
 forbidden job blocked by the gate, STOP engaged and released, job
 priorities/retries, dependencies, recurring jobs, wall-clock schedules
