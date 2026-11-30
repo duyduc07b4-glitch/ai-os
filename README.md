@@ -582,6 +582,7 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 | `trace <jobId>` | Print the run timeline of one job from the trace file (`<data>/traces.jsonl`, improvement 29): one trace per run — the root span (`invoke_agent` for agent jobs, `execute_tool` for shell/mock jobs, per the OpenTelemetry GenAI conventions) plus a child span for the verification step when it ran — each with duration, OK/ERROR status, and model/token figures only when the worker reported them. Traces are only *written* while the `tracing` switch in `config.json` is on (default **off**); reading works regardless. Spans never contain prompt/output content — metadata and character lengths only. When the trace file has spans, `stats` also prints a per-job token section aggregated from it, stating how many runs actually reported token counts. |
 | `verify` | Verify the journal's hash chain: reports "intact" or the first broken entry (exit 1 on a break). |
 | `stop` / `resume` | Engage / release the emergency STOP file. |
+| `--version` / `-v` / `version` | Print the package version — exactly one line, the `version` field of the package's own `package.json` (the single source; no second hard-coded copy anywhere) — and exit 0. Works in any directory: the entry point answers *before* loading config, so neither a data dir nor a valid `config.json` is needed. Recognized only as the **first** argument; after a subcommand (e.g. `add --version`) it keeps that subcommand's existing meaning. |
 | `help` | Print usage. |
 
 ## Architecture
@@ -598,7 +599,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 603 tests
+npm run check   # lint + typecheck + dependency rules + 620 tests
 ```
 
 ## Status
@@ -1018,6 +1019,27 @@ prints the same selection note. Selection state lives
 on the job record only — the merge engine itself is
 unchanged apart from taking an optional path filter.
 Tests 603 → 612 passed / 5 skipped.
+Newest (--version flag, improvement 36): the CLI gains
+the standard version surface it lacked from v0.1 to
+v0.4.0 (until now the version showed only as the help
+banner's release-line label and inside package.json).
+`ai-os --version`, `ai-os -v` and `ai-os version` print
+exactly one line — the version itself — and exit 0.
+The single source is the `version` field of the
+package's own package.json, read at runtime: the
+reader sits two levels below the package root in both
+the source tree (src/ui/) and the built tree
+(dist/ui/), so one relative path is correct in dev,
+in tests and in the published tarball, with no
+build-generated constant to drift and no second
+hard-coded copy. The entry point answers BEFORE
+loading config or building any infrastructure, so it
+works in any directory — no data dir and no valid
+config.json required (verified end-to-end against a
+deliberately broken config file). Recognition is
+first-argument only: after a subcommand (e.g.
+`add --version`) the flag keeps that subcommand's
+existing meaning. Tests 612 → 620 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted

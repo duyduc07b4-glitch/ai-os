@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 36: `--version` flag for the CLI.** The
+  CLI had no version flag from v0.1 to v0.4.0 (the
+  version showed only as the help banner's release-line
+  label and inside package.json). `ai-os --version`,
+  `ai-os -v` and the `version` subcommand now print
+  exactly one line — the version itself — and exit 0.
+  The single source is the `version` field of the
+  package's own `package.json`, read at runtime by a
+  small reader in the ui layer: the module sits two
+  levels below the package root in both the source
+  tree (`src/ui/`) and the built tree (`dist/ui/`), so
+  one relative path resolves correctly in dev, in
+  tests and in the published tarball — no
+  build-generated constant that can drift, no second
+  hard-coded copy. The entry point (`src/main.ts`)
+  answers a version request BEFORE loading config or
+  building any infrastructure (and `runCli` recognizes
+  it too, for programmatic/test callers), so it works
+  in any directory: no data dir need exist and a
+  broken `config.json` does not block it — verified
+  end-to-end against a deliberately corrupted config.
+  Recognition is first-argument only: after a
+  subcommand (e.g. `add --version`) the flag keeps
+  that subcommand's pre-existing meaning. The help
+  text gains a `--version | -v | version` entry; the
+  help banner is unchanged. Tests 612 → 620 passed /
+  5 skipped.
 - **Improvement 35: selective per-file worktree merge.**
   `apply-worktree` (improvement 19) gains
   `--files <path1,path2,...>`: only the listed manifest
