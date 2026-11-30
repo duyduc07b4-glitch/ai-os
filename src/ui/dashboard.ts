@@ -46,6 +46,7 @@ import type { PolicyConfig } from "../domain/policy.js";
 import {
   buildStatusReport,
   type JobDurationSummary,
+  type JobInjectionSummary,
   type StatusReport,
 } from "../domain/report.js";
 import { computeRunStats, formatDurationMs } from "../domain/stats.js";
@@ -235,8 +236,18 @@ export function durationLabel(
  * hiện bản thô — hiện hai khối giống hệt nhau là thừa. Không việc
  * nào có đầu ra thì cả mục vắng mặt. Mọi nội dung đều qua
  * escapeHtml như mọi dữ liệu người dùng khác trên trang.
+ *
+ * Tham số `injections` (cải tiến 31): bản đồ số byte ngữ cảnh đã
+ * tiêm ở lần chạy gần nhất theo việc (StatusReport.injections).
+ * Việc có mục trong bản đồ thì khối của nó thêm MỘT dòng "Ngữ
+ * cảnh đã tiêm ở lần chạy gần nhất: …" — mỗi phía (phụ thuộc /
+ * bộ nhớ) chỉ hiện khi phía đó thật sự được tiêm; việc không có
+ * mục thì khối giữ nguyên như trước. Vắng tham số = như cũ.
  */
-export function renderJobOutputsSection(jobs: Job[]): string {
+export function renderJobOutputsSection(
+  jobs: Job[],
+  injections?: Record<string, JobInjectionSummary>,
+): string {
   const withOutput = jobs.filter((job) => job.output !== "");
   if (withOutput.length === 0) {
     return "";
@@ -257,6 +268,21 @@ export function renderJobOutputsSection(jobs: Job[]): string {
           `<p>Đầu ra cho agent (đã lọc, ${agentBytes} byte — ` +
           `tiết kiệm ${rawBytes - agentBytes} byte):</p>` +
           `<pre>${escapeHtml(job.agentOutput)}</pre>`;
+      }
+      const injection = injections?.[job.id];
+      if (injection !== undefined) {
+        const parts: string[] = [];
+        if (injection.contextBytes !== null && injection.contextBytes > 0) {
+          parts.push(`${injection.contextBytes} byte (phụ thuộc)`);
+        }
+        if (injection.memoryBytes !== null && injection.memoryBytes > 0) {
+          parts.push(`${injection.memoryBytes} byte (bộ nhớ)`);
+        }
+        if (parts.length > 0) {
+          html +=
+            `<p>Ngữ cảnh đã tiêm ở lần chạy gần nhất: ` +
+            `${parts.join(" + ")}</p>`;
+        }
       }
       return html + "</div>";
     })
@@ -377,7 +403,7 @@ ${gateLine}
   <tr><th>Tên việc</th><th>Trạng thái</th><th>Ưu tiên</th><th>Đã thử lại</th><th>Lịch</th><th>Thời lượng</th>${controls ? "<th>Hành động</th>" : ""}</tr>
       ${jobRows}
 </table>
-${renderJobOutputsSection(recentJobs)}
+${renderJobOutputsSection(recentJobs, report.injections)}
 <h2>Nhật ký gần nhất (${report.recentJournal.length} sự kiện)</h2>
 <ul>
       ${journalItems}

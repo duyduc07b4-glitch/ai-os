@@ -1185,11 +1185,18 @@ async function cmdStatus(
   const journalLimit = journalRaw ? Math.max(1, Number(journalRaw) || 10) : 10;
   const jobs = await deps.kernel.listJobs();
   const entries = await deps.journal.recent(journalLimit);
+  // Sổ công sức tổng hợp trên TOÀN BỘ nhật ký (như lệnh stats):
+  // status cần nó để hiện số byte ngữ cảnh đã tiêm ở lần chạy
+  // gần nhất của từng việc (cải tiến 31) — mục tiêm chỉ có trên
+  // sự kiện kết thúc lần chạy, vốn có thể nằm ngoài cửa sổ
+  // --journal gần nhất ở trên.
+  const runStats = computeRunStats(await deps.journal.all(), jobs);
   const report = buildStatusReport(
     jobs,
     entries,
     await deps.isStopped(),
     deps.config,
+    runStats,
   );
 
   const lines: string[] = [];
@@ -1242,6 +1249,23 @@ async function cmdStatus(
           ? "    kiểm chứng: ĐẠT (lệnh kiểm chứng thoát 0)"
           : "    kiểm chứng: TRƯỢT (lần chạy gần nhất tính là thất bại vì kiểm chứng — chi tiết ở sự kiện job.verify_failed)",
       );
+    }
+    const injection = report.injections?.[job.id];
+    if (injection !== undefined) {
+      // Số byte NGỮ CẢNH ĐÃ TIÊM ở lần chạy gần nhất (cải tiến
+      // 31): mỗi phía chỉ hiện khi lần chạy đó thật sự tiêm phía
+      // đó — việc không tiêm phía nào thì không có mục trong
+      // report.injections và báo cáo giữ nguyên như trước.
+      const parts: string[] = [];
+      if (injection.contextBytes !== null && injection.contextBytes > 0) {
+        parts.push(`${injection.contextBytes} byte (phụ thuộc)`);
+      }
+      if (injection.memoryBytes !== null && injection.memoryBytes > 0) {
+        parts.push(`${injection.memoryBytes} byte (bộ nhớ)`);
+      }
+      if (parts.length > 0) {
+        lines.push(`    ngữ cảnh đã tiêm: ${parts.join(" + ")}`);
+      }
     }
   }
   const journalWarning = deps.journal.readWarning?.() ?? null;

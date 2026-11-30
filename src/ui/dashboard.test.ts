@@ -907,3 +907,44 @@ describe("Bảng điều khiển — mục đầu ra cho agent (cải tiến 25)
     expect(html).not.toContain("Đầu ra cho agent (đã lọc");
   });
 });
+
+describe("Bảng điều khiển — dòng ngữ cảnh đã tiêm ở mục đầu ra (cải tiến 31)", () => {
+  function doneJob(output: string): Job {
+    const base = createJob({
+      id: "job-inj-1",
+      title: "Việc agent có tiêm",
+      kind: "agent",
+      commandLine: "Làm việc đi",
+      cost: 1,
+      createdAt: "2026-11-28T00:00:00.000Z",
+    });
+    return { ...base, status: "done", output, agentOutput: output };
+  }
+
+  it("có số liệu tiêm cả hai phía: khối đầu ra thêm dòng 'Ngữ cảnh đã tiêm ở lần chạy gần nhất: X byte (phụ thuộc) + Y byte (bộ nhớ)'", () => {
+    const html = renderJobOutputsSection([doneJob("agent: xong.")], {
+      "job-inj-1": { contextBytes: 3_000, memoryBytes: 500 },
+    });
+    expect(html).toContain(
+      "Ngữ cảnh đã tiêm ở lần chạy gần nhất: 3000 byte (phụ thuộc) + 500 byte (bộ nhớ)",
+    );
+  });
+
+  it("chỉ tiêm một phía: dòng chỉ nêu phía đó", () => {
+    const html = renderJobOutputsSection([doneJob("agent: xong.")], {
+      "job-inj-1": { contextBytes: null, memoryBytes: 42 },
+    });
+    expect(html).toContain(
+      "Ngữ cảnh đã tiêm ở lần chạy gần nhất: 42 byte (bộ nhớ)",
+    );
+    expect(html).not.toContain("(phụ thuộc)");
+  });
+
+  it("không truyền bản đồ tiêm (hoặc việc không có mục): khối đầu ra giữ nguyên, không có dòng tiêm", () => {
+    const withoutMap = renderJobOutputsSection([doneJob("agent: xong.")]);
+    expect(withoutMap).toContain("Đầu ra thô");
+    expect(withoutMap).not.toContain("Ngữ cảnh đã tiêm");
+    const emptyMap = renderJobOutputsSection([doneJob("agent: xong.")], {});
+    expect(emptyMap).not.toContain("Ngữ cảnh đã tiêm");
+  });
+});

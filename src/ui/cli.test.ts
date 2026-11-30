@@ -604,6 +604,81 @@ describe("CLI — lệnh status hiện bản đầu ra đã lọc cho agent (c�
   });
 });
 
+describe("CLI — lệnh status hiện dòng ngữ cảnh đã tiêm (cải tiến 31)", () => {
+  function doneEntryWithInjection(
+    jobId: string,
+    metrics: Record<string, unknown>,
+  ): JournalEntry {
+    return {
+      at: "2026-11-28T01:00:00.000Z",
+      event: "job.done",
+      jobId,
+      message: "Hoàn thành (mã thoát 0).",
+      metrics: {
+        durationMs: 100,
+        exitCode: 0,
+        signal: null,
+        cpuMs: 10,
+        peakMemoryBytes: 1024,
+        ...metrics,
+      } as JournalEntry["metrics"],
+    };
+  }
+
+  it("(d) lần chạy gần nhất tiêm cả hai phía: status hiện 'ngữ cảnh đã tiêm: X byte (phụ thuộc) + Y byte (bộ nhớ)'", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const job = await deps.kernel.enqueue({
+      title: "Việc agent có tiêm",
+      kind: "agent",
+      commandLine: "Làm việc đi",
+    });
+    journal.entries.push(
+      doneEntryWithInjection(job.id, {
+        injectedContextBytes: 3_000,
+        injectedMemoryBytes: 500,
+      }),
+    );
+    const run = collect();
+    expect(await runCli(["status"], deps, run.out)).toBe(0);
+    expect(run.text()).toContain(
+      "ngữ cảnh đã tiêm: 3000 byte (phụ thuộc) + 500 byte (bộ nhớ)",
+    );
+  });
+
+  it("(d) chỉ tiêm một phía: dòng chỉ nêu phía đó", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const job = await deps.kernel.enqueue({
+      title: "Việc chỉ tiêm phụ thuộc",
+      kind: "agent",
+      commandLine: "Làm việc đi",
+    });
+    journal.entries.push(
+      doneEntryWithInjection(job.id, { injectedContextBytes: 123 }),
+    );
+    const run = collect();
+    expect(await runCli(["status"], deps, run.out)).toBe(0);
+    expect(run.text()).toContain("ngữ cảnh đã tiêm: 123 byte (phụ thuộc)");
+    expect(run.text()).not.toContain("(bộ nhớ)");
+  });
+
+  it("(d) việc không tiêm: status KHÔNG có dòng ngữ cảnh đã tiêm", async () => {
+    const journal = new MemJournal();
+    const deps = makeDeps(journal);
+    const job = await deps.kernel.enqueue({
+      title: "Việc thường",
+      kind: "mock",
+      commandLine: "echo thường",
+    });
+    journal.entries.push(doneEntryWithInjection(job.id, {}));
+    const run = collect();
+    expect(await runCli(["status"], deps, run.out)).toBe(0);
+    expect(run.text()).toContain("Việc thường");
+    expect(run.text()).not.toContain("ngữ cảnh đã tiêm");
+  });
+});
+
 describe("CLI — bước kiểm chứng: add --verify + dòng trạng thái ở status (cải tiến 27)", () => {
   // Worker việc giả: luôn thành công. Bộ chạy kiểm chứng giả: đạt
   // trừ khi lệnh kiểm chứng chứa chữ "truot" thì trượt (thoát 1).
