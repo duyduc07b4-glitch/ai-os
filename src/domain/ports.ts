@@ -142,6 +142,72 @@ export interface MemoryStore {
   readWarning?(): string | null;
 }
 
+/**
+ * Một giá trị THUỘC TÍNH của span vết: chỉ nhận kiểu nguyên thuỷ
+ * (chuỗi/số/boolean) — đúng tập kiểu thuộc tính của OpenTelemetry.
+ */
+export type TraceAttributeValue = string | number | boolean;
+
+/**
+ * Một SPAN trong FILE VẾT (cải tiến 29 — xem domain/tracing.ts):
+ * một dòng JSON của <data>/traces.jsonl, mang hình dạng của một
+ * span OpenTelemetry ở dạng JSON phẳng (gần với OTLP/JSON: id hex,
+ * thời gian unix-nano dạng CHUỖI như OTLP mã hoá int64, mã trạng
+ * thái "STATUS_CODE_*"; đơn giản hoá có chủ đích: thuộc tính là
+ * một object phẳng key→value thay cho mảng {key, value} của OTLP).
+ *
+ * NỘI DUNG KHÔNG BAO GIỜ NẰM TRONG SPAN (content capture TẮT —
+ * đúng khuyến nghị riêng tư của quy ước GenAI): không prompt,
+ * không đầu ra, không dòng lệnh — chỉ siêu dữ liệu: loại việc,
+ * thời lượng (qua start/end), kết cục, mã thoát, ĐỘ DÀI ký tự của
+ * prompt/đầu ra, và số token/model CHỈ KHI worker tự báo về qua
+ * WorkerResult.usage.
+ */
+export interface TraceSpan {
+  /** Id của VẾT (một lần chạy việc = một vết): 32 ký tự hex thường. */
+  traceId: string;
+  /** Id của chính span này: 16 ký tự hex thường. */
+  spanId: string;
+  /** Id của span cha; CHỈ span con (bước kiểm chứng) mới có trường này — span gốc vắng hẳn. */
+  parentSpanId?: string;
+  /** Tên span theo quy ước GenAI: "invoke_agent" (việc agent) / "execute_tool" (việc shell/mock + bước kiểm chứng). */
+  name: string;
+  /** Loại span OTel; ai-os luôn dùng "internal" (việc chạy như tiến trình con cục bộ trong hộp của OS). */
+  kind: "internal";
+  /** Mốc bắt đầu, nano-giây từ epoch, dạng chuỗi (như OTLP/JSON). */
+  startTimeUnixNano: string;
+  /** Mốc kết thúc, cùng định dạng — hiệu end − start là thời lượng của span. */
+  endTimeUnixNano: string;
+  /** Thuộc tính phẳng của span (gen_ai.* + ai_os.*) — xem buildRunSpans ở domain/tracing.ts. */
+  attributes: Record<string, TraceAttributeValue>;
+  /** Trạng thái kết cục kiểu OTel: "STATUS_CODE_OK" khi lần chạy tính là xong, "STATUS_CODE_ERROR" khi tính là thất bại. */
+  status: { code: "STATUS_CODE_OK" | "STATUS_CODE_ERROR" };
+}
+
+/**
+ * Kho FILE VẾT (cải tiến 29): file JSONL chỉ-ghi-thêm
+ * <data>/traces.jsonl — mỗi span một dòng. Cùng kỷ luật chịu hỏng
+ * như nhật ký và kho bộ nhớ: dòng cuối cụt do ghi dở được bỏ qua
+ * kèm cảnh báo qua readWarning(); dòng hỏng ở giữa file là lỗi
+ * nghiêm trọng ném ra, không nuốt thành "không có vết". KHÔNG
+ * mang chuỗi băm: file vết là dữ liệu quan trắc (observability)
+ * để người vận hành + công cụ OTel đọc, không phải sổ kiểm toán
+ * — sổ kiểm toán là nhật ký, và việc ghi vết hỏng chỉ sinh sự
+ * kiện job.trace.error trong chính nhật ký đó.
+ */
+export interface TraceStore {
+  /** Mọi span theo thứ tự ghi (lần chạy cũ → mới). Chưa có vết nào thì mảng rỗng. */
+  list(): Promise<TraceSpan[]>;
+  /** Ghi thêm một span vào cuối file vết. */
+  append(span: TraceSpan): Promise<void>;
+  /**
+   * Cảnh báo của lần đọc gần nhất (như cổng Journal/MemoryStore):
+   * khác null khi lần đọc vừa rồi gặp DÒNG CUỐI BỊ CỤT do ghi dở
+   * và đã bỏ qua đoạn cụt đó.
+   */
+  readWarning?(): string | null;
+}
+
 /** Trí nhớ của OS: nhật ký chỉ-ghi-thêm (append-only), không sửa không xoá. */
 export interface Journal {
   append(entry: JournalEntry): Promise<void>;
@@ -412,10 +478,47 @@ export interface RunMetrics {
   peakMemoryBytes: number | null;
 }
 
+/**
+ * Số TOKEN + MODEL mà một worker TỰ BÁO về cho một lần chạy việc agent
+ * (cải tiến 29 — nguyên liệu cho thuộc tính GenAI của span vết, xem
+ * domain/tracing.ts). Đây là kênh BÁO CÁO CẤU TRÚC duy nhất: worker
+ * nào biết số token thật (adapter tự gọi API và đọc trường `usage`
+ * của phản hồi) thì điền vào đây; worker nào không biết thì để vắng
+ * — nhân KHÔNG bao giờ suy số token từ độ dài văn bản hay bất kỳ
+ * phép ước lượng nào. Mọi trường đều tuỳ chọn riêng lẻ: biết model
+ * mà không biết token (hoặc ngược lại) vẫn báo phần mình biết.
+ *
+ * THỰC TRẠNG TRUNG THỰC: chưa worker nào trong infra hiện tại điền
+ * trường này — worker agent chạy lệnh agent ngoài như một tiến
+ * trình con mà stdout/stderr của nó được GỘP thành đầu ra của việc
+ * (đầu ra đó còn là nguyên liệu cho ngữ cảnh phụ thuộc + thu hoạch
+ * bộ nhớ), nên không có kênh phụ sạch để adapter đóng gói sẵn
+ * (adapters/openai-agent.mjs) chuyển số usage về: adapter NHẬN
+ * được `usage` từ API nhưng hiện THẢ nó đi, chỉ in nội dung trả
+ * lời. Hệ quả: span của các lần chạy hôm nay KHÔNG có thuộc tính
+ * token — thuộc tính chỉ xuất hiện khi một worker tương lai báo
+ * qua trường này. Ghi rõ ở README (mục Tracing) + CHANGELOG.
+ */
+export interface WorkerUsage {
+  /** Tên model đã thật sự trả lời (ví dụ do adapter đọc từ cấu hình/phản hồi); null/không có = không biết. */
+  model?: string | null;
+  /** Số token đầu vào (prompt) API đã tính cho lần gọi; null/không có = không đo được. */
+  inputTokens?: number | null;
+  /** Số token đầu ra (completion) API đã tính cho lần gọi; null/không có = không đo được. */
+  outputTokens?: number | null;
+}
+
 export interface WorkerResult {
   ok: boolean;
   exitCode: number | null;
   output: string;
+  /**
+   * Số token + model worker tự báo về (xem WorkerUsage — cải tiến
+   * 29). Chỉ có ý nghĩa với việc agent; worker shell/mock không
+   * bao giờ điền. Vắng = worker không báo được — span vết của lần
+   * chạy khi đó không mang thuộc tính token/model, KHÔNG ước lượng.
+   */
+  usage?: WorkerUsage;
   /**
    * Tín hiệu đã kết liễu tiến trình con (ví dụ "SIGTERM"/"SIGKILL");
    * null/vắng = tiến trình thoát bằng mã thoát bình thường. Nhân chép

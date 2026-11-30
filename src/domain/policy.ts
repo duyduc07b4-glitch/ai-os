@@ -170,6 +170,24 @@ export interface PolicyConfig {
    * đọc/ghi. Việc shell không bao giờ được tiêm hay trích nhớ.
    */
   agentMemory: boolean;
+  /**
+   * Công tắc GHI VẾT (tracing) theo quy ước GenAI của
+   * OpenTelemetry (cải tiến 29 — xem domain/tracing.ts): true =
+   * mỗi lần chạy việc sinh các span (một span gốc cho lần chạy,
+   * cộng span con cho bước kiểm chứng khi nó chạy) ghi vào file
+   * <data>/traces.jsonl qua cổng TraceStore, và lệnh `trace
+   * <jobId>` / mục token của `stats` đọc từ file đó. Mặc định
+   * FALSE (tắt): không ghi span nào, không file vết nào được
+   * tạo — hành vi y hệt trước cải tiến 29. Phải là boolean
+   * tường minh trong config.json (điểm lắp ráp kiểm — giá trị
+   * lạ là lỗi cấu hình dừng khởi động, cùng kỷ luật với
+   * outputFilter/agentMemory). Lệnh `trace` của chủ đọc file
+   * vết KHÔNG lệ thuộc công tắc này (như lệnh `memory` với
+   * agentMemory): công tắc chỉ cai việc ghi. Span KHÔNG bao giờ
+   * chứa nội dung prompt/đầu ra (content capture tắt — chỉ
+   * siêu dữ liệu + số token khi worker tự báo về).
+   */
+  tracing: boolean;
 }
 
 export const defaultPolicyConfig: PolicyConfig = {
@@ -203,6 +221,7 @@ export const defaultPolicyConfig: PolicyConfig = {
   cycleDelayMs: 0,
   outputFilter: true,
   agentMemory: false,
+  tracing: false,
 };
 
 export type PolicyDecision =

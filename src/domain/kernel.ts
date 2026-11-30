@@ -25,6 +25,8 @@ import type {
   MemoryStore,
   Sleeper,
   StopSignal,
+  TraceSpan,
+  TraceStore,
   WorkerResult,
   WorkerRunner,
   WorktreeApplier,
@@ -40,6 +42,11 @@ import {
 } from "./memory.js";
 import { filterCommandOutput } from "./outputFilter.js";
 import { evaluateJob, planCycle, type PolicyConfig } from "./policy.js";
+import {
+  AI_OS_JOB_ID_ATTRIBUTE,
+  buildRunSpans,
+  type RunSpanInput,
+} from "./tracing.js";
 import {
   formatWeekday,
   nextDailyOccurrence,
@@ -110,6 +117,22 @@ export interface KernelDeps {
    * giàu, không phải cổng an toàn.
    */
   memoryStore?: MemoryStore;
+  /**
+   * Kho FILE VẾT (tuỳ chọn — cải tiến 29): khi được lắp VÀ công
+   * tắc PolicyConfig.tracing đang bật, mỗi lần chạy việc kết
+   * thúc được nhân biến thành các span theo quy ước GenAI của
+   * OpenTelemetry (domain/tracing.ts) và ghi vào kho này (file
+   * <data>/traces.jsonl ở điểm lắp ráp). Không lắp kho, hoặc
+   * công tắc tắt, thì không span nào được ghi — hành vi y hệt
+   * trước cải tiến 29. GHI VẾT LỖI KHÔNG BAO GIỜ làm hỏng lần
+   * chạy hay chu kỳ: lỗi được nuốt thành sự kiện
+   * job.trace.error trong nhật ký (tiền lệ job.memory.error
+   * của cải tiến 28) — vết là lớp quan trắc, không phải cổng
+   * an toàn. Việc ĐỌC vết (lệnh CLI `trace`, mục token của
+   * `stats`) đi qua listTraces/tracesForJob của nhân và KHÔNG
+   * lệ thuộc công tắc — như lệnh `memory` với agentMemory.
+   */
+  traceStore?: TraceStore;
   /**
    * KHOÁ thư mục dữ liệu (tuỳ chọn): khi được lắp, mọi thao tác SỬA
    * trạng thái của nhân (nạp việc, huỷ việc, chạy lại việc, gộp
@@ -719,6 +742,88 @@ export class Kernel {
   }
 
   /**
+   * Toàn bộ FILE VẾT theo thứ tự ghi (lần chạy cũ → mới) — phục
+   * vụ lệnh CLI `trace` và mục token của lệnh `stats` (cải tiến
+   * 29). Kho chưa được lắp ở điểm lắp ráp thì ném lỗi rõ ràng
+   * như listMemory (không lặng lẽ hiện "không có vết" giả).
+   * Việc ĐỌC vết KHÔNG lệ thuộc công tắc PolicyConfig.tracing —
+   * công tắc chỉ cai việc ghi span mới.
+   */
+  async listTraces(): Promise<TraceSpan[]> {
+    if (!this.deps.traceStore) {
+      throw new Error(
+        "Kho file vết chưa được lắp ở điểm lắp ráp — lệnh trace không khả dụng trong cấu hình chạy này.",
+      );
+    }
+    return this.deps.traceStore.list();
+  }
+
+  /**
+   * Các span của MỘT việc (mọi lần chạy của nó), sắp theo mốc
+   * bắt đầu tăng dần — nguyên liệu cho dòng thời gian của lệnh
+   * CLI `trace <jobId>`. Lọc theo thuộc tính ai_os.job.id mà bộ
+   * dựng span (domain/tracing.ts) đóng vào mọi span.
+   */
+  async tracesForJob(jobId: string): Promise<TraceSpan[]> {
+    const spans = await this.listTraces();
+    return spans
+      .filter((span) => span.attributes[AI_OS_JOB_ID_ATTRIBUTE] === jobId)
+      .sort((a, b) => {
+        const startA = BigInt(a.startTimeUnixNano);
+        const startB = BigInt(b.startTimeUnixNano);
+        if (startA !== startB) {
+          return startA < startB ? -1 : 1;
+        }
+        // Span gốc đứng trước span con khi cùng mốc bắt đầu.
+        if (a.parentSpanId === undefined && b.parentSpanId !== undefined) {
+          return -1;
+        }
+        if (a.parentSpanId !== undefined && b.parentSpanId === undefined) {
+          return 1;
+        }
+        return 0;
+      });
+  }
+
+  /**
+   * Cảnh báo dòng cụt của kho file vết ở lần đọc gần nhất (lệnh
+   * `trace` in riêng như lệnh `verify` với nhật ký); kho không
+   * có khái niệm này hoặc chưa lắp thì null.
+   */
+  traceReadWarning(): string | null {
+    return this.deps.traceStore?.readWarning?.() ?? null;
+  }
+
+  /**
+   * GHI VẾT cho một lần chạy vừa kết thúc (cải tiến 29): dựng
+   * các span của lần chạy (domain/tracing.ts — span gốc + span
+   * con kiểm chứng khi có) và ghi qua cổng TraceStore. Chỉ chạy
+   * khi kho được lắp VÀ công tắc tracing bật; ngoài ra là
+   * không-làm-gì. MỌI lỗi ghi đều bị nuốt thành sự kiện
+   * job.trace.error (và ngay cả việc ghi sự kiện đó lỗi cũng bị
+   * nuốt nốt): ghi vết là lớp quan trắc phụ — nó KHÔNG BAO GIỜ
+   * được đổi kết cục của lần chạy hay làm hỏng chu kỳ, theo
+   * đúng tiền lệ thu hoạch bộ nhớ (job.memory.error).
+   */
+  private async recordTrace(input: RunSpanInput): Promise<void> {
+    const store = this.deps.traceStore;
+    if (!store || !this.deps.config.tracing) {
+      return;
+    }
+    try {
+      for (const span of buildRunSpans(input)) {
+        await store.append(span);
+      }
+    } catch (err) {
+      await this.log(
+        "job.trace.error",
+        input.job.id,
+        `Không ghi được vết (tracing) cho lần chạy của việc "${input.job.id}": ${err instanceof Error ? err.message : String(err)} — việc vẫn tính kết quả như thường.`,
+      ).catch(() => undefined);
+    }
+  }
+
+  /**
    * Huỷ một việc đang "queued" theo lệnh của chủ (qua bảng điều khiển
    * web): việc chuyển sang "blocked" — trạng thái cuối dành cho việc
    * không chạy được — kèm lý do huỷ rõ ràng, và sự kiện "job.cancelled".
@@ -973,6 +1078,13 @@ export class Kernel {
    *    tháng thiếu ngày hẹn thì bỏ qua tháng đó); việc có lịch giờ
    *    tường "failed" hết lượt thử lại cũng dừng hẳn (cùng sự kiện
    *    job.reschedule.skipped).
+   * 5) GHI VẾT (cải tiến 29): khi công tắc tracing bật và kho vết
+   *    được lắp, mỗi lần chạy kết thúc còn sinh các span theo quy
+   *    ước GenAI của OpenTelemetry ghi vào file vết (span gốc cho
+   *    lần chạy + span con cho bước kiểm chứng khi nó chạy) —
+   *    chỉ siêu dữ liệu, không nội dung; ghi lỗi không bao giờ
+   *    làm hỏng chu kỳ (sự kiện job.trace.error). Xem
+   *    recordTrace + domain/tracing.ts.
    */
   async runCycle(cycle: number): Promise<CycleSummary> {
     return this.withDataLock(() => this.runCycleLocked(cycle));
@@ -1179,12 +1291,17 @@ export class Kernel {
       // Bộ chạy kiểm chứng chưa được lắp thì kiểm chứng tính là
       // TRƯỢT với lý do rõ ràng — không lặng lẽ cho qua.
       let verified: boolean | null = null;
+      // Mốc thời gian của BƯỚC KIỂM CHỨNG đo quanh lời gọi bộ
+      // chạy kiểm chứng — nguyên liệu cho span con của file vết
+      // (cải tiến 29); chỉ có khi bước kiểm chứng thật sự chạy.
+      let verifySpanTiming: RunSpanInput["verify"] = null;
       if (result.ok && planned.verifyCommand !== null) {
         const verifyJob: Job = {
           ...running,
           commandLine: planned.verifyCommand,
           worktreeSource: null,
         };
+        const verifyStartedAt = this.deps.clock.nowIso();
         const verifyResult = this.deps.verifyWorker
           ? await this.deps.verifyWorker.run(verifyJob, {
               stdinText: result.output,
@@ -1195,6 +1312,12 @@ export class Kernel {
               output:
                 "Chưa lắp bộ chạy kiểm chứng (verifyWorker) ở điểm lắp ráp — lệnh kiểm chứng không chạy được.",
             };
+        verifySpanTiming = {
+          startedAt: verifyStartedAt,
+          finishedAt: this.deps.clock.nowIso(),
+          ok: verifyResult.ok,
+          exitCode: verifyResult.exitCode,
+        };
         verified = verifyResult.ok;
         if (verifyResult.ok) {
           await this.log(
@@ -1278,6 +1401,31 @@ export class Kernel {
           memoryContext?.injectedBytes,
         ),
       );
+      // GHI VẾT (cải tiến 29): lần chạy vừa kết thúc được ghi
+      // thành span vào file vết khi công tắc tracing bật — span
+      // gốc mang đúng mốc bắt đầu/kết thúc + kết cục HIỆU LỰC
+      // của lần chạy (kiểm chứng trượt = ERROR), span con mang
+      // bước kiểm chứng khi nó đã chạy. Chỉ siêu dữ liệu: độ
+      // dài prompt hiệu lực (runJob.commandLine — bản đã tiêm
+      // ngữ cảnh/bộ nhớ nếu có, vì đó là thứ worker thật sự
+      // nhận) và độ dài đầu ra thô; số token/model chỉ từ báo
+      // cáo cấu trúc của worker (result.usage) — worker hiện
+      // tại không báo thì thuộc tính vắng. Ghi lỗi không đổi
+      // kết cục (recordTrace tự nuốt thành job.trace.error).
+      await this.recordTrace({
+        job: planned,
+        startedAt: running.startedAt ?? finished.finishedAt ?? "",
+        finishedAt: finished.finishedAt ?? "",
+        ok: effectiveOk,
+        timedOut,
+        verifyFailed,
+        exitCode: result.exitCode,
+        usage: result.usage ?? null,
+        promptChars: runJob.commandLine.length,
+        outputChars: result.output.length,
+        verify: verifySpanTiming,
+        seed: `${planned.id}|${running.startedAt ?? ""}|${planned.attempts}`,
+      });
       // Mức CÁCH LY mức hệ điều hành của lần chạy (worker báo qua kết
       // quả — xem WorkerResult.isolation) được ghi bằng sự kiện RIÊNG
       // "job.isolation": cả khi namespace đã tắt mạng của việc lẫn khi

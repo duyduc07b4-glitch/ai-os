@@ -11,6 +11,8 @@ import type {
   MemoryStore,
   Sleeper,
   StopSignal,
+  TraceSpan,
+  TraceStore,
   WorkerResult,
   WorkerRunInput,
   WorkerRunner,
@@ -2812,5 +2814,267 @@ describe("Kernel — bộ nhớ dài hạn cho việc agent (cải tiến 28)", 
     ).rejects.toThrow("trùng hệt");
     expect(await kernel.searchMemory("KIỂM CHỨNG")).toEqual([entry]);
     expect(await kernel.searchMemory("không-tồn-tại")).toEqual([]);
+  });
+});
+
+describe("Kernel — ghi vết OpenTelemetry GenAI (cải tiến 29)", () => {
+  /** Kho vết giả trong bộ nhớ — cài ngay trong test như các kho giả khác. */
+  class MemTraceStore implements TraceStore {
+    spans: TraceSpan[] = [];
+    async list(): Promise<TraceSpan[]> {
+      return [...this.spans];
+    }
+    async append(span: TraceSpan): Promise<void> {
+      this.spans.push(span);
+    }
+  }
+
+  /** Kho vết giả LUÔN LỖI khi ghi — chứng minh ghi vết hỏng không làm hỏng việc. */
+  class BrokenTraceStore implements TraceStore {
+    async list(): Promise<TraceSpan[]> {
+      return [];
+    }
+    async append(): Promise<void> {
+      throw new Error("đĩa giả lập đầy (dữ kiện giả cho test)");
+    }
+  }
+
+  /** Worker agent giả CÓ báo usage — kênh cấu trúc duy nhất để span có token. */
+  class UsageAgentWorker implements WorkerRunner {
+    async run(job: Job): Promise<WorkerResult> {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: `agent-fake: đã xử lý prompt "${job.commandLine}".`,
+        usage: { model: "model-gia-1", inputTokens: 120, outputTokens: 45 },
+      };
+    }
+  }
+
+  function makeTraceKernel(
+    config: PolicyConfig,
+    workers: Partial<Record<JobKind, WorkerRunner>>,
+    traceStore?: TraceStore,
+    verifyWorker?: WorkerRunner,
+  ) {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    const stop = new MemStop();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers,
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config,
+      ...(traceStore ? { traceStore } : {}),
+      ...(verifyWorker ? { verifyWorker } : {}),
+    });
+    return { kernel, journal };
+  }
+
+  const tracingOn: PolicyConfig = { ...defaultPolicyConfig, tracing: true };
+
+  it("(a) tracing bật: việc shell xong → span gốc execute_tool đúng hình dạng; việc agent có usage → span invoke_agent mang model + token", async () => {
+    const traceStore = new MemTraceStore();
+    const { kernel } = makeTraceKernel(
+      tracingOn,
+      { shell: new FakeWorker(), agent: new UsageAgentWorker() },
+      traceStore,
+    );
+    const shellJob = await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo xin-chao-gia",
+    });
+    const agentJob = await kernel.enqueue({
+      title: "Việc agent giả",
+      kind: "agent",
+      commandLine: "prompt giả cho agent",
+    });
+    await kernel.runHeartbeat(1);
+
+    expect(traceStore.spans).toHaveLength(2);
+    const shellSpan = traceStore.spans.find(
+      (span) => span.attributes["ai_os.job.id"] === shellJob.id,
+    );
+    expect(shellSpan?.name).toBe("execute_tool");
+    expect(shellSpan?.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(shellSpan?.spanId).toMatch(/^[0-9a-f]{16}$/);
+    expect(shellSpan?.parentSpanId).toBeUndefined();
+    expect(shellSpan?.startTimeUnixNano).toBe(
+      String(Date.parse("2026-11-28T00:00:00.000Z") * 1_000_000),
+    );
+    expect(shellSpan?.endTimeUnixNano).toBe(shellSpan?.startTimeUnixNano);
+    expect(shellSpan?.status.code).toBe("STATUS_CODE_OK");
+    expect(shellSpan?.attributes["ai_os.exit_code"]).toBe(0);
+    // Việc shell không có nguồn token: thuộc tính token vắng hẳn.
+    expect(shellSpan?.attributes).not.toHaveProperty(
+      "gen_ai.usage.input_tokens",
+    );
+
+    const agentSpan = traceStore.spans.find(
+      (span) => span.attributes["ai_os.job.id"] === agentJob.id,
+    );
+    expect(agentSpan?.name).toBe("invoke_agent");
+    expect(agentSpan?.attributes["gen_ai.request.model"]).toBe("model-gia-1");
+    expect(agentSpan?.attributes["gen_ai.usage.input_tokens"]).toBe(120);
+    expect(agentSpan?.attributes["gen_ai.usage.output_tokens"]).toBe(45);
+    // Hai lần chạy là hai vết khác nhau.
+    expect(agentSpan?.traceId).not.toBe(shellSpan?.traceId);
+  });
+
+  it("(b) span KHÔNG chứa nội dung prompt/đầu ra — chỉ độ dài ký tự (content capture tắt)", async () => {
+    const traceStore = new MemTraceStore();
+    const { kernel } = makeTraceKernel(
+      tracingOn,
+      { agent: new UsageAgentWorker() },
+      traceStore,
+    );
+    await kernel.enqueue({
+      title: "Việc agent bí mật giả",
+      kind: "agent",
+      commandLine: "PROMPT-BI-MAT-GIA-12345",
+    });
+    await kernel.runHeartbeat(1);
+    expect(traceStore.spans).toHaveLength(1);
+    const serialized = JSON.stringify(traceStore.spans);
+    expect(serialized).not.toContain("PROMPT-BI-MAT-GIA-12345");
+    expect(serialized).not.toContain("đã xử lý prompt");
+    const span = traceStore.spans[0];
+    expect(span?.attributes["ai_os.prompt.chars"]).toBe(
+      "PROMPT-BI-MAT-GIA-12345".length,
+    );
+    expect(typeof span?.attributes["ai_os.output.chars"]).toBe("number");
+  });
+
+  it("(c) tracing TẮT (mặc định): kho được lắp nhưng không span nào được ghi; chưa lắp kho + bật công tắc cũng không lỗi", async () => {
+    const traceStore = new MemTraceStore();
+    const off = makeTraceKernel(
+      defaultPolicyConfig,
+      { shell: new FakeWorker() },
+      traceStore,
+    );
+    await off.kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo tat-tracing",
+    });
+    await off.kernel.runHeartbeat(1);
+    expect(traceStore.spans).toEqual([]);
+    const jobsOff = await off.kernel.listJobs();
+    expect(jobsOff[0]?.status).toBe("done");
+
+    const noStore = makeTraceKernel(
+      tracingOn,
+      { shell: new FakeWorker() },
+      undefined,
+    );
+    await noStore.kernel.enqueue({
+      title: "Việc shell giả 2",
+      kind: "shell",
+      commandLine: "echo khong-kho",
+    });
+    await noStore.kernel.runHeartbeat(1);
+    const jobsNoStore = await noStore.kernel.listJobs();
+    expect(jobsNoStore[0]?.status).toBe("done");
+  });
+
+  it("(e) kho vết LỖI khi ghi: việc vẫn done, nhật ký có job.trace.error, chu kỳ không hỏng", async () => {
+    const { kernel, journal } = makeTraceKernel(
+      tracingOn,
+      { shell: new FakeWorker() },
+      new BrokenTraceStore(),
+    );
+    await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo ghi-vet-loi",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(1);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    const traceErrors = journal.entries.filter(
+      (entry) => entry.event === "job.trace.error",
+    );
+    expect(traceErrors).toHaveLength(1);
+    expect(traceErrors[0]?.message).toContain("đĩa giả lập đầy");
+  });
+
+  it("việc có lệnh kiểm chứng: span con execute_tool trỏ về span gốc; kiểm chứng trượt → span gốc ERROR + ai_os.verify_failed", async () => {
+    const traceStore = new MemTraceStore();
+    const { kernel } = makeTraceKernel(
+      tracingOn,
+      { shell: new FakeWorker() },
+      traceStore,
+      new FakeWorker(),
+    );
+    const okJob = await kernel.enqueue({
+      title: "Việc kiểm chứng đạt giả",
+      kind: "shell",
+      commandLine: "echo dat",
+      verifyCommand: "grep -q dat",
+    });
+    const failJob = await kernel.enqueue({
+      title: "Việc kiểm chứng trượt giả",
+      kind: "shell",
+      commandLine: "echo truot",
+      verifyCommand: "mock-fail",
+    });
+    await kernel.runHeartbeat(1);
+
+    const okSpans = traceStore.spans.filter(
+      (span) => span.attributes["ai_os.job.id"] === okJob.id,
+    );
+    expect(okSpans).toHaveLength(2);
+    const okRoot = okSpans.find((span) => span.parentSpanId === undefined);
+    const okChild = okSpans.find((span) => span.parentSpanId !== undefined);
+    expect(okChild?.parentSpanId).toBe(okRoot?.spanId);
+    expect(okChild?.traceId).toBe(okRoot?.traceId);
+    expect(okChild?.attributes["ai_os.verify"]).toBe(true);
+    expect(okChild?.status.code).toBe("STATUS_CODE_OK");
+    expect(okRoot?.status.code).toBe("STATUS_CODE_OK");
+
+    const failSpans = traceStore.spans.filter(
+      (span) => span.attributes["ai_os.job.id"] === failJob.id,
+    );
+    expect(failSpans).toHaveLength(2);
+    const failRoot = failSpans.find((span) => span.parentSpanId === undefined);
+    expect(failRoot?.status.code).toBe("STATUS_CODE_ERROR");
+    expect(failRoot?.attributes["ai_os.verify_failed"]).toBe(true);
+  });
+
+  it("tracesForJob lọc đúng việc + sắp theo thời gian; listTraces chưa lắp kho → lỗi rõ ràng", async () => {
+    const traceStore = new MemTraceStore();
+    const { kernel } = makeTraceKernel(
+      tracingOn,
+      { shell: new FakeWorker() },
+      traceStore,
+    );
+    const jobA = await kernel.enqueue({
+      title: "Việc A giả",
+      kind: "shell",
+      commandLine: "echo a",
+    });
+    await kernel.enqueue({
+      title: "Việc B giả",
+      kind: "shell",
+      commandLine: "echo b",
+    });
+    await kernel.runHeartbeat(1);
+    const spansA = await kernel.tracesForJob(jobA.id);
+    expect(spansA).toHaveLength(1);
+    expect(spansA[0]?.attributes["ai_os.job.id"]).toBe(jobA.id);
+    expect(await kernel.tracesForJob("job-khong-ton-tai")).toEqual([]);
+
+    const noStore = makeTraceKernel(tracingOn, { shell: new FakeWorker() });
+    await expect(noStore.kernel.listTraces()).rejects.toThrow(
+      "chưa được lắp",
+    );
   });
 });
