@@ -611,6 +611,61 @@ applies unchanged to the export path: the payload
 carries exactly what the spans carry — metadata,
 never prompt or output content.
 
+**Multiple queues (improvement 47):** until now every job
+ran in a single queue under the global per-cycle caps. A
+job can now belong to a **named queue** — `add --queue
+<name>`, or the optional queue field on the dashboard's
+add form. The queue named `default` always exists and is
+where every job without `--queue` goes, behaving exactly
+as before; queue files written by older versions load
+with every job in `default`. Further queues are declared
+in `config.json`, each with its **own per-cycle caps**:
+
+```json
+"queues": {
+  "batch":  { "maxJobsPerCycle": 1, "budgetPerCycle": 100 },
+  "urgent": { "maxJobsPerCycle": 5, "budgetPerCycle": 5 }
+}
+```
+
+The `queues` key is validated at startup like every other
+config key (names must be letters/digits/`-`/`_` starting
+with a letter or digit, at most 64 queues, both caps
+integers in range — `maxJobsPerCycle` 1–10,000,
+`budgetPerCycle` 1–100,000,000): a bad value is a
+`ConfigFileError` naming the queue and the field, and the
+OS refuses to start. A queue that is *not* declared cannot
+receive jobs at all — enqueueing into one is refused at
+the gate with an error listing the queues that do exist,
+so no job can land in a queue that would never run.
+Declaring an entry for `default` itself gives the default
+queue its own caps; without one it uses the global caps,
+as before. Cycle planning picks jobs **round-robin
+across queues**: within each queue the existing priority
+order applies unchanged (higher priority first, older
+first on ties), and each pass gives every queue with room
+exactly one job — the first in its order that fits all
+four caps — so a flooded high-priority queue cannot
+starve the others while global room remains. The global
+caps stay the ceiling over everything: the sum over all
+queues never exceeds `maxJobsPerCycle` / `budgetPerCycle`
+even when the per-queue caps add up to more. `list` shows
+a job's queue (only for non-default queues, so
+single-queue output is unchanged), `status` adds a
+per-queue counts section when more than one queue exists,
+and the dashboard's job table gains a Queue column plus
+the same per-queue section under the same condition. No
+journal event types were added — the only trace is a note
+on the existing `job.enqueued` event for non-default
+queues, so old journals verify exactly as before. Honest
+limits: fairness is plain round-robin — there are no
+weights or priorities *between* queues; the caps are
+per-cycle counts, not true concurrency limits (a cycle
+still runs its selected jobs one after another); and
+removing a queue from the config leaves its queued jobs
+deferred — never selected — until the queue is declared
+again (they are never silently moved to another queue).
+
 ## CLI reference
 
 ```text
@@ -619,16 +674,16 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 
 | Command | What it does |
 |---------|--------------|
-| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run), `--cron "<expression>"` (full cron schedule: a standard 5-field expression — minute, hour, day-of-month, month, day-of-week — with `*`, ranges, lists, steps and English month/weekday abbreviations, in the process timezone; day-of-week `0` and `7` are both Sunday; **the classic cron OR rule applies**: when both day-of-month and day-of-week are restricted, a day matches when either matches; an invalid expression is rejected at enqueue time with an error naming the wrong field/item; no seconds field and no `@daily`-style macros). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges on its own — see `apply-worktree`). `--verify <cmd>` (verification step: after each successful run the OS runs `<cmd>` in the job's private directory with the run's full raw output on its stdin; exit 0 → `done` with `verified: true` on the record, non-zero or timeout → the run counts as failed with a `job.verify_failed` journal event and retries re-run job + verification; the policy gate screens it with the same denylist as the main command). |
+| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run), `--cron "<expression>"` (full cron schedule: a standard 5-field expression — minute, hour, day-of-month, month, day-of-week — with `*`, ranges, lists, steps and English month/weekday abbreviations, in the process timezone; day-of-week `0` and `7` are both Sunday; **the classic cron OR rule applies**: when both day-of-month and day-of-week are restricted, a day matches when either matches; an invalid expression is rejected at enqueue time with an error naming the wrong field/item; no seconds field and no `@daily`-style macros). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges on its own — see `apply-worktree`). `--verify <cmd>` (verification step: after each successful run the OS runs `<cmd>` in the job's private directory with the run's full raw output on its stdin; exit 0 → `done` with `verified: true` on the record, non-zero or timeout → the run counts as failed with a `job.verify_failed` journal event and retries re-run job + verification; the policy gate screens it with the same denylist as the main command). `--queue <name>` (multiple queues, improvement 47: the job belongs to the named queue — `default` always exists; any other queue must be declared in `config.json` under `queues` with its own per-cycle caps, and enqueueing into an undeclared queue is refused with an error listing the existing queues). |
 | `add --title <t> --kind agent --prompt <p>` | Enqueue an agent job (same options); the prompt goes over stdin to the configured external agent command — or into its argv at the `"{prompt}"` placeholder if the configured args contain one. |
-| `list` | List all jobs and their states (done jobs include their artifact count). |
+| `list` | List all jobs and their states (done jobs include their artifact count; a job in a named queue shows its queue name — jobs in the `default` queue render exactly as before). |
 | `artifacts <jobId>` | List a done job's output files: name, full path, size, SHA-256, mtime. Files over 100 MB are listed without a hash. For a **worktree job**, also prints the change manifest of the latest run against its source directory (added / modified / deleted with the copy-side SHA-256; files over the hash threshold are compared by size only) — printed even when the job failed, because the manifest is the basis for the operator's merge-or-discard decision. |
 | `apply-worktree <jobId> [--dry-run] [--files <p1,p2,...>]` | Merge a worktree job's latest change manifest back into its source directory — operator-invoked only, the OS never merges on its own. First **verifies the source is untouched since the run**: modified/deleted files must still match the source-side SHA-256 recorded in the manifest (symlinks: the recorded target), added files must still be absent, and the content to write (snapshotted when the manifest was computed) must still match the copy-side hash. Any conflict or unverifiable entry **aborts the whole merge — nothing is written** — and is listed with its reason. Files over the 100 MB hash threshold have no content snapshot and are reported as not mergeable. Manifests recorded before this feature lack source-side hashes and are refused by default. On success the job record is marked as applied (a second merge is refused) and a `job.worktree.applied` journal event records the counts. `--dry-run` prints the verified plan only. `--files` merges selectively: only the listed manifest paths are verified and written (conflicts on unselected files do not block; a selected deletion deletes at the source), the rest stays untouched and unmarked so it can be merged later; absolute paths, `..` escapes and unknown paths are rejected before anything is written. |
 | `run [--cycles <n>]` | Run n heartbeat cycles (default 1). |
 | `serve [--interval <s>] [--max-cycles <n>]` | Daemon mode: heartbeat loops, picking up jobs enqueued mid-run; ends at the cycle cap (default 0 = unlimited) or the moment STOP engages. |
-| `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. For agent jobs whose latest run had context injected, one extra line per job: `ngữ cảnh đã tiêm: X byte (phụ thuộc) + Y byte (bộ nhớ)` (each side shown only when that side was actually injected; the dashboard's outputs section shows the same figures). |
+| `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. For agent jobs whose latest run had context injected, one extra line per job: `ngữ cảnh đã tiêm: X byte (phụ thuộc) + Y byte (bộ nhớ)` (each side shown only when that side was actually injected; the dashboard's outputs section shows the same figures). When more than one queue exists (improvement 47), a per-queue counts section follows the totals — counts by status plus each queue's effective per-cycle caps — and each non-`default` job carries a queue line; with a single queue the report is exactly as before. |
 | `stats` | Effort ledger aggregated from the journal (not the live queue): per job — run count, done/failed/timeout split, total + average + last-run duration, total CPU time and peak memory; plus system totals and the failure rate. Every finished run is recorded in its journal end event (`job.done` / `job.failed` / `job.timeout`) as a hash-protected `metrics` record: wall duration (monotonic clock in the worker; a timed-out job records the real time until it was killed), exit code, killing signal, and CPU time + peak RSS of the job's process tree sampled from `/proc` on Linux. Whatever cannot be measured (mock workers, no `/proc`) is recorded as `null` and shown as `—`, never invented; runs from journals written before this feature are counted but reported as unmeasured. When the trace file (see `trace`) has spans, a per-job **token** section aggregated from it is appended, stating its coverage (runs that reported token counts / runs traced). |
-| `dashboard [--port <n>]` | Authenticated web dashboard at `http://127.0.0.1:<port>` (default 8420), auto-refreshing every 10 s. **Requires a token** — env `AI_OS_DASHBOARD_TOKEN` or the `dashboardToken` field in `<data>/config.json`; with no token it refuses to start. After login (form at `/login`) you can add shell jobs, cancel queued jobs, re-run failed jobs and engage STOP; every POST needs the session CSRF token and logs its own `dashboard.*` journal event. Localhost only — use an SSH tunnel for remote access, there is no HTTPS yet. |
+| `dashboard [--port <n>]` | Authenticated web dashboard at `http://127.0.0.1:<port>` (default 8420), auto-refreshing every 10 s. **Requires a token** — env `AI_OS_DASHBOARD_TOKEN` or the `dashboardToken` field in `<data>/config.json`; with no token it refuses to start. After login (form at `/login`) you can add shell jobs (with an optional cron expression and an optional queue, improvement 47), cancel queued jobs, re-run failed jobs and engage STOP; every POST needs the session CSRF token and logs its own `dashboard.*` journal event. The job table carries a Queue column, and with more than one queue configured a per-queue counts section appears (improvement 47). Localhost only — use an SSH tunnel for remote access, there is no HTTPS yet. |
 | `memory list` | List the project memory store (improvement 28): every entry with topic, provenance (writing job id or `cli`), timestamp and its stable id (improvement 32), oldest first. |
 | `memory add "<topic>" "<content>"` | Add a memory entry by hand (source `cli`, journaled as `memory.added`). Same write caps as agent-proposed entries (content ≤ 1,000 chars, topic ≤ 120, store ≤ 200,000 chars, exact duplicates refused) — a refused add is an error with the reason, nothing written. Works regardless of the `agentMemory` switch. |
 | `memory search "<keyword>"` | Case-insensitive substring search over topic + content of the memory store. |
@@ -653,7 +708,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 692 tests
+npm run check   # lint + typecheck + dependency rules + 737 tests
 ```
 
 ## Status
@@ -1250,8 +1305,39 @@ shorthands cover those), no Quartz extensions (`L`, `W`,
 resolves through the same wall-clock-to-UTC conversion as
 the other schedules.
 Tests 660 → 692 passed / 5 skipped.
+Newest (multiple queues, improvement 47): jobs can now
+belong to a **named queue** (`add --queue <name>`, or the
+optional queue field on the dashboard's add form) — written
+up in full under "Multiple queues" above. The job record
+gains a `queue` field (old queue files load with every job
+in the always-present `default` queue, behaviour
+byte-for-byte as before), named queues are declared in
+`config.json` under a `queues` key with their own per-cycle
+job-count and budget caps (strictly validated at startup —
+a bad name or cap is a `ConfigFileError` naming the queue
+and the field), and enqueueing into an undeclared queue is
+refused at the gate with the existing queues listed, so no
+job can land in a queue that would never run. Cycle
+planning is **round-robin across queues**: the existing
+priority order applies inside each queue, each pass gives
+every queue with room exactly one job, and the global
+per-cycle caps remain the ceiling over the sum of all
+queues — a flooded high-priority queue can no longer
+starve the others while global room remains. `list` shows
+a job's queue (non-`default` only), `status` gains a
+per-queue counts section when more than one queue exists,
+and the dashboard gains a Queue column in the job table
+plus the same section under the same condition. No journal
+event types were added or changed (only a note on
+`job.enqueued` for non-default queues), so old journals
+verify exactly as before. Honest limits: plain round-robin
+fairness (no weights or priorities *between* queues),
+per-cycle caps rather than true concurrency limits, and a
+queue removed from the config leaves its jobs deferred —
+never selected, never silently moved — until it is
+declared again.
+Tests 692 → 737 passed / 5 skipped.
 Still on the roadmap:
-multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
 OS user for workers on the namespace backend.
 

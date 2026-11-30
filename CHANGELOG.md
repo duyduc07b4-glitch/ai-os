@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 47: multiple queues.** Jobs can now belong to
+  a named queue (`add --queue <name>`, or the optional queue
+  field on the dashboard's add form); the job record gains a
+  `queue` field, and queue files written by older versions
+  load with every job in the always-present `default` queue,
+  behaving exactly as before. Named queues are declared in
+  `config.json` under a new `queues` key mapping each name to
+  its own per-cycle caps `{maxJobsPerCycle, budgetPerCycle}`;
+  the key is validated at startup with the project's usual
+  discipline (a pure `findInvalidQueues` checker: names must
+  match the queue-name format, at most 64 queues, both caps
+  integers in range — a bad value is a `ConfigFileError`
+  naming the queue and the field, and startup is refused).
+  Enqueueing into an undeclared queue is refused at the gate
+  with an error listing the queues that do exist, so no job
+  can land in a queue that would never run. Cycle planning
+  is now **round-robin across queues**: within a queue the
+  existing priority order applies unchanged, and each pass
+  gives every queue with room exactly one job, so a flooded
+  high-priority queue cannot starve the others while global
+  room remains. Each queue's own caps bind its jobs, and the
+  global per-cycle caps remain the ceiling over the sum of
+  all queues. `list` and `status` show a job's queue (only
+  when it is not `default`, so single-queue output is
+  unchanged), `status` gains a per-queue counts section when
+  more than one queue exists, and the dashboard gains a
+  Queue column in the job table plus the same per-queue
+  section under the same condition. No journal event types
+  were added or changed — the only trace is a note on the
+  existing `job.enqueued` event for non-default queues, so
+  old journals verify exactly as before. Honest limits:
+  fairness is plain round-robin (no weights or priorities
+  *between* queues), caps are per-cycle counts rather than
+  true concurrency limits (a cycle still runs its selected
+  jobs sequentially), and a queue removed from the config
+  leaves its queued jobs deferred — never selected — until
+  the queue is declared again.
+
 ## [0.8.0] — 2026-11-30
 
 ### Added
