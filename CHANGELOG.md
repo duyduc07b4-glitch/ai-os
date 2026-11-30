@@ -9,6 +9,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 28: long-term project memory for agent jobs.**
+  A shared, per-project memory store so agent runs stop
+  starting from a blank slate. The store lives at
+  `<data>/memory/entries.jsonl` — append-only JSONL (one
+  `{topic, content, source, at}` object per line), chosen
+  because the store is machine-read/machine-written and
+  grows by appending, exactly like the journal (it follows
+  the journal's corruption discipline — a truncated last
+  line from a crash mid-append is tolerated with a
+  `readWarning()`, mid-file corruption or a malformed entry
+  is a hard `MemoryCorruptionError` — but carries no hash
+  chain: it is a working store, not the audit log, and every
+  write/skip is recorded in the hash-chained journal). It is
+  kernel-managed and sits **outside every job's sandbox**:
+  agents never touch it directly. Reading: with the new
+  `agentMemory` policy switch on (default **off**; a
+  non-boolean value in `config.json` aborts startup with a
+  `ConfigFileError`, like `outputFilter`), the kernel
+  attaches the entries relevant to an agent job's prompt
+  before the run — relevance is simple keyword overlap
+  (tokens of 3+ characters shared between prompt and
+  topic+content, most relevant first, newest first on
+  ties), capped at 1,000 characters per entry and 4,000
+  total with truncations announced inside the prompt,
+  following improvement 25's discipline exactly (stored
+  record keeps the original prompt; dedicated
+  `job.memory.injected` journal event with per-entry byte
+  counts; `injectedMemoryBytes` in the run's ledger
+  metrics). Writing: after any agent run, the kernel
+  harvests `AIOS-MEMORY: <topic> | <content>` lines from
+  the run's full raw output and writes them stamped with
+  provenance (job id + clock time) — the agent proposes,
+  the kernel writes. Write caps: content ≤ 1,000 chars
+  (longer is skipped, never truncated mid-fact), topic
+  truncated at 120, at most 5 entries per run, exact
+  duplicates (same topic + content) refused, store capped
+  at 200,000 chars; skips are journaled as
+  `job.memory.skipped` with per-entry reasons and **never
+  fail the job**, and store read/write errors inside a
+  cycle degrade to `job.memory.error` events instead of
+  breaking the cycle (the worktree-bookkeeping precedent).
+  The operator surface is `memory list`,
+  `memory add "<topic>" "<content>"` (source `cli`,
+  journaled as `memory.added`, same caps but a refusal is
+  a loud error) and `memory search "<keyword>"` — all
+  available with the switch on or off; the switch governs
+  only the agent jobs. Shell jobs are never injected into
+  and never harvested; with the switch off or no store
+  assembled, behaviour is byte-for-byte as before. Verified
+  end to end through the real CLI with a stub agent worker:
+  run 1's `AIOS-MEMORY:` line landed in the store with its
+  job-id provenance, run 2 received that entry inside its
+  prompt (echoed back by the stub), and run 2's repeated
+  proposal was refused as a duplicate. Honest limits:
+  relevance is plain keyword matching — no embeddings or
+  semantic ranking — and there is no delete/edit command
+  yet; a wrong entry is corrected by appending a newer one
+  (preferred on equal relevance). Tests 479 → 509 passed /
+  5 skipped.
 - **Improvement 27: verification step (the judge).** A job can
   carry an optional verify command (`add --verify "<cmd>"`,
   stored as `verifyCommand` on the record) — the judge of the

@@ -366,6 +366,44 @@ process, which does not forward stdin into the container (no
 `-i`), so on that backend a verify command should check the
 job's files rather than read its stdin.
 
+**Project memory (long-term memory for agent jobs):** with
+`"agentMemory": true` in `config.json` (default **off**), agent
+jobs stop starting from a blank slate. The kernel keeps a
+shared, per-project memory store — an append-only JSONL file
+at `<data>/memory/entries.jsonl`, managed by the kernel and
+**outside every job's sandbox** (the journal's storage
+discipline without its hash chain: this is a working store,
+not the audit log, and every write/skip is already recorded
+in the hash-chained journal). Before an agent job runs, the
+kernel attaches the entries relevant to its prompt — simple
+keyword overlap on tokens of 3+ characters, most relevant
+first, newest first on ties — capped at 1,000 characters per
+entry and 4,000 in total, with truncations announced inside
+the prompt; the stored job record keeps the original prompt,
+a `job.memory.injected` journal event lists the per-entry
+byte counts, and the run's ledger metrics carry
+`injectedMemoryBytes`. After the run, the kernel harvests
+lines of the form `AIOS-MEMORY: <topic> | <content>` from the
+job's full raw output and writes them into the store stamped
+with their provenance (writing job id + timestamp) — the
+agent *proposes*, the kernel writes, so a job can never
+corrupt the store's format. Writes are capped (content
+≤ 1,000 characters, topic ≤ 120, at most 5 entries per run,
+exact duplicates refused, store ≤ 200,000 characters);
+anything over a cap is skipped with a `job.memory.skipped`
+journal event and **never fails the job**. The operator
+manages the store directly with `memory list`,
+`memory add "<topic>" "<content>"` (source recorded as
+`cli`, same caps — but a refused add is a loud error, not a
+silent skip) and `memory search "<keyword>"`; those work
+whether or not the switch is on — the switch only governs
+the agent jobs themselves. Shell jobs are never injected
+into and never harvested. Honest limits: relevance is plain
+keyword matching (no embeddings, no semantic ranking), and
+there is no delete command yet — a wrong entry is corrected
+by appending a newer one, which is also the one preferred on
+equal relevance.
+
 ## CLI reference
 
 ```text
@@ -384,6 +422,9 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 | `status [--journal <n>]` | Report: queue counts, policy gate state, per-job details, latest journal events. |
 | `stats` | Effort ledger aggregated from the journal (not the live queue): per job — run count, done/failed/timeout split, total + average + last-run duration, total CPU time and peak memory; plus system totals and the failure rate. Every finished run is recorded in its journal end event (`job.done` / `job.failed` / `job.timeout`) as a hash-protected `metrics` record: wall duration (monotonic clock in the worker; a timed-out job records the real time until it was killed), exit code, killing signal, and CPU time + peak RSS of the job's process tree sampled from `/proc` on Linux. Whatever cannot be measured (mock workers, no `/proc`) is recorded as `null` and shown as `—`, never invented; runs from journals written before this feature are counted but reported as unmeasured. |
 | `dashboard [--port <n>]` | Authenticated web dashboard at `http://127.0.0.1:<port>` (default 8420), auto-refreshing every 10 s. **Requires a token** — env `AI_OS_DASHBOARD_TOKEN` or the `dashboardToken` field in `<data>/config.json`; with no token it refuses to start. After login (form at `/login`) you can add shell jobs, cancel queued jobs, re-run failed jobs and engage STOP; every POST needs the session CSRF token and logs its own `dashboard.*` journal event. Localhost only — use an SSH tunnel for remote access, there is no HTTPS yet. |
+| `memory list` | List the project memory store (improvement 28): every entry with topic, provenance (writing job id or `cli`) and timestamp, oldest first. |
+| `memory add "<topic>" "<content>"` | Add a memory entry by hand (source `cli`, journaled as `memory.added`). Same write caps as agent-proposed entries (content ≤ 1,000 chars, topic ≤ 120, store ≤ 200,000 chars, exact duplicates refused) — a refused add is an error with the reason, nothing written. Works regardless of the `agentMemory` switch. |
+| `memory search "<keyword>"` | Case-insensitive substring search over topic + content of the memory store. |
 | `verify` | Verify the journal's hash chain: reports "intact" or the first broken entry (exit 1 on a break). |
 | `stop` / `resume` | Engage / release the emergency STOP file. |
 | `help` | Print usage. |
@@ -402,7 +443,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 479 tests
+npm run check   # lint + typecheck + dependency rules + 509 tests
 ```
 
 ## Status
@@ -588,6 +629,35 @@ exactly as before. One environment finding along the way:
 on this machine, so the shell worker now writes stdin by
 hand and ends it (EPIPE swallowed). Tests 461 → 479
 passed / 5 skipped.
+Newest (project memory, improvement 28): agent jobs can now
+learn across runs through a shared **project memory store**,
+written up in full under "Project memory" above. With the
+`agentMemory` policy switch on (default **off**, strictly
+validated at startup like the other behaviour switches), the
+kernel attaches the store entries relevant to an agent job's
+prompt before it runs (simple keyword matching, capped at
+1,000 characters per entry and 4,000 in total, truncations
+announced in the prompt, `job.memory.injected` event +
+`injectedMemoryBytes` in the run's ledger metrics) and
+afterwards harvests `AIOS-MEMORY: <topic> | <content>` lines
+from the run's full raw output into the store — stamped with
+the writing job's id and the run time, capped at 5 entries
+per run with content/topic/store-size caps and exact-duplicate
+refusal; over-cap proposals are skipped with a
+`job.memory.skipped` event and never fail the job. The store
+itself is an append-only JSONL file at
+`<data>/memory/entries.jsonl`, kernel-managed and outside
+every job's sandbox, with the journal's corruption discipline
+(a truncated last line is tolerated with a warning, mid-file
+corruption is a hard error). The operator gets `memory list`,
+`memory add` (source `cli`) and `memory search`, which work
+with the switch on or off. With the switch off — or no store
+assembled — behaviour is exactly as before, and shell jobs
+are never injected into or harvested. Verified end to end
+through the real CLI against a stub agent: run 1's lesson
+landed in the store with its provenance, run 2 received it
+inside its prompt, and its repeated proposal was refused as
+a duplicate. Tests 479 → 509 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
