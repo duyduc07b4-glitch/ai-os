@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Improvement 27: verification step (the judge).** A job can
+  carry an optional verify command (`add --verify "<cmd>"`,
+  stored as `verifyCommand` on the record) — the judge of the
+  planner/worker/judge pattern. After every **successful** run,
+  the kernel runs the verify command through the same shell
+  worker and sandbox, in the job's own private working
+  directory, with the run's **full raw output on its stdin**
+  (the worker port gained an optional stdin input for this).
+  Exit 0 → the run is `done`, the record carries
+  `verified: true` and the journal logs `job.verified`. A
+  non-zero exit or a timeout (the verify run inherits the
+  job's own timeout) → the journal logs a distinct
+  `job.verify_failed` event with the exit code and the run
+  counts as **failed**, so the existing retry policy re-runs
+  the job *and* the verification; recurring jobs reschedule
+  only on a verified `done`, and dependents unblock only on a
+  verified `done`. A job whose main run failed is never
+  verified. The policy gate screens the verify command
+  against exactly the same denylist as the main command —
+  a forbidden verify command blocks the job before anything
+  runs. `status` shows a one-line verified / verify-failed
+  marker for jobs whose latest run was verified, and the
+  dashboard marks such jobs in the queue table. Records
+  written before this feature load with both new fields
+  `null` (no verification); jobs without a verify command
+  behave byte-for-byte as before. One environment finding
+  along the way: `execFile`'s `input` option never delivered
+  EOF to the child on this machine (stdin-reading commands
+  hung until the timeout), so the shell worker now writes
+  stdin by hand and ends it, swallowing EPIPE. Honest limits:
+  for worktree jobs, verification runs in the job's private
+  directory, not inside the run's copy; and the verify run's
+  duration is not in the effort ledger (the ledger keeps the
+  main run's metrics). Tests 461 → 479 passed / 5 skipped.
 - **Improvement 26: key-hiding proxy for agent jobs.** The
   second half of the Docker Sandboxes pattern recorded in the
   scouting log (the disposable-microVM half landed as

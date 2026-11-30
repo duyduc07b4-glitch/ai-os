@@ -337,6 +337,35 @@ node dist/main.js apply-worktree <jobId> --dry-run   # verified merge plan, sour
 node dist/main.js apply-worktree <jobId>             # merge it back into the source
 ```
 
+**Verification step (verify command):** `add --verify "<command>"`
+gives a job a judge of its own (the planner/worker/judge pattern).
+After every **successful** run of a job that has a verify command,
+the OS runs that command — through the same shell worker and
+sandbox as the job itself, in the job's own private working
+directory — and hands it the run's **full raw output on stdin**,
+so checks like `grep -q "total: 42"` or a script that reads stdin
+(or inspects the files the run left in its directory) just work.
+Exit 0 → the run counts as `done` and the job record carries
+`verified: true` (journal event `job.verified`). A non-zero exit
+**or a timeout** (the verify run inherits the job's own timeout)
+→ the run counts as **failed**: the journal gets a distinct
+`job.verify_failed` event with the exit code, logged just before
+the run-end `job.failed`, and the normal retry policy applies —
+a retry re-runs the job *and* the verification. The policy gate
+screens the verify command against exactly the same denylist as
+the main command before anything runs, and a job whose main run
+failed is never verified. `status` shows a one-line verified /
+verify-failed marker for jobs whose latest run went through
+verification, and the dashboard marks such jobs in the queue
+table. Honest limits: verification runs in the job's private
+directory — for worktree jobs that is *not* inside the run's
+copy; the verify run's own duration is not in the effort ledger
+(the ledger keeps the main run's metrics); and under the Docker
+sandbox backend the stdin text is written to the `docker` client
+process, which does not forward stdin into the container (no
+`-i`), so on that backend a verify command should check the
+job's files rather than read its stdin.
+
 ## CLI reference
 
 ```text
@@ -345,7 +374,7 @@ ai-os [--data <dir>] <command> [options]     (data dir defaults to ./.ai-os-data
 
 | Command | What it does |
 |---------|--------------|
-| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges on its own — see `apply-worktree`). |
+| `add --title <t> --kind shell\|mock --cmd <cmd>` | Enqueue a shell job. Options: `--cost <n>`, `--priority <n>` (higher runs first), `--retries <n>`, `--timeout <s>` (per-job runtime cap overriding the OS default; the worker is killed at the job's own cap and the job fails with a recorded timeout reason), `--after <jobId>` (repeatable — run only when every dependency is `done`; a `failed`/`blocked` dependency blocks this job with the reason recorded), `--every <60s\|5m\|1h>` (recurring: re-queues itself after each `done` run), `--at <ISO time>` (wall-clock one-shot: runs exactly once at that moment; a past moment counts as already due and runs at the first cycle), `--daily <HH:MM>` (wall-clock daily: runs every day at that local time — the process timezone, `TZ` if set else the system zone — and re-schedules to tomorrow after each `done` run), `--weekly <dow> <HH:MM>` (wall-clock weekly: runs every week on that weekday at that local time; `<dow>` is `mon`…`sun` or a number `0`–`6` where **0 = Sunday**, and the job re-schedules to the same weekday next week after each `done` run), `--monthly <day> <HH:MM>` (wall-clock monthly: runs every month on that day-of-month, `1`–`31`, at that local time; **a month that does not have that day is skipped entirely** — e.g. day 31 never runs in February, with no clamping to the month's last day and no catch-up run). The schedule options are mutually exclusive. `--worktree <dir>` (worktree job: each run works in a fresh private copy of `<dir>` — the source is never written; when the run ends, a change manifest against the source is recorded on the job and the copy is deleted; copies are capped at 200 MB and system/data/home directories are rejected as sources; the OS never merges on its own — see `apply-worktree`). `--verify <cmd>` (verification step: after each successful run the OS runs `<cmd>` in the job's private directory with the run's full raw output on its stdin; exit 0 → `done` with `verified: true` on the record, non-zero or timeout → the run counts as failed with a `job.verify_failed` journal event and retries re-run job + verification; the policy gate screens it with the same denylist as the main command). |
 | `add --title <t> --kind agent --prompt <p>` | Enqueue an agent job (same options); the prompt goes over stdin to the configured external agent command — or into its argv at the `"{prompt}"` placeholder if the configured args contain one. |
 | `list` | List all jobs and their states (done jobs include their artifact count). |
 | `artifacts <jobId>` | List a done job's output files: name, full path, size, SHA-256, mtime. Files over 100 MB are listed without a hash. For a **worktree job**, also prints the change manifest of the latest run against its source directory (added / modified / deleted with the copy-side SHA-256; files over the hash threshold are compared by size only) — printed even when the job failed, because the manifest is the basis for the operator's merge-or-discard decision. |
@@ -373,7 +402,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 451 tests
+npm run check   # lint + typecheck + dependency rules + 479 tests
 ```
 
 ## Status
@@ -532,6 +561,33 @@ scans every file under the data directory (queue,
 hash-chained journal, sandbox) and asserts the key appears
 nowhere. Default off, strictly validated at startup.
 Tests 451 → 461 passed / 5 skipped.
+Newest (verification step, improvement 27): a job can now
+carry a **verify command** (`add --verify "<cmd>"`, stored
+as `verifyCommand` on the record) — the judge step of the
+planner/worker/judge pattern, written up in full under
+"Verification step" above. After every successful run the
+kernel re-runs the same shell worker on a copy of the job
+whose command line is the verify command (worktree source
+stripped, so verification happens in the job's own private
+directory) and whose **stdin is the run's full raw output**;
+exit 0 marks the record `verified: true` and logs
+`job.verified`, while a non-zero exit or a timeout logs a
+distinct `job.verify_failed` (with the exit code) and turns
+the run into a normal failure — retries re-run job +
+verification, recurring jobs reschedule only on a verified
+done, and dependents unblock only on a verified done. The
+policy gate screens the verify command with the same
+denylist as the main command (a forbidden verify command
+blocks the job before anything runs). `status` shows a
+one-line verified / verify-failed marker and the dashboard
+marks verified jobs in the queue table. Records written
+before this feature load with both new fields `null` (no
+verification), and jobs without a verify command behave
+exactly as before. One environment finding along the way:
+`execFile`'s `input` option never delivered EOF to the child
+on this machine, so the shell worker now writes stdin by
+hand and ends it (EPIPE swallowed). Tests 461 → 479
+passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
