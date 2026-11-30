@@ -1416,6 +1416,6 @@ describe("CLI — cờ xem phiên bản --version / -v / version (cải tiến 3
     const out = collect();
     expect(await runCli(["help"], deps, out.out)).toBe(0);
     expect(out.text()).toContain("--version | -v | version");
-    expect(out.text()).toContain("AI OS v0.6 — hệ điều hành cho đội agent tự hành");
+    expect(out.text()).toContain("AI OS v0.7 — hệ điều hành cho đội agent tự hành");
   });
 });
