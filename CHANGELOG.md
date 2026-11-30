@@ -28,6 +28,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   renders byte-for-byte as before. No journal format or
   measurement changes: this is purely the display layer
   consuming improvement 34's data.
+- **Improvement 42: batched OTLP trace export.** Improvement
+  38 POSTed every span separately — a run with a verification
+  step cost two requests for one trace. The spans of one job
+  run now travel in a single OTLP payload: the kernel appends
+  all of the run's spans to the local trace file first, then
+  calls the `TraceExporter` port exactly once with the whole
+  batch (`exportSpans`, replacing the per-span `exportSpan`),
+  and the HTTP exporter sends one POST whose single
+  `resourceSpans` → `scopeSpans` carries every span in
+  recording order (a new pure builder,
+  `buildOtlpTracePayloadForSpans`; the single-span builder
+  remains and is now the batch-of-one case of the same code
+  path). The batching point is the run, synchronously inside
+  the run's own trace recording — deliberately no time-based
+  background queue, so one-shot CLI invocations cannot lose
+  spans at process exit. Failure semantics are unchanged and
+  now batch-scoped: one attempt per batch, no retries, and a
+  failed POST degrades to exactly one
+  `job.trace.export_failed` journal event whose message
+  states the batch size; the run's outcome and the local
+  trace file are untouched. One deliberate strengthening over
+  improvement 38: export now happens only after *all* of the
+  run's spans are stored, so a mid-run trace-store failure
+  exports nothing instead of a partial trace (the stored
+  spans remain the system of record either way). The
+  `tracingExport` config is untouched — same `{url,
+  timeoutMs}` shape, same validation, absent/`null` still
+  means no exporter and no network at all.
 
 ## [0.5.0] — 2026-11-30
 

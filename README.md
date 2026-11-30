@@ -557,16 +557,18 @@ are derived deterministically from the run's identity
 (job id + start time + attempt) — unique per run, not
 cryptographic.
 
-**Exporting traces (OTLP over HTTP, improvement 38):**
-the local JSONL file stays the system of record, but
-with `"tracingExport"` in `config.json` each span is
-*also* POSTed, right after it lands in the trace file,
-to an external OTLP collector (Jaeger, Grafana Tempo,
-the OpenTelemetry Collector, …) as standard OTLP/JSON
-— a real `resourceSpans` / `scopeSpans` / `spans`
-payload with typed `{key, value}` attributes, numeric
-span-kind and status enums, and a minimal resource
-(`service.name = "ai-os"`):
+**Exporting traces (OTLP over HTTP, improvement 38;
+batched per run in improvement 42):** the local JSONL
+file stays the system of record, but with
+`"tracingExport"` in `config.json` the spans of each
+run are *also* POSTed to an external OTLP collector
+(Jaeger, Grafana Tempo, the OpenTelemetry Collector,
+…) as standard OTLP/JSON — once every span of the run
+is safely in the trace file, they travel together in
+one payload: a real `resourceSpans` / `scopeSpans` /
+`spans` structure with typed `{key, value}`
+attributes, numeric span-kind and status enums, and a
+minimal resource (`service.name = "ai-os"`):
 
 ```json
 "tracingExport": { "url": "http://localhost:4318/v1/traces", "timeoutMs": 5000 }
@@ -580,14 +582,15 @@ for traces and behaviour is exactly as in improvement
 29. The config is strictly validated at startup like
 every other key (a malformed URL or an out-of-range
 timeout is a `ConfigFileError`). Export is strictly
-best-effort: **one attempt per span, no silent
+best-effort: **one attempt per run batch, no silent
 retries**; a network error, a non-2xx reply or a
-timeout only produces a `job.trace.export_failed`
-journal event with a shortened reason — it never
-changes a run's outcome, and the span remains in the
+timeout only produces a single
+`job.trace.export_failed` journal event (naming the
+batch size) with a shortened reason — it never
+changes a run's outcome, and the spans remain in the
 local trace file regardless. The content-capture rule
 applies unchanged to the export path: the payload
-carries exactly what the span carries — metadata,
+carries exactly what the spans carry — metadata,
 never prompt or output content.
 
 ## CLI reference
@@ -632,7 +635,7 @@ src/main.ts   The single composition root
 ```
 
 ```bash
-npm run check   # lint + typecheck + dependency rules + 642 tests
+npm run check   # lint + typecheck + dependency rules + 647 tests
 ```
 
 ## Status
@@ -1120,6 +1123,32 @@ measurement itself changes; this is the display layer
 consuming improvement 34's data, following the
 injections map precedent of improvement 31.
 Tests 637 → 642 passed / 5 skipped.
+Newest (batched OTLP trace export, improvement 42):
+improvement 38 shipped every span as its own POST —
+a run with a verification step cost two requests for
+one trace. The spans of a run now travel together:
+the kernel appends all of the run's spans to the
+local trace file, then calls the exporter port once
+with the whole batch, and the HTTP exporter sends a
+single POST whose one `resourceSpans` → `scopeSpans`
+carries every span in recording order (new pure
+builder `buildOtlpTracePayloadForSpans`; the
+single-span builder of 38 remains as the batch-of-one
+case of the same path). The batching point is the
+run itself, synchronously inside trace recording —
+no time-based background queue, so a one-shot CLI
+run cannot lose spans when the process exits.
+Failure semantics are 38's, batch-scoped: one
+attempt per batch, no retries, one
+`job.trace.export_failed` event naming the batch
+size, run outcome and local file untouched. One
+deliberate strengthening: export happens only after
+*all* of the run's spans are stored, so a mid-run
+trace-store failure exports nothing instead of a
+partial trace. The `tracingExport` config is
+unchanged — same shape, same validation, absent or
+`null` still means no exporter and no network.
+Tests 642 → 647 passed / 5 skipped.
 Still on the roadmap:
 full cron-expression schedules, multiple queues,
 a remote microVM sandbox backend, and a dedicated restricted
