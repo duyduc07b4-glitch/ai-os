@@ -51,6 +51,16 @@ export interface JobRunRecord {
    * phần token đã tiết kiệm được cho việc agent ở khâu sau.
    */
   filteredOutputBytes?: number | null;
+  /**
+   * Số byte ĐẦU RA CỦA CÁC VIỆC PHỤ THUỘC đã được nhân đính kèm
+   * vào prompt của lần chạy này (cải tiến 25 — xem
+   * buildDependencyContext ở domain/kernel.ts). CHỈ có trên sự
+   * kiện kết thúc của một lần chạy việc AGENT mà ngữ cảnh phụ
+   * thuộc thật sự được tiêm (việc có phụ thuộc "done" có đầu ra);
+   * mọi lần chạy khác vắng trường này — trường tuỳ chọn vì lý do
+   * tương thích ngược như hai trường byte ở trên.
+   */
+  injectedContextBytes?: number;
 }
 
 export interface JournalEntry {

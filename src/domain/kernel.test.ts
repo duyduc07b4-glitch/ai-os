@@ -1986,3 +1986,233 @@ describe("Kernel — bộ lọc đầu ra cho agent (cải tiến 24)", () => {
     expect(done?.metrics?.filteredOutputBytes).toBe(done?.metrics?.outputBytes);
   });
 });
+
+describe("Kernel — tiêm đầu ra phụ thuộc vào prompt agent (cải tiến 25)", () => {
+  // Đầu ra `git log` GIẢ như ở describe cải tiến 24 (repo demo-app,
+  // hash + email bịa): bộ lọc git-log nén còn một dòng mỗi commit.
+  const GIT_LOG_OUTPUT = Array.from({ length: 12 }, (_, i) =>
+    [
+      `commit ${String(i).padStart(4, "0")}abcdef0123456789abcdef0123456789`,
+      "Author: Demo Dev <dev@example.invalid>",
+      "Date:   Sat Nov 28 10:00:00 2026 +0900",
+      "",
+      `    demo commit number ${i + 1}`,
+      "",
+      "    Body text that an agent does not need to read.",
+      "",
+    ].join("\n"),
+  ).join("\n");
+
+  class GitLogWorker implements WorkerRunner {
+    async run(): Promise<WorkerResult> {
+      return { ok: true, exitCode: 0, output: GIT_LOG_OUTPUT };
+    }
+  }
+
+  it("việc agent có phụ thuộc: prompt nhận được mang bản ĐÃ LỌC của việc phụ thuộc + sự kiện job.context + sổ injectedContextBytes", async () => {
+    const agentWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new GitLogWorker(),
+      agent: agentWorker,
+    });
+    const dep = await kernel.enqueue({
+      title: "Xem lịch sử demo",
+      kind: "shell",
+      commandLine: "git log",
+    });
+    const agentJob = await kernel.enqueue({
+      title: "Tóm tắt lịch sử",
+      kind: "agent",
+      commandLine: "Tóm tắt các commit gần đây của repo demo-app",
+      dependsOn: [dep.id],
+    });
+    // Chu kỳ 1 chạy việc phụ thuộc (việc agent chưa "ready" ở thời
+    // điểm lập kế hoạch), chu kỳ 2 mới chạy việc agent.
+    await kernel.runHeartbeat(2);
+
+    const jobs = await kernel.listJobs();
+    const depAfter = jobs.find((j) => j.id === dep.id);
+    const agentAfter = jobs.find((j) => j.id === agentJob.id);
+    expect(agentAfter?.status).toBe("done");
+
+    // Prompt worker nhận được: bắt đầu bằng prompt gốc, kèm ngữ cảnh
+    // là bản ĐÃ LỌC (một dòng mỗi commit) — KHÔNG chứa phần thừa của
+    // bản thô (Author/thân commit).
+    expect(agentWorker.receivedPrompts).toHaveLength(1);
+    const received = agentWorker.receivedPrompts[0] ?? "";
+    expect(received.startsWith("Tóm tắt các commit gần đây")).toBe(true);
+    expect(received).toContain("demo commit number 1");
+    expect(received).not.toContain("Author:");
+    expect(received).not.toContain("Body text");
+
+    // Hồ sơ việc agent vẫn giữ PROMPT GỐC — bản tiêm chỉ sống trong
+    // lần chạy, không ghi đè hồ sơ.
+    expect(agentAfter?.commandLine).toBe(
+      "Tóm tắt các commit gần đây của repo demo-app",
+    );
+
+    // Số byte đã tiêm = đúng số byte của bản đã lọc của việc phụ
+    // thuộc (một phụ thuộc duy nhất, dưới mọi trần).
+    const expectedBytes = new TextEncoder().encode(
+      depAfter?.agentOutput ?? "",
+    ).length;
+    expect(expectedBytes).toBeGreaterThan(0);
+    expect(expectedBytes).toBeLessThan(
+      new TextEncoder().encode(GIT_LOG_OUTPUT).length,
+    );
+
+    const contextEvents = journal.entries.filter(
+      (e) => e.event === "job.context",
+    );
+    expect(contextEvents).toHaveLength(1);
+    expect(contextEvents[0]?.jobId).toBe(agentJob.id);
+    expect(contextEvents[0]?.message).toContain(`${expectedBytes} byte`);
+
+    const done = journal.entries.find(
+      (e) => e.event === "job.done" && e.jobId === agentJob.id,
+    );
+    expect(done?.metrics?.injectedContextBytes).toBe(expectedBytes);
+    // Sự kiện kết thúc của việc PHỤ THUỘC không mang số byte tiêm:
+    const depDone = journal.entries.find(
+      (e) => e.event === "job.done" && e.jobId === dep.id,
+    );
+    expect(depDone?.metrics?.injectedContextBytes).toBeUndefined();
+  });
+
+  it("việc agent KHÔNG phụ thuộc: prompt nguyên văn, không sự kiện job.context, sổ không có injectedContextBytes", async () => {
+    const agentWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      agent: agentWorker,
+    });
+    await kernel.enqueue({
+      title: "Hỏi agent",
+      kind: "agent",
+      commandLine: "Trả lời câu hỏi độc lập này",
+    });
+    await kernel.runHeartbeat(1);
+    expect(agentWorker.receivedPrompts).toEqual([
+      "Trả lời câu hỏi độc lập này",
+    ]);
+    expect(journal.entries.map((e) => e.event)).not.toContain("job.context");
+    const done = journal.entries.find((e) => e.event === "job.done");
+    expect(done?.metrics?.injectedContextBytes).toBeUndefined();
+  });
+
+  it("việc SHELL có phụ thuộc: không tiêm — worker nhận đúng dòng lệnh gốc", async () => {
+    const shellWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: shellWorker,
+    });
+    const dep = await kernel.enqueue({
+      title: "Việc trước",
+      kind: "shell",
+      commandLine: "echo trước",
+    });
+    await kernel.enqueue({
+      title: "Việc sau",
+      kind: "shell",
+      commandLine: "echo sau",
+      dependsOn: [dep.id],
+    });
+    await kernel.runHeartbeat(2);
+    expect(shellWorker.receivedPrompts).toEqual(["echo trước", "echo sau"]);
+    expect(journal.entries.map((e) => e.event)).not.toContain("job.context");
+  });
+
+  it("tắt bộ lọc (outputFilter: false): tiêm bản THÔ của việc phụ thuộc", async () => {
+    const agentWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel(
+      { ...defaultPolicyConfig, outputFilter: false },
+      { shell: new GitLogWorker(), agent: agentWorker },
+    );
+    const dep = await kernel.enqueue({
+      title: "Xem lịch sử demo",
+      kind: "shell",
+      commandLine: "git log",
+    });
+    await kernel.enqueue({
+      title: "Tóm tắt lịch sử",
+      kind: "agent",
+      commandLine: "Tóm tắt đi",
+      dependsOn: [dep.id],
+    });
+    await kernel.runHeartbeat(2);
+    const received = agentWorker.receivedPrompts[0] ?? "";
+    // Không có bản đã lọc → ngữ cảnh là bản thô: còn nguyên Author.
+    expect(received).toContain("Author: Demo Dev");
+    const contextEvents = journal.entries.filter(
+      (e) => e.event === "job.context",
+    );
+    expect(contextEvents).toHaveLength(1);
+  });
+
+  it("đầu ra phụ thuộc dài hơn trần mỗi việc: phần tiêm bị cắt ở trần kèm dòng ghi chú, số byte tiêm đúng trần", async () => {
+    // Đầu ra dài ~7.300 ký tự, các dòng KHÁC nhau (bộ lọc generic
+    // không gộp được) → agentOutput của việc phụ thuộc là bản thô
+    // cắt ở 4.000 ký tự của hồ sơ; phần tiêm phải cắt tiếp ở trần
+    // AGENT_CONTEXT_PER_DEPENDENCY_CHARS = 3.000.
+    const LONG_OUTPUT = Array.from({ length: 120 }, (_, i) =>
+      `dong-so-${String(i).padStart(3, "0")} ${"y".repeat(50)}`,
+    ).join("\n");
+    class LongWorker implements WorkerRunner {
+      async run(): Promise<WorkerResult> {
+        return { ok: true, exitCode: 0, output: LONG_OUTPUT };
+      }
+    }
+    const agentWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new LongWorker(),
+      agent: agentWorker,
+    });
+    const dep = await kernel.enqueue({
+      title: "Việc nói nhiều",
+      kind: "shell",
+      commandLine: "sinh-dau-ra-dai",
+    });
+    const agentJob = await kernel.enqueue({
+      title: "Đọc kết quả",
+      kind: "agent",
+      commandLine: "Đọc và tóm tắt",
+      dependsOn: [dep.id],
+    });
+    await kernel.runHeartbeat(2);
+
+    const received = agentWorker.receivedPrompts[0] ?? "";
+    expect(received).toContain("dong-so-000");
+    expect(received).toContain("đã bị cắt bớt cho vừa trần ngữ cảnh");
+    // Phần đuôi của đầu ra phụ thuộc (dòng cuối) KHÔNG được tiêm.
+    expect(received).not.toContain("dong-so-119");
+    const done = journal.entries.find(
+      (e) => e.event === "job.done" && e.jobId === agentJob.id,
+    );
+    // Văn bản toàn ASCII → byte = ký tự; phần tiêm đúng trần 3.000.
+    expect(done?.metrics?.injectedContextBytes).toBe(3_000);
+  });
+
+  it("việc phụ thuộc không có đầu ra: không tiêm gì, prompt nguyên văn", async () => {
+    class EmptyWorker implements WorkerRunner {
+      async run(): Promise<WorkerResult> {
+        return { ok: true, exitCode: 0, output: "" };
+      }
+    }
+    const agentWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel(defaultPolicyConfig, {
+      shell: new EmptyWorker(),
+      agent: agentWorker,
+    });
+    const dep = await kernel.enqueue({
+      title: "Việc lặng im",
+      kind: "shell",
+      commandLine: "true",
+    });
+    await kernel.enqueue({
+      title: "Hỏi tiếp",
+      kind: "agent",
+      commandLine: "Prompt độc lập",
+      dependsOn: [dep.id],
+    });
+    await kernel.runHeartbeat(2);
+    expect(agentWorker.receivedPrompts).toEqual(["Prompt độc lập"]);
+    expect(journal.entries.map((e) => e.event)).not.toContain("job.context");
+  });
+});

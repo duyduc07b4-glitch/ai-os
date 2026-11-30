@@ -218,6 +218,138 @@ export interface ServeSummary {
   deferred: number;
 }
 
+/**
+ * Trần ký tự cho NGỮ CẢNH PHỤ THUỘC tiêm vào prompt của việc agent
+ * (cải tiến 25): đầu ra của MỖI việc phụ thuộc đóng góp tối đa chừng
+ * này ký tự, và TỔNG các phần đóng góp không vượt trần tổng — prompt
+ * được tiêm không phình vô hạn theo số việc phụ thuộc. Đây là HẰNG
+ * SỐ có chủ đích (chưa đưa vào config.json): con số đủ cho một việc
+ * agent nhận trọn ngữ cảnh của 2–3 việc phụ thuộc sau khi bản đã lọc
+ * của cải tiến 24 đã nén phần thừa. Trần áp lên PHẦN ĐẦU RA của việc
+ * phụ thuộc (khung phân mục và dòng ghi chú cắt không tính vào
+ * trần); mọi chỗ cắt đều có dòng ghi chú ngay trong prompt, không
+ * cắt lặng lẽ.
+ */
+export const AGENT_CONTEXT_PER_DEPENDENCY_CHARS = 3_000;
+export const AGENT_CONTEXT_TOTAL_CHARS = 8_000;
+
+/** Một phần ngữ cảnh đã tiêm: việc phụ thuộc nào đóng góp, bao nhiêu byte. */
+export interface DependencyContextPart {
+  jobId: string;
+  title: string;
+  /** Số byte UTF-8 của phần đầu ra đã tiêm (sau khi cắt) của việc phụ thuộc này. */
+  bytes: number;
+  /** true = đầu ra của việc phụ thuộc dài hơn trần nên đã bị cắt (prompt có dòng ghi chú ở phần đó). */
+  truncated: boolean;
+}
+
+/** Kết quả dựng ngữ cảnh phụ thuộc cho một việc agent sắp chạy. */
+export interface DependencyContext {
+  /**
+   * Prompt HIỆU LỰC truyền cho worker: prompt gốc + khối ngữ cảnh
+   * phụ thuộc. Hồ sơ việc trong hàng đợi VẪN giữ prompt gốc — bản
+   * này chỉ sống trong lần chạy.
+   */
+  prompt: string;
+  /** Tổng số byte đầu ra phụ thuộc đã tiêm (sau cắt) — con số ghi vào sự kiện job.context và sổ công sức. */
+  injectedBytes: number;
+  /** Chi tiết từng việc phụ thuộc đã đóng góp (theo đúng thứ tự dependsOn). */
+  parts: DependencyContextPart[];
+  /** Số việc phụ thuộc CÓ đầu ra nhưng bị bỏ qua vì tổng các phần trước đã chạm trần tổng. */
+  omitted: number;
+}
+
+/** Độ dài theo BYTE UTF-8 — cùng đơn vị với thống kê byte của bộ lọc đầu ra. */
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
+ * Dựng NGỮ CẢNH PHỤ THUỘC cho một việc agent sắp chạy (cải tiến 25
+ * — nối tiếp cải tiến 24): đầu ra của từng việc phụ thuộc đã "done"
+ * được đính kèm vào prompt, để việc agent ở khâu sau THẬT SỰ đọc
+ * được kết quả của khâu trước thay vì chỉ biết chúng đã chạy xong.
+ * Nguồn của mỗi phần là bản ĐÃ LỌC (`agentOutput`) khi việc phụ
+ * thuộc có bản đó; không có (hồ sơ cũ được chuẩn hoá về chuỗi rỗng)
+ * thì lùi về đầu ra THÔ (`output`) — khi công tắc lọc tắt, hai bản
+ * vốn bằng nhau nên đường lùi này cũng là đường thường. Mỗi phần bị
+ * cắt ở trần AGENT_CONTEXT_PER_DEPENDENCY_CHARS, tổng các phần ở
+ * trần AGENT_CONTEXT_TOTAL_CHARS; phần bị cắt mang dòng ghi chú
+ * ngay trong prompt, và việc phụ thuộc bị bỏ qua vì chạm trần tổng
+ * cũng được ghi chú ở cuối khối.
+ *
+ * Trả null khi KHÔNG có phần nào để tiêm (mọi việc phụ thuộc đều
+ * không có đầu ra, hoặc không tìm thấy hồ sơ "done" của chúng —
+ * không nên xảy ra vì nhân chỉ chọn việc đã đủ phụ thuộc) → nơi gọi
+ * giữ nguyên prompt gốc, hành vi y như trước cải tiến này.
+ *
+ * Kỷ luật an toàn: cổng chính sách vẫn soi PROMPT GỐC của việc như
+ * trước và quyết định của cổng không đổi. Phần tiêm thêm là DỮ LIỆU
+ * đầu ra của các việc đã chạy xong — những việc đó đã qua cổng khi
+ * chúng chạy — chứ không phải một dòng lệnh mới, nên không soi lại;
+ * và việc nhận ngữ cảnh là việc agent (prompt là dữ liệu đầu vào
+ * của nó), không phải việc shell (dòng lệnh của việc shell không
+ * bao giờ bị tiêm — tiêm vào lệnh là phá lệnh).
+ */
+export function buildDependencyContext(
+  job: Job,
+  jobsById: Map<string, Job>,
+): DependencyContext | null {
+  const sections: string[] = [];
+  const parts: DependencyContextPart[] = [];
+  let omitted = 0;
+  let usedChars = 0;
+  for (const depId of job.dependsOn) {
+    const dep = jobsById.get(depId);
+    if (!dep || dep.status !== "done") {
+      continue;
+    }
+    const source = dep.agentOutput !== "" ? dep.agentOutput : dep.output;
+    if (source === "") {
+      continue;
+    }
+    const remaining = AGENT_CONTEXT_TOTAL_CHARS - usedChars;
+    if (remaining <= 0) {
+      omitted += 1;
+      continue;
+    }
+    const cap = Math.min(AGENT_CONTEXT_PER_DEPENDENCY_CHARS, remaining);
+    const truncated = source.length > cap;
+    const text = truncated ? source.slice(0, cap) : source;
+    usedChars += text.length;
+    parts.push({
+      jobId: dep.id,
+      title: dep.title,
+      bytes: utf8ByteLength(text),
+      truncated,
+    });
+    sections.push(
+      `[Việc phụ thuộc "${dep.title}" (${dep.id})]\n${text}` +
+        (truncated
+          ? "\n[ai-os: đầu ra của việc phụ thuộc này đã bị cắt bớt cho vừa trần ngữ cảnh — bản đầy đủ nằm trong hồ sơ việc.]"
+          : ""),
+    );
+  }
+  if (parts.length === 0) {
+    return null;
+  }
+  if (omitted > 0) {
+    sections.push(
+      `[ai-os: còn ${omitted} việc phụ thuộc nữa có đầu ra nhưng không được đính kèm — đã chạm trần tổng ngữ cảnh ${AGENT_CONTEXT_TOTAL_CHARS} ký tự.]`,
+    );
+  }
+  return {
+    prompt:
+      `${job.commandLine}\n\n` +
+      "--- Ngữ cảnh: đầu ra của các việc phụ thuộc (ai-os tự đính kèm) ---\n" +
+      sections.join("\n\n") +
+      "\n--- Hết ngữ cảnh phụ thuộc ---",
+    injectedBytes: parts.reduce((sum, part) => sum + part.bytes, 0),
+    parts,
+    omitted,
+  };
+}
+
 export class Kernel {
   constructor(private readonly deps: KernelDeps) {}
 
@@ -263,6 +395,7 @@ export class Kernel {
     finishedAt: string | null,
     result: WorkerResult,
     outputStats?: { rawBytes: number; filteredBytes: number },
+    injectedContextBytes?: number,
   ): JobRunRecord {
     const startMs = startedAt !== null ? Date.parse(startedAt) : Number.NaN;
     const endMs = finishedAt !== null ? Date.parse(finishedAt) : Number.NaN;
@@ -285,6 +418,10 @@ export class Kernel {
             filteredOutputBytes: outputStats.filteredBytes,
           }
         : {}),
+      // Số byte NGỮ CẢNH PHỤ THUỘC đã tiêm vào prompt (cải tiến 25):
+      // chỉ ghi khi lần chạy này là việc agent và ngữ cảnh thật sự
+      // được đính kèm; không tiêm thì trường vắng hẳn như trên.
+      ...(injectedContextBytes !== undefined ? { injectedContextBytes } : {}),
     };
   }
 
@@ -707,8 +844,37 @@ export class Kernel {
       await this.log("job.started", planned.id, `Worker bắt đầu: ${planned.title}`);
 
       const worker = this.deps.workers[planned.kind];
+      // TIÊM NGỮ CẢNH PHỤ THUỘC (cải tiến 25): việc AGENT có phụ
+      // thuộc được giao cho worker bằng một BẢN SAO của hồ sơ đang
+      // chạy, với prompt đã đính kèm đầu ra (đã lọc) của các việc
+      // phụ thuộc — xem buildDependencyContext. Hồ sơ lưu trong
+      // hàng đợi VẪN giữ prompt gốc (mọi chuyển trạng thái phía sau
+      // đều dựng từ `running`, không từ bản sao), và việc không
+      // phải agent / không có phụ thuộc / phụ thuộc không có đầu
+      // ra chạy bằng đúng hồ sơ như trước — không khác một ly.
+      // Việc tiêm được ghi bằng sự kiện RIÊNG "job.context" kèm số
+      // byte từng phần, và tổng số byte đi vào sổ công sức của sự
+      // kiện kết thúc lần chạy (trường injectedContextBytes).
+      let runJob = running;
+      let dependencyContext: DependencyContext | null = null;
+      if (planned.kind === "agent" && planned.dependsOn.length > 0) {
+        dependencyContext = buildDependencyContext(running, indexById(jobs));
+        if (dependencyContext !== null) {
+          runJob = { ...running, commandLine: dependencyContext.prompt };
+          await this.log(
+            "job.context",
+            planned.id,
+            `Đã đính kèm đầu ra của ${dependencyContext.parts.length} việc phụ thuộc vào prompt của việc agent "${planned.title}" (tổng ${dependencyContext.injectedBytes} byte): ${dependencyContext.parts
+              .map(
+                (part) =>
+                  `"${part.title}" ${part.bytes} byte${part.truncated ? " (đã cắt cho vừa trần)" : ""}`,
+              )
+              .join(", ")}${dependencyContext.omitted > 0 ? `; ${dependencyContext.omitted} việc phụ thuộc có đầu ra nhưng không đính kèm vì đã chạm trần ngữ cảnh` : ""}.`,
+          );
+        }
+      }
       const result = worker
-        ? await worker.run(running)
+        ? await worker.run(runJob)
         : {
             ok: false,
             exitCode: null,
@@ -767,6 +933,7 @@ export class Kernel {
                 filteredBytes: filteredOutput.filteredBytes,
               }
             : undefined,
+          dependencyContext?.injectedBytes,
         ),
       );
       // Mức CÁCH LY mức hệ điều hành của lần chạy (worker báo qua kết
