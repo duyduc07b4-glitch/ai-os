@@ -18,6 +18,11 @@ import {
   formatBytes,
   formatDurationMs,
 } from "../domain/stats.js";
+import {
+  spanDurationMs,
+  summarizeTraceUsage,
+} from "../domain/tracing.js";
+import type { TraceSpan } from "../domain/ports.js";
 import { startDashboardServer } from "./dashboard.js";
 
 export interface CliDeps {
@@ -180,7 +185,11 @@ Lệnh:
                                   chứ không bịa 0); kèm tổng toàn hệ thống
                                   và tỉ lệ lỗi. Lần chạy thuộc nhật ký cũ
                                   (chưa có số đo) vẫn được đếm vào số lần
-                                  chạy và được báo riêng là "chưa có số đo"
+                                  chạy và được báo riêng là "chưa có số đo".
+                                  Khi file vết (tracing) có span, stats in
+                                  thêm mục TOKEN theo việc từ file vết —
+                                  chỉ tính các lần chạy worker CÓ báo số
+                                  token, và nói rõ độ phủ đó
   memory list                     Liệt kê KHO BỘ NHỚ DỰ ÁN (cải tiến 28):
                                   các mục nhớ do các lần chạy agent trước
                                   để lại và mục chủ thêm tay — chủ đề,
@@ -205,6 +214,22 @@ Lệnh:
                                   true trong config.json (mặc định TẮT) —
                                   lệnh memory của chủ lúc nào cũng dùng
                                   được, không lệ thuộc công tắc
+  trace <jobId>                   DÒNG THỜI GIAN các lần chạy của một việc,
+                                  đọc từ FILE VẾT <data>/traces.jsonl (cải
+                                  tiến 29): mỗi lần chạy là một vết gồm
+                                  span gốc (việc agent: "invoke_agent";
+                                  việc shell/mock: "execute_tool" — tên
+                                  theo quy ước ngữ nghĩa GenAI của
+                                  OpenTelemetry) và span con cho bước kiểm
+                                  chứng khi nó chạy, kèm thời lượng +
+                                  trạng thái + tên model/số token CHỈ KHI
+                                  worker có báo về. Vết chỉ được GHI khi
+                                  công tắc "tracing": true trong
+                                  config.json (mặc định TẮT — tắt thì
+                                  không có file vết); lệnh trace ĐỌC được
+                                  bất kể công tắc. Span không bao giờ
+                                  chứa nội dung prompt/đầu ra — chỉ siêu
+                                  dữ liệu và độ dài ký tự
   dashboard [--port <n>]          Mở bảng ĐIỀU KHIỂN web tại
                                   http://127.0.0.1:<port> (mặc định 8420): số
                                   việc theo trạng thái, việc gần nhất, nhật ký,
@@ -276,6 +301,8 @@ async function dispatchCli(
       return cmdStats(deps, out);
     case "memory":
       return cmdMemory(rest, deps, out);
+    case "trace":
+      return cmdTrace(rest, deps, out);
     case "dashboard":
       return cmdDashboard(rest, deps, out);
     case "verify":
@@ -909,6 +936,116 @@ async function cmdMemory(
   }
 }
 
+/**
+ * Lệnh `trace <jobId>` — in DÒNG THỜI GIAN các lần chạy của một
+ * việc từ FILE VẾT (cải tiến 29), đọc qua nhân (ui không chạm
+ * thẳng kho): các span của việc được nhóm theo traceId (một
+ * lần chạy = một vết), span gốc in trước, span con (bước kiểm
+ * chứng) thụt vào dưới span cha. Mỗi span in: tên theo quy ước
+ * GenAI, trạng thái (ĐẠT/LỖI từ mã STATUS_CODE_*), thời lượng
+ * tính từ chính hai mốc nano trong file vết, và model/số token
+ * KHI span mang các thuộc tính đó (worker không báo thì không
+ * in — không suy diễn). Việc không có span nào (chưa chạy, hoặc
+ * các lần chạy diễn ra khi công tắc tracing tắt) được báo rõ
+ * kèm nhắc về công tắc — mã 0, vì "chưa có vết" là một trạng
+ * thái hợp lệ, không phải lỗi. Kho vết chưa lắp / file vết hỏng
+ * giữa file do nhân ném lỗi — in nguyên văn, mã 1, như `memory`.
+ */
+async function cmdTrace(
+  args: string[],
+  deps: CliDeps,
+  out: (text: string) => void,
+): Promise<number> {
+  const jobId = args[0];
+  if (!jobId || jobId.startsWith("--")) {
+    out("Thiếu tham số: cần <jobId>. Cách dùng: ai-os trace <jobId>.\n");
+    return 1;
+  }
+  let spans: TraceSpan[];
+  try {
+    spans = await deps.kernel.tracesForJob(jobId);
+  } catch (err) {
+    out(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+  const warning = deps.kernel.traceReadWarning();
+  if (warning) {
+    out(`CẢNH BÁO ĐỌC FILE VẾT: ${warning}\n`);
+  }
+  const jobs = await deps.kernel.listJobs();
+  const job = jobs.find((candidate) => candidate.id === jobId);
+  out(
+    `Dòng thời gian của việc ${jobId}${job ? ` — "${job.title}"` : ""} (từ file vết tracing):\n`,
+  );
+  if (spans.length === 0) {
+    out(
+      job
+        ? "Chưa có vết nào cho việc này — hoặc việc chưa chạy lần nào, hoặc các lần chạy diễn ra khi công tắc \"tracing\" trong config.json đang TẮT (mặc định tắt: không có span nào được ghi).\n"
+        : "Không tìm thấy việc này trong hàng đợi và cũng không có vết nào mang id của nó.\n",
+    );
+    return 0;
+  }
+  // Nhóm theo traceId, giữ thứ tự xuất hiện (tracesForJob đã sắp
+  // theo mốc bắt đầu, span gốc trước span con trong cùng một vết).
+  const traces = new Map<string, TraceSpan[]>();
+  for (const span of spans) {
+    const group = traces.get(span.traceId) ?? [];
+    group.push(span);
+    traces.set(span.traceId, group);
+  }
+  let runNumber = 0;
+  for (const [traceId, group] of traces) {
+    runNumber += 1;
+    const root = group.find((span) => span.parentSpanId === undefined);
+    const rootStartMs = root
+      ? Number(BigInt(root.startTimeUnixNano) / 1_000_000n)
+      : null;
+    out(
+      `Lần chạy ${runNumber} — trace ${traceId.slice(0, 8)}…` +
+        (rootStartMs !== null
+          ? `, bắt đầu ${new Date(rootStartMs).toISOString()}`
+          : "") +
+        ":\n",
+    );
+    const ordered = [...group].sort((a, b) => {
+      if (a.parentSpanId === undefined && b.parentSpanId !== undefined) {
+        return -1;
+      }
+      if (a.parentSpanId !== undefined && b.parentSpanId === undefined) {
+        return 1;
+      }
+      return 0;
+    });
+    for (const span of ordered) {
+      const indent = span.parentSpanId === undefined ? "  " : "    ↳ ";
+      const statusText =
+        span.status.code === "STATUS_CODE_OK" ? "ĐẠT" : "LỖI";
+      const extras: string[] = [];
+      const model = span.attributes["gen_ai.request.model"];
+      if (typeof model === "string") {
+        extras.push(`model ${model}`);
+      }
+      const inputTokens = span.attributes["gen_ai.usage.input_tokens"];
+      const outputTokens = span.attributes["gen_ai.usage.output_tokens"];
+      if (typeof inputTokens === "number" || typeof outputTokens === "number") {
+        extras.push(
+          `token vào ${typeof inputTokens === "number" ? inputTokens : "—"}, ra ${typeof outputTokens === "number" ? outputTokens : "—"}`,
+        );
+      }
+      const exitCode = span.attributes["ai_os.exit_code"];
+      if (typeof exitCode === "number") {
+        extras.push(`mã thoát ${exitCode}`);
+      }
+      out(
+        `${indent}${span.name} [${statusText}] ${formatDurationMs(spanDurationMs(span))}` +
+          (extras.length > 0 ? ` — ${extras.join(", ")}` : "") +
+          "\n",
+      );
+    }
+  }
+  return 0;
+}
+
 const DEFAULT_DASHBOARD_PORT = 8420;
 
 async function cmdDashboard(
@@ -996,6 +1133,45 @@ async function cmdStats(
         ? `; ${t.unmeasuredRuns} lần chạy thuộc nhật ký cũ — chưa có số đo, chỉ đếm số lần.`
         : "."),
   );
+  // Mục TOKEN từ FILE VẾT (cải tiến 29): nguồn dữ liệu khác
+  // hẳn sổ công sức ở trên (file traces.jsonl, không phải nhật
+  // ký) nên in thành mục riêng, và chỉ khi file vết có span —
+  // chưa bật tracing bao giờ thì stats giữ nguyên như cũ. Đọc
+  // vết lỗi (kho chưa lắp ở cấu hình chạy này, file hỏng giữa)
+  // thì BỎ QUA mục này: stats là báo cáo của nhật ký, mục token
+  // là lớp làm giàu — tiền lệ lỗi sổ sách phụ không làm hỏng
+  // báo cáo chính (job.memory.error / job.trace.error).
+  try {
+    const spans = await deps.kernel.listTraces();
+    if (spans.length > 0) {
+      const usage = summarizeTraceUsage(spans);
+      lines.push("--- TOKEN theo việc (từ file vết tracing) ---");
+      if (usage.totals.runsWithUsage === 0) {
+        lines.push(
+          `Chưa có lần chạy nào báo số token (${usage.totals.runs} lần chạy có vết) — worker hiện tại không trả số token về (xem giới hạn ở mục Tracing trong README), nên không có tổng token để in; đây là "không đo được", không phải 0.`,
+        );
+      } else {
+        for (const jobUsage of usage.jobs) {
+          if (jobUsage.runsWithUsage === 0) {
+            continue;
+          }
+          const title =
+            jobs.find((job) => job.id === jobUsage.jobId)?.title ??
+            jobUsage.jobId;
+          lines.push(
+            `${jobUsage.jobId}  ${title} — token vào ${jobUsage.inputTokens}, ra ${jobUsage.outputTokens} ` +
+              `(trên ${jobUsage.runsWithUsage}/${jobUsage.runs} lần chạy có báo số)`,
+          );
+        }
+        lines.push(
+          `TỔNG TOKEN: vào ${usage.totals.inputTokens}, ra ${usage.totals.outputTokens} ` +
+            `(trên ${usage.totals.runsWithUsage}/${usage.totals.runs} lần chạy có báo số — lần không báo không đóng góp, không ước lượng).`,
+        );
+      }
+    }
+  } catch {
+    // Bỏ qua mục token — xem ghi chú ở trên.
+  }
   out(`${lines.join("\n")}\n`);
   return 0;
 }

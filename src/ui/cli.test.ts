@@ -15,12 +15,14 @@ import type {
   MemoryStore,
   Sleeper,
   StopSignal,
+  TraceSpan,
+  TraceStore,
   WorkerResult,
   WorkerRunInput,
   WorkerRunner,
   WorktreeApplier,
 } from "../domain/ports.js";
-import { defaultPolicyConfig } from "../domain/policy.js";
+import { defaultPolicyConfig, type PolicyConfig } from "../domain/policy.js";
 import { runCli, type CliDeps } from "./cli.js";
 
 class MemStore implements JobStore {
@@ -850,5 +852,190 @@ describe("CLI — lệnh memory: kho bộ nhớ dự án (cải tiến 28)", () 
     expect(out.text()).toContain("Không thêm được mục nhớ");
     expect(out.text()).toContain("1000");
     expect(memoryStore.entries).toHaveLength(0);
+  });
+});
+
+describe("CLI — lệnh trace + mục token của stats: file vết OpenTelemetry (cải tiến 29)", () => {
+  /** Kho vết giả trong bộ nhớ cho đường CLI (ui không import infra). */
+  class MemTraceStore implements TraceStore {
+    spans: TraceSpan[] = [];
+    async list(): Promise<TraceSpan[]> {
+      return [...this.spans];
+    }
+    async append(span: TraceSpan): Promise<void> {
+      this.spans.push(span);
+    }
+  }
+
+  /** Worker shell giả: "mock-fail" trong dòng lệnh thì thất bại. */
+  class FakeShellWorker implements WorkerRunner {
+    async run(job: Job): Promise<WorkerResult> {
+      if (job.commandLine.includes("mock-fail")) {
+        return { ok: false, exitCode: 1, output: "fake: thất bại giả." };
+      }
+      return { ok: true, exitCode: 0, output: "fake: xong." };
+    }
+  }
+
+  /** Worker agent giả CÓ báo usage (model + token) qua kênh cấu trúc. */
+  class UsageAgentWorker implements WorkerRunner {
+    async run(): Promise<WorkerResult> {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: "agent-fake: xong.",
+        usage: { model: "model-gia-1", inputTokens: 120, outputTokens: 45 },
+      };
+    }
+  }
+
+  const tracingOn: PolicyConfig = { ...defaultPolicyConfig, tracing: true };
+
+  function makeTraceDeps() {
+    const journal = new MemJournal();
+    const traceStore = new MemTraceStore();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const stop: StopSignal = { isStopped: async () => false };
+    const kernel = new Kernel({
+      store: new MemStore(),
+      journal,
+      stopSignal: stop,
+      workers: { shell: new FakeShellWorker(), agent: new UsageAgentWorker() },
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: tracingOn,
+      traceStore,
+    });
+    const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+    const deps: CliDeps = {
+      kernel,
+      journal,
+      hasher,
+      config: tracingOn,
+      isStopped: async () => false,
+      engageStop: async () => {},
+      releaseStop: async () => {},
+      dashboardToken: null,
+    };
+    return { deps, traceStore, kernel };
+  }
+
+  it("(d) trace in dòng thời gian của việc: span + thời lượng + trạng thái; agent kèm model + token, shell không token", async () => {
+    const { deps, kernel } = makeTraceDeps();
+    const agentJob = await kernel.enqueue({
+      title: "Việc agent giả",
+      kind: "agent",
+      commandLine: "prompt giả",
+    });
+    const shellJob = await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo gia",
+    });
+    await kernel.runHeartbeat(1);
+
+    const agentOut = collect();
+    const agentCode = await runCli(["trace", agentJob.id], deps, agentOut.out);
+    expect(agentCode).toBe(0);
+    expect(agentOut.text()).toContain("invoke_agent");
+    expect(agentOut.text()).toContain("[ĐẠT]");
+    expect(agentOut.text()).toContain("model model-gia-1");
+    expect(agentOut.text()).toContain("token vào 120, ra 45");
+    expect(agentOut.text()).toContain("Lần chạy 1");
+
+    const shellOut = collect();
+    const shellCode = await runCli(["trace", shellJob.id], deps, shellOut.out);
+    expect(shellCode).toBe(0);
+    expect(shellOut.text()).toContain("execute_tool");
+    expect(shellOut.text()).not.toContain("token vào");
+  });
+
+  it("(d) trace thiếu tham số → mã 1; id lạ → mã 0 kèm báo không có vết; việc có nhưng chưa có vết → nhắc công tắc tracing", async () => {
+    const { deps, kernel } = makeTraceDeps();
+    const shortOut = collect();
+    expect(await runCli(["trace"], deps, shortOut.out)).toBe(1);
+    expect(shortOut.text()).toContain("Thiếu tham số");
+
+    const unknownOut = collect();
+    expect(
+      await runCli(["trace", "job-khong-co"], deps, unknownOut.out),
+    ).toBe(0);
+    expect(unknownOut.text()).toContain("Không tìm thấy việc này");
+
+    const queued = await kernel.enqueue({
+      title: "Việc chưa chạy",
+      kind: "shell",
+      commandLine: "echo chua-chay",
+    });
+    const noTraceOut = collect();
+    expect(await runCli(["trace", queued.id], deps, noTraceOut.out)).toBe(0);
+    expect(noTraceOut.text()).toContain("Chưa có vết nào");
+    expect(noTraceOut.text()).toContain("tracing");
+  });
+
+  it("stats in mục TOKEN theo việc từ file vết: tổng kèm độ phủ (lần có báo / tổng lần có vết)", async () => {
+    const { deps, kernel } = makeTraceDeps();
+    await kernel.enqueue({
+      title: "Việc agent giả",
+      kind: "agent",
+      commandLine: "prompt giả",
+    });
+    await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo gia",
+    });
+    await kernel.runHeartbeat(1);
+
+    const out = collect();
+    const code = await runCli(["stats"], deps, out.out);
+    expect(code).toBe(0);
+    expect(out.text()).toContain("TOKEN theo việc (từ file vết tracing)");
+    expect(out.text()).toContain("token vào 120, ra 45");
+    expect(out.text()).toContain("TỔNG TOKEN: vào 120, ra 45");
+    expect(out.text()).toContain("1/2 lần chạy có báo số");
+  });
+
+  it("stats khi file vết có span nhưng KHÔNG lần nào báo token: in câu trung thực 'không đo được', không in tổng 0 giả", async () => {
+    const journal = new MemJournal();
+    const traceStore = new MemTraceStore();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const stop: StopSignal = { isStopped: async () => false };
+    const kernel = new Kernel({
+      store: new MemStore(),
+      journal,
+      stopSignal: stop,
+      workers: { shell: new FakeShellWorker() },
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: tracingOn,
+      traceStore,
+    });
+    const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+    const deps: CliDeps = {
+      kernel,
+      journal,
+      hasher,
+      config: tracingOn,
+      isStopped: async () => false,
+      engageStop: async () => {},
+      releaseStop: async () => {},
+      dashboardToken: null,
+    };
+    await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo gia",
+    });
+    await kernel.runHeartbeat(1);
+
+    const out = collect();
+    expect(await runCli(["stats"], deps, out.out)).toBe(0);
+    expect(out.text()).toContain("Chưa có lần chạy nào báo số token");
+    expect(out.text()).not.toContain("TỔNG TOKEN");
   });
 });
