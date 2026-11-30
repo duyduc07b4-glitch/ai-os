@@ -45,6 +45,23 @@ export interface JobRunStats {
   totalCpuMs: number | null;
   /** Đỉnh bộ nhớ lớn nhất trong các lần đo được (byte); null khi không lần nào đo được. */
   peakMemoryBytes: number | null;
+  /**
+   * Số byte NGỮ CẢNH PHỤ THUỘC đã tiêm ở lần chạy GẦN NHẤT (cải
+   * tiến 31 — nguồn là trường injectedContextBytes trong sổ của
+   * sự kiện kết thúc lần chạy đó): null khi lần chạy gần nhất
+   * không tiêm (việc không phải agent, không có phụ thuộc có đầu
+   * ra, hoặc nhật ký cũ không mang trường này). Đây là số của
+   * LẦN CHẠY GẦN NHẤT, không phải tổng — một lần chạy sau không
+   * tiêm sẽ ghi đè về null, để bề mặt hiển thị (status/dashboard)
+   * nói đúng về lần chạy mà hồ sơ việc đang phản ánh.
+   */
+  lastInjectedContextBytes: number | null;
+  /**
+   * Số byte BỘ NHỚ DỰ ÁN đã tiêm ở lần chạy GẦN NHẤT (cải tiến
+   * 31 — nguồn injectedMemoryBytes): cùng kỷ luật "lần gần nhất,
+   * vắng = null" như lastInjectedContextBytes ở trên.
+   */
+  lastInjectedMemoryBytes: number | null;
 }
 
 export interface RunStatsTotals {
@@ -129,6 +146,8 @@ function emptyJobStats(jobId: string, title: string): JobRunStats {
     lastRunAt: null,
     totalCpuMs: null,
     peakMemoryBytes: null,
+    lastInjectedContextBytes: null,
+    lastInjectedMemoryBytes: null,
   };
 }
 
@@ -184,6 +203,12 @@ export function computeRunStats(
         metrics.peakMemoryBytes,
       );
     }
+    // Số byte tiêm của lần chạy này GHI ĐÈ hai trường "gần nhất"
+    // (cải tiến 31): sự kiện kết thúc không mang trường tiêm (lần
+    // chạy không tiêm) thì hai số về null — hiển thị phải nói về
+    // lần chạy gần nhất, không phải lần tiêm gần nhất.
+    stats.lastInjectedContextBytes = metrics?.injectedContextBytes ?? null;
+    stats.lastInjectedMemoryBytes = metrics?.injectedMemoryBytes ?? null;
   }
 
   const jobList = [...byJob.values()];

@@ -16,6 +16,20 @@ export interface JobDurationSummary {
   totalDurationMs: number;
 }
 
+/**
+ * Tóm tắt TIÊM NGỮ CẢNH của MỘT việc ở lần chạy gần nhất (cải
+ * tiến 31): bao nhiêu byte ngữ cảnh phụ thuộc và bao nhiêu byte
+ * bộ nhớ dự án đã vào prompt — rút từ sổ công sức tổng hợp
+ * (domain/stats.ts). Mỗi phía null = lần chạy gần nhất không
+ * tiêm phía đó. Việc không có phía nào được tiêm thì KHÔNG có
+ * mục trong bản đồ `injections` của StatusReport — bề mặt hiển
+ * thị nhờ vậy giữ nguyên như cũ cho việc thường.
+ */
+export interface JobInjectionSummary {
+  contextBytes: number | null;
+  memoryBytes: number | null;
+}
+
 export interface StatusReport {
   stopped: boolean;
   total: number;
@@ -29,6 +43,14 @@ export interface StatusReport {
    * thì trường này vắng và dashboard lùi về startedAt/finishedAt.
    */
   durations?: Record<string, JobDurationSummary>;
+  /**
+   * Số byte tiêm theo việc (jobId → tóm tắt) cho dòng "ngữ cảnh
+   * đã tiêm" ở lệnh status và mục đầu ra trên dashboard (cải
+   * tiến 31); chỉ có khi nơi gọi truyền sổ công sức vào như
+   * durations, và chỉ chứa việc mà lần chạy gần nhất thật sự có
+   * tiêm ít nhất một phía.
+   */
+  injections?: Record<string, JobInjectionSummary>;
   policy: {
     maxJobsPerCycle: number;
     budgetPerCycle: number;
@@ -57,6 +79,24 @@ export function buildStatusReport(
             },
           ]),
         );
+  const injections: Record<string, JobInjectionSummary> | undefined =
+    runStats === undefined
+      ? undefined
+      : Object.fromEntries(
+          runStats.jobs
+            .filter(
+              (stats) =>
+                stats.lastInjectedContextBytes !== null ||
+                stats.lastInjectedMemoryBytes !== null,
+            )
+            .map((stats) => [
+              stats.jobId,
+              {
+                contextBytes: stats.lastInjectedContextBytes,
+                memoryBytes: stats.lastInjectedMemoryBytes,
+              },
+            ]),
+        );
   return {
     stopped,
     total: jobs.length,
@@ -64,6 +104,7 @@ export function buildStatusReport(
     jobs,
     recentJournal,
     ...(durations !== undefined ? { durations } : {}),
+    ...(injections !== undefined ? { injections } : {}),
     policy: {
       maxJobsPerCycle: config.maxJobsPerCycle,
       budgetPerCycle: config.budgetPerCycle,

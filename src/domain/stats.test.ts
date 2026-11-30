@@ -162,6 +162,53 @@ describe("computeRunStats — tổng hợp sổ công sức từ nhật ký", ()
     expect(report.totals.totalCpuMs).toBeNull();
   });
 
+  it("số byte tiêm của lần chạy GẦN NHẤT (cải tiến 31): lấy từ sổ của sự kiện kết thúc cuối; lần sau không tiêm thì về null", () => {
+    const jobs = [job("job-a", "Việc A")];
+    const entries: JournalEntry[] = [
+      endEvent(
+        "2026-11-28T01:00:01.000Z",
+        "job.done",
+        "job-a",
+        record({
+          durationMs: 100,
+          injectedContextBytes: 3_000,
+          injectedMemoryBytes: 500,
+        }),
+      ),
+      endEvent(
+        "2026-11-28T01:00:02.000Z",
+        "job.done",
+        "job-a",
+        record({
+          durationMs: 100,
+          injectedContextBytes: 1_200,
+          injectedMemoryBytes: 300,
+        }),
+      ),
+    ];
+    const report = computeRunStats(entries, jobs);
+    // Số của lần chạy cuối (1.200/300), KHÔNG phải tổng hai lần.
+    expect(report.jobs[0]?.lastInjectedContextBytes).toBe(1_200);
+    expect(report.jobs[0]?.lastInjectedMemoryBytes).toBe(300);
+
+    // Thêm một lần chạy KHÔNG tiêm: hai số về null — hiển thị nói
+    // về lần chạy gần nhất, không phải lần tiêm gần nhất.
+    const later = computeRunStats(
+      [
+        ...entries,
+        endEvent(
+          "2026-11-28T01:00:03.000Z",
+          "job.done",
+          "job-a",
+          record({ durationMs: 100 }),
+        ),
+      ],
+      jobs,
+    );
+    expect(later.jobs[0]?.lastInjectedContextBytes).toBeNull();
+    expect(later.jobs[0]?.lastInjectedMemoryBytes).toBeNull();
+  });
+
   it("nhật ký trống: báo cáo rỗng, tỉ lệ lỗi 0, không chia cho 0", () => {
     const report = computeRunStats([], []);
     expect(report.jobs).toEqual([]);

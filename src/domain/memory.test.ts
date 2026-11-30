@@ -148,6 +148,38 @@ describe("memory — buildMemoryContext (tiêm vào prompt)", () => {
     expect(context?.block).toContain("đã bị cắt bớt cho vừa trần");
   });
 
+  it("(b) trần đặt qua tham số caps (cải tiến 31): cắt đúng trần mới và ghi chú nêu đúng trần tổng mới", () => {
+    const job = agentJob("deploy demo-app");
+    const entries = [1, 2, 3].map((n) =>
+      entry({
+        topic: `deploy đợt ${n}`,
+        content: `deploy ${"z".repeat(93)}`,
+        at: `2026-11-29T0${n}:00:00.000Z`,
+      }),
+    );
+    const context = buildMemoryContext(job, entries, {
+      perEntryChars: 50,
+      totalChars: 120,
+    });
+    // 50 + 50 + 20 = 120 ký tự (toàn ASCII nên byte = ký tự), mục
+    // thứ ba bị cắt ở phần trần còn lại, không mục nào bị bỏ qua.
+    expect(context?.injectedBytes).toBe(120);
+    expect(context?.parts.map((part) => part.bytes)).toEqual([50, 50, 20]);
+    expect(context?.omitted).toBe(0);
+    // Trần tổng nhỏ hơn nữa → mục cuối bị bỏ qua, ghi chú nêu ĐÚNG
+    // trần hiệu lực 100 (không phải hằng số mặc định 4.000).
+    const tighter = buildMemoryContext(job, entries, {
+      perEntryChars: 50,
+      totalChars: 100,
+    });
+    expect(tighter?.injectedBytes).toBe(100);
+    expect(tighter?.omitted).toBe(1);
+    expect(tighter?.block).toContain(
+      "đã chạm trần tổng bộ nhớ 100 ký tự",
+    );
+    expect(tighter?.block).not.toContain("4.000 ký tự");
+  });
+
   it("(b) tổng các mục chạm trần tổng: mục sau bị bỏ qua (omitted) kèm ghi chú cuối khối", () => {
     const job = agentJob("deploy");
     const entries = Array.from({ length: 6 }, (_, i) =>

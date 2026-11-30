@@ -1,5 +1,12 @@
 import { createJob, type Job } from "./job.js";
-import { defaultPolicyConfig, evaluateJob, planCycle } from "./policy.js";
+import {
+  defaultPolicyConfig,
+  evaluateJob,
+  findInvalidInjectionCap,
+  INJECTION_CAP_RANGES,
+  planCycle,
+  type PolicyConfig,
+} from "./policy.js";
 
 function job(commandLine: string, cost = 1): Job {
   return createJob({
@@ -164,5 +171,75 @@ describe("planCycle — độ ưu tiên việc", () => {
     );
     expect(plan.selected.map((j) => j.commandLine)).toEqual(["high"]);
     expect(plan.deferred.map((j) => j.commandLine)).toEqual(["low"]);
+  });
+});
+
+describe("trần tiêm vào prompt agent (cải tiến 31) — mặc định + kiểm hợp lệ", () => {
+  it("(a) mặc định trong defaultPolicyConfig đúng bằng các hằng số cũ: 3.000 / 8.000 / 1.000 / 4.000", () => {
+    expect(defaultPolicyConfig.agentContextPerDependencyChars).toBe(3_000);
+    expect(defaultPolicyConfig.agentContextTotalChars).toBe(8_000);
+    expect(defaultPolicyConfig.memoryPerEntryChars).toBe(1_000);
+    expect(defaultPolicyConfig.memoryTotalChars).toBe(4_000);
+  });
+
+  it("(a) cấu hình mặc định và cấu hình đặt trần hợp lệ đều qua kiểm", () => {
+    expect(findInvalidInjectionCap(defaultPolicyConfig)).toBeNull();
+    const custom: PolicyConfig = {
+      ...defaultPolicyConfig,
+      agentContextPerDependencyChars: 100,
+      agentContextTotalChars: 250,
+      memoryPerEntryChars: 50,
+      memoryTotalChars: 120,
+    };
+    expect(findInvalidInjectionCap(custom)).toBeNull();
+    // Hai đầu khoảng đều hợp lệ:
+    const edges: PolicyConfig = {
+      ...defaultPolicyConfig,
+      agentContextPerDependencyChars:
+        INJECTION_CAP_RANGES.agentContextPerDependencyChars.max,
+      agentContextTotalChars: INJECTION_CAP_RANGES.agentContextTotalChars.min,
+    };
+    expect(findInvalidInjectionCap(edges)).toBeNull();
+  });
+
+  it("(c) sai kiểu (chuỗi), số lẻ, 0, âm, quá khoảng đều bị bắt kèm đúng trường + khoảng", () => {
+    const cases: {
+      patch: Partial<PolicyConfig>;
+      field: keyof typeof INJECTION_CAP_RANGES;
+    }[] = [
+      {
+        patch: {
+          agentContextPerDependencyChars: "3000" as unknown as number,
+        },
+        field: "agentContextPerDependencyChars",
+      },
+      {
+        patch: { agentContextTotalChars: 8000.5 },
+        field: "agentContextTotalChars",
+      },
+      { patch: { memoryPerEntryChars: 0 }, field: "memoryPerEntryChars" },
+      { patch: { memoryTotalChars: -5 }, field: "memoryTotalChars" },
+      {
+        patch: { agentContextPerDependencyChars: 100_001 },
+        field: "agentContextPerDependencyChars",
+      },
+      {
+        patch: { agentContextTotalChars: 1_000_001 },
+        field: "agentContextTotalChars",
+      },
+      {
+        patch: { memoryTotalChars: Number.NaN },
+        field: "memoryTotalChars",
+      },
+    ];
+    for (const { patch, field } of cases) {
+      const invalid = findInvalidInjectionCap({
+        ...defaultPolicyConfig,
+        ...patch,
+      });
+      expect(invalid?.field).toBe(field);
+      expect(invalid?.min).toBe(INJECTION_CAP_RANGES[field].min);
+      expect(invalid?.max).toBe(INJECTION_CAP_RANGES[field].max);
+    }
   });
 });

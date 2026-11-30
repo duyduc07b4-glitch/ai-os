@@ -188,6 +188,45 @@ export interface PolicyConfig {
    * siêu dữ liệu + số token khi worker tự báo về).
    */
   tracing: boolean;
+  /**
+   * Trần ký tự đầu ra của MỖI việc phụ thuộc được tiêm vào prompt
+   * của việc agent (cải tiến 31 — trước là hằng số
+   * AGENT_CONTEXT_PER_DEPENDENCY_CHARS trong domain/kernel.ts):
+   * mặc định 3.000 = đúng giá trị cũ, nên không đặt khoá này thì
+   * hành vi không đổi một byte. Chủ hạ xuống khi prompt phải gọn
+   * (model cửa sổ nhỏ) hoặc nâng lên khi việc khâu sau cần đọc
+   * trọn đầu ra dài của khâu trước. Khoảng hợp lệ xem
+   * INJECTION_CAP_RANGES; điểm lắp ráp kiểm khi nạp config —
+   * sai kiểu/ngoài khoảng là ConfigFileError dừng khởi động.
+   */
+  agentContextPerDependencyChars: number;
+  /**
+   * Trần ký tự TỔNG các phần đầu ra phụ thuộc tiêm vào một prompt
+   * (cải tiến 31 — trước là hằng số AGENT_CONTEXT_TOTAL_CHARS):
+   * mặc định 8.000 = giá trị cũ. Trần hiệu lực của mỗi phần là
+   * min(agentContextPerDependencyChars, phần trần tổng còn lại)
+   * — đặt trần tổng nhỏ hơn trần mỗi phần là hợp lệ, trần tổng
+   * khi đó là nút thắt.
+   */
+  agentContextTotalChars: number;
+  /**
+   * Trần ký tự nội dung MỖI mục nhớ được tiêm vào prompt của việc
+   * agent (cải tiến 31 — trước là hằng số
+   * AGENT_MEMORY_PER_ENTRY_CHARS trong domain/memory.ts): mặc
+   * định 1.000 = giá trị cũ. Đây là trần TIÊM (đọc) — các trần
+   * GHI của kho nhớ (độ dài nội dung khi ghi, số mục mỗi lần
+   * chạy, tổng dung lượng kho) vẫn là hằng số trong
+   * domain/memory.ts, không thuộc nhóm khoá này.
+   */
+  memoryPerEntryChars: number;
+  /**
+   * Trần ký tự TỔNG các nội dung nhớ tiêm vào một prompt (cải
+   * tiến 31 — trước là hằng số AGENT_MEMORY_TOTAL_CHARS): mặc
+   * định 4.000 = giá trị cũ. Trần hiệu lực của mỗi mục là
+   * min(memoryPerEntryChars, phần trần tổng còn lại) như cặp
+   * trần ngữ cảnh phụ thuộc ở trên.
+   */
+  memoryTotalChars: number;
 }
 
 export const defaultPolicyConfig: PolicyConfig = {
@@ -222,7 +261,63 @@ export const defaultPolicyConfig: PolicyConfig = {
   outputFilter: true,
   agentMemory: false,
   tracing: false,
+  agentContextPerDependencyChars: 3_000,
+  agentContextTotalChars: 8_000,
+  memoryPerEntryChars: 1_000,
+  memoryTotalChars: 4_000,
 };
+
+/** Bốn khoá TRẦN TIÊM vào prompt của việc agent (cải tiến 31). */
+export type InjectionCapField =
+  | "agentContextPerDependencyChars"
+  | "agentContextTotalChars"
+  | "memoryPerEntryChars"
+  | "memoryTotalChars";
+
+/**
+ * Khoảng hợp lệ của bốn khoá trần tiêm: số nguyên dương, trần
+ * mỗi phần không quá 100.000 ký tự và trần tổng không quá
+ * 1.000.000 ký tự — đủ rộng cho mọi nhu cầu thật (một prompt
+ * tiêm 1 triệu ký tự đã là cực đoan) nhưng chặn được các giá
+ * trị gõ nhầm vô nghĩa (0, âm, 10^12) vốn sẽ tắt tiêm trong im
+ * lặng hoặc phình prompt không giới hạn. Điểm lắp ráp dùng
+ * đúng bảng này để kiểm config.json (xem findInvalidInjectionCap).
+ */
+export const INJECTION_CAP_RANGES: Record<
+  InjectionCapField,
+  { min: number; max: number }
+> = {
+  agentContextPerDependencyChars: { min: 1, max: 100_000 },
+  agentContextTotalChars: { min: 1, max: 1_000_000 },
+  memoryPerEntryChars: { min: 1, max: 100_000 },
+  memoryTotalChars: { min: 1, max: 1_000_000 },
+};
+
+/**
+ * Tìm khoá trần tiêm ĐẦU TIÊN không hợp lệ trong cấu hình (giá
+ * trị không phải số nguyên, hoặc ngoài khoảng INJECTION_CAP_RANGES)
+ * — trả kèm khoảng đúng để điểm lắp ráp dựng thông điệp
+ * ConfigFileError. Mọi khoá đều hợp lệ → null. Hàm thuần để kiểm
+ * thử độc lập; thứ tự xét cố định theo INJECTION_CAP_RANGES nên
+ * thông điệp lỗi ổn định khi nhiều khoá cùng sai.
+ */
+export function findInvalidInjectionCap(
+  config: PolicyConfig,
+): { field: InjectionCapField; min: number; max: number } | null {
+  for (const field of Object.keys(INJECTION_CAP_RANGES) as InjectionCapField[]) {
+    const range = INJECTION_CAP_RANGES[field];
+    const value: unknown = config[field];
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < range.min ||
+      value > range.max
+    ) {
+      return { field, min: range.min, max: range.max };
+    }
+  }
+  return null;
+}
 
 export type PolicyDecision =
   | { allowed: true }

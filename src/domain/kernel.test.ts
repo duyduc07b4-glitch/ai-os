@@ -3078,3 +3078,174 @@ describe("Kernel — ghi vết OpenTelemetry GenAI (cải tiến 29)", () => {
     );
   });
 });
+
+describe("Kernel — trần tiêm lấy từ cấu hình (cải tiến 31)", () => {
+  /** Worker trả đầu ra cố định theo đúng dòng lệnh — mỗi việc phụ thuộc một bản riêng. */
+  class OutputByCommandWorker implements WorkerRunner {
+    constructor(private readonly outputs: Record<string, string>) {}
+    async run(job: Job): Promise<WorkerResult> {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: this.outputs[job.commandLine] ?? "",
+      };
+    }
+  }
+
+  /** Kho nhớ giả — bản sao tối thiểu của bản trong describe cải tiến 28. */
+  class MemMemoryStore31 implements MemoryStore {
+    entries: MemoryEntry[] = [];
+    async list(): Promise<MemoryEntry[]> {
+      return [...this.entries];
+    }
+    async append(entry: MemoryEntry): Promise<void> {
+      this.entries.push(entry);
+    }
+  }
+
+  function makeKernel31(
+    config: PolicyConfig,
+    workers: Partial<Record<JobKind, WorkerRunner>>,
+    memoryStore?: MemMemoryStore31,
+  ) {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    const stop = new MemStop();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers,
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config,
+      ...(memoryStore ? { memoryStore } : {}),
+    });
+    return { kernel, journal };
+  }
+
+  it("(b) trần ngữ cảnh phụ thuộc trong config nhỏ hơn mặc định: prompt cắt đúng trần mới, ghi chú nêu trần tổng mới, số byte tiêm khớp", async () => {
+    // Bốn việc phụ thuộc, mỗi việc đầu ra 600 ký tự ASCII phân biệt
+    // được bằng tiền tố riêng. Trần mới: 100/phần, 250 tổng →
+    // phần 1 + phần 2 mỗi phần 100, phần 3 chỉ còn 50, phần 4 bị
+    // bỏ qua kèm ghi chú cuối khối nêu đúng 250.
+    const outputs: Record<string, string> = {};
+    for (const n of [1, 2, 3, 4]) {
+      outputs[`sinh-${n}`] = `dep${n}:${"x".repeat(595)}`;
+    }
+    const agentWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel31(
+      {
+        ...defaultPolicyConfig,
+        agentContextPerDependencyChars: 100,
+        agentContextTotalChars: 250,
+      },
+      { shell: new OutputByCommandWorker(outputs), agent: agentWorker },
+    );
+    const depIds: string[] = [];
+    for (const n of [1, 2, 3, 4]) {
+      const dep = await kernel.enqueue({
+        title: `Việc phụ thuộc ${n}`,
+        kind: "shell",
+        commandLine: `sinh-${n}`,
+      });
+      depIds.push(dep.id);
+    }
+    const agentJob = await kernel.enqueue({
+      title: "Đọc tất cả",
+      kind: "agent",
+      commandLine: "Đọc và tóm tắt",
+      dependsOn: depIds,
+    });
+    await kernel.runHeartbeat(2);
+
+    const received = agentWorker.receivedPrompts[0] ?? "";
+    // Phần 1 bị cắt ở trần mỗi phần 100: tiền tố còn, đuôi x dài không trọn.
+    expect(received).toContain("dep1:");
+    expect(received).toContain("đã bị cắt bớt cho vừa trần ngữ cảnh");
+    // Phần 4 bị bỏ qua vì chạm trần tổng — ghi chú nêu ĐÚNG trần mới 250.
+    expect(received).not.toContain("dep4:");
+    expect(received).toContain(
+      "đã chạm trần tổng ngữ cảnh 250 ký tự",
+    );
+    const done = journal.entries.find(
+      (e) => e.event === "job.done" && e.jobId === agentJob.id,
+    );
+    // 100 + 100 + 50 = 250 byte (toàn ASCII nên byte = ký tự).
+    expect(done?.metrics?.injectedContextBytes).toBe(250);
+  });
+
+  it("(b) trần bộ nhớ trong config nhỏ hơn mặc định: khối nhớ cắt đúng trần mới, ghi chú nêu trần tổng mới, số byte tiêm khớp", async () => {
+    const memoryStore = new MemMemoryStore31();
+    // Bốn mục cùng liên quan ("deploy"), nội dung 100 ký tự ASCII
+    // phân biệt bằng ký tự lặp riêng. Trần mới: 50/mục, 120 tổng →
+    // mục 1 + mục 2 mỗi mục 50, mục 3 còn 20, mục 4 bị bỏ qua.
+    for (const [i, ch] of ["a", "b", "c", "d"].entries()) {
+      memoryStore.entries.push({
+        topic: `deploy đợt ${i + 1}`,
+        content: `deploy ${ch.repeat(93)}`,
+        source: "job-cu",
+        at: `2026-11-29T0${i + 1}:00:00.000Z`,
+      });
+    }
+    const agentWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel31(
+      {
+        ...defaultPolicyConfig,
+        agentMemory: true,
+        memoryPerEntryChars: 50,
+        memoryTotalChars: 120,
+      },
+      { agent: agentWorker },
+      memoryStore,
+    );
+    const job = await kernel.enqueue({
+      title: "Deploy tiếp",
+      kind: "agent",
+      commandLine: "deploy bản mới lên staging",
+    });
+    await kernel.runHeartbeat(1);
+
+    const received = agentWorker.receivedPrompts[0] ?? "";
+    expect(received).toContain("Bộ nhớ dự án");
+    expect(received).toContain("đã bị cắt bớt cho vừa trần");
+    expect(received).toContain(
+      "đã chạm trần tổng bộ nhớ 120 ký tự",
+    );
+    const done = journal.entries.find(
+      (e) => e.event === "job.done" && e.jobId === job.id,
+    );
+    // 50 + 50 + 20 = 120 byte (toàn ASCII).
+    expect(done?.metrics?.injectedMemoryBytes).toBe(120);
+  });
+
+  it("(a) không đặt khoá trần trong config (mặc định): trần cũ 3.000 vẫn áp — đầu ra 7.300 ký tự tiêm đúng 3.000 byte", async () => {
+    const LONG_OUTPUT = Array.from({ length: 120 }, (_, i) =>
+      `dong-so-${String(i).padStart(3, "0")} ${"y".repeat(50)}`,
+    ).join("\n");
+    const agentWorker = new PromptRecordingWorker();
+    const { kernel, journal } = makeKernel31(defaultPolicyConfig, {
+      shell: new OutputByCommandWorker({ "sinh-dai": LONG_OUTPUT }),
+      agent: agentWorker,
+    });
+    const dep = await kernel.enqueue({
+      title: "Việc nói nhiều",
+      kind: "shell",
+      commandLine: "sinh-dai",
+    });
+    const agentJob = await kernel.enqueue({
+      title: "Đọc kết quả",
+      kind: "agent",
+      commandLine: "Đọc và tóm tắt",
+      dependsOn: [dep.id],
+    });
+    await kernel.runHeartbeat(2);
+    const done = journal.entries.find(
+      (e) => e.event === "job.done" && e.jobId === agentJob.id,
+    );
+    expect(done?.metrics?.injectedContextBytes).toBe(3_000);
+  });
+});

@@ -47,11 +47,34 @@ export const MEMORY_MAX_WRITES_PER_RUN = 5;
  */
 export const MEMORY_STORE_MAX_CHARS = 200_000;
 
-/** Trần ký tự nội dung MỖI mục khi tiêm vào prompt (mục dài hơn bị cắt kèm ghi chú trong prompt). */
+/**
+ * Trần ký tự nội dung MỖI mục khi tiêm vào prompt (mục dài hơn bị
+ * cắt kèm ghi chú trong prompt). Từ cải tiến 31 đây là GIÁ TRỊ
+ * MẶC ĐỊNH của khoá cấu hình PolicyConfig.memoryPerEntryChars —
+ * nhân truyền giá trị cấu hình vào buildMemoryContext, và
+ * defaultPolicyConfig mang đúng hằng số này.
+ */
 export const AGENT_MEMORY_PER_ENTRY_CHARS = 1_000;
 
-/** Trần ký tự TỔNG các nội dung được tiêm vào một prompt — prompt không phình vô hạn theo kích thước kho. */
+/**
+ * Trần ký tự TỔNG các nội dung được tiêm vào một prompt — prompt
+ * không phình vô hạn theo kích thước kho. Từ cải tiến 31 đây là
+ * GIÁ TRỊ MẶC ĐỊNH của khoá cấu hình PolicyConfig.memoryTotalChars
+ * (như AGENT_MEMORY_PER_ENTRY_CHARS ở trên).
+ */
 export const AGENT_MEMORY_TOTAL_CHARS = 4_000;
+
+/**
+ * Cặp trần TIÊM bộ nhớ (ký tự) — nhân lấy từ PolicyConfig (cải
+ * tiến 31); buildMemoryContext vắng tham số này thì dùng hai
+ * hằng số mặc định ở trên. Các trần GHI (MEMORY_ENTRY_MAX_CHARS,
+ * MEMORY_MAX_WRITES_PER_RUN, MEMORY_STORE_MAX_CHARS) KHÔNG nằm
+ * trong cặp này — chúng vẫn là hằng số.
+ */
+export interface MemoryContextCaps {
+  perEntryChars: number;
+  totalChars: number;
+}
 
 /** Độ dài theo BYTE UTF-8 — cùng đơn vị với thống kê byte của bộ lọc đầu ra và ngữ cảnh phụ thuộc. */
 function utf8ByteLength(text: string): number {
@@ -131,15 +154,22 @@ export interface MemoryContext {
  * liên quan với PROMPT GỐC của việc (khớp từ khoá — xem
  * scoreMemoryEntry), xếp mục liên quan nhất trước (điểm bằng nhau
  * thì mục MỚI hơn trước — tri thức mới thắng tri thức cũ), rồi áp
- * trần mỗi mục (AGENT_MEMORY_PER_ENTRY_CHARS) và trần tổng
- * (AGENT_MEMORY_TOTAL_CHARS) lên phần NỘI DUNG được tiêm (khung
+ * trần mỗi mục và trần tổng lên phần NỘI DUNG được tiêm (khung
  * phân mục và dòng ghi chú không tính vào trần — cùng kỷ luật
- * cải tiến 25). Trả null khi không mục nào liên quan → nơi gọi
- * giữ nguyên prompt, hành vi y như khi kho trống.
+ * cải tiến 25). Hai trần lấy từ tham số `caps` (nhân truyền từ
+ * PolicyConfig, cải tiến 31), vắng tham số thì là hai hằng số
+ * mặc định AGENT_MEMORY_PER_ENTRY_CHARS / AGENT_MEMORY_TOTAL_CHARS;
+ * ghi chú bỏ qua ở cuối khối nêu đúng trần tổng HIỆU LỰC đã áp.
+ * Trả null khi không mục nào liên quan → nơi gọi giữ nguyên
+ * prompt, hành vi y như khi kho trống.
  */
 export function buildMemoryContext(
   job: Job,
   entries: readonly MemoryEntry[],
+  caps: MemoryContextCaps = {
+    perEntryChars: AGENT_MEMORY_PER_ENTRY_CHARS,
+    totalChars: AGENT_MEMORY_TOTAL_CHARS,
+  },
 ): MemoryContext | null {
   const promptTokens = tokenizeForMatch(job.commandLine);
   if (promptTokens.size === 0) {
@@ -163,12 +193,12 @@ export function buildMemoryContext(
   let omitted = 0;
   let usedChars = 0;
   for (const { entry } of scored) {
-    const remaining = AGENT_MEMORY_TOTAL_CHARS - usedChars;
+    const remaining = caps.totalChars - usedChars;
     if (remaining <= 0) {
       omitted += 1;
       continue;
     }
-    const cap = Math.min(AGENT_MEMORY_PER_ENTRY_CHARS, remaining);
+    const cap = Math.min(caps.perEntryChars, remaining);
     const truncated = entry.content.length > cap;
     const text = truncated ? entry.content.slice(0, cap) : entry.content;
     usedChars += text.length;
@@ -190,7 +220,7 @@ export function buildMemoryContext(
   }
   if (omitted > 0) {
     sections.push(
-      `[ai-os: còn ${omitted} mục nhớ nữa có liên quan nhưng không được đính kèm — đã chạm trần tổng bộ nhớ ${AGENT_MEMORY_TOTAL_CHARS} ký tự.]`,
+      `[ai-os: còn ${omitted} mục nhớ nữa có liên quan nhưng không được đính kèm — đã chạm trần tổng bộ nhớ ${caps.totalChars} ký tự.]`,
     );
   }
   return {

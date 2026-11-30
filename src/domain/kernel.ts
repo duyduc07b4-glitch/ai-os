@@ -294,16 +294,32 @@ export interface ServeSummary {
  * Trần ký tự cho NGỮ CẢNH PHỤ THUỘC tiêm vào prompt của việc agent
  * (cải tiến 25): đầu ra của MỖI việc phụ thuộc đóng góp tối đa chừng
  * này ký tự, và TỔNG các phần đóng góp không vượt trần tổng — prompt
- * được tiêm không phình vô hạn theo số việc phụ thuộc. Đây là HẰNG
- * SỐ có chủ đích (chưa đưa vào config.json): con số đủ cho một việc
- * agent nhận trọn ngữ cảnh của 2–3 việc phụ thuộc sau khi bản đã lọc
- * của cải tiến 24 đã nén phần thừa. Trần áp lên PHẦN ĐẦU RA của việc
- * phụ thuộc (khung phân mục và dòng ghi chú cắt không tính vào
- * trần); mọi chỗ cắt đều có dòng ghi chú ngay trong prompt, không
- * cắt lặng lẽ.
+ * được tiêm không phình vô hạn theo số việc phụ thuộc. Con số đủ
+ * cho một việc agent nhận trọn ngữ cảnh của 2–3 việc phụ thuộc sau
+ * khi bản đã lọc của cải tiến 24 đã nén phần thừa. Trần áp lên PHẦN
+ * ĐẦU RA của việc phụ thuộc (khung phân mục và dòng ghi chú cắt
+ * không tính vào trần); mọi chỗ cắt đều có dòng ghi chú ngay trong
+ * prompt, không cắt lặng lẽ.
+ *
+ * Từ cải tiến 31, hai con số này là GIÁ TRỊ MẶC ĐỊNH của hai khoá
+ * cấu hình PolicyConfig.agentContextPerDependencyChars /
+ * agentContextTotalChars: nhân truyền giá trị cấu hình vào
+ * buildDependencyContext, và defaultPolicyConfig mang đúng hai
+ * hằng số này — không đặt khoá trong config.json thì hành vi
+ * không đổi một byte so với khi chúng còn là hằng số cứng.
  */
 export const AGENT_CONTEXT_PER_DEPENDENCY_CHARS = 3_000;
 export const AGENT_CONTEXT_TOTAL_CHARS = 8_000;
+
+/**
+ * Cặp trần tiêm ngữ cảnh phụ thuộc (ký tự) — nhân lấy từ
+ * PolicyConfig (cải tiến 31); buildDependencyContext vắng tham
+ * số này thì dùng hai hằng số mặc định ở trên.
+ */
+export interface DependencyContextCaps {
+  perDependencyChars: number;
+  totalChars: number;
+}
 
 /** Một phần ngữ cảnh đã tiêm: việc phụ thuộc nào đóng góp, bao nhiêu byte. */
 export interface DependencyContextPart {
@@ -345,10 +361,13 @@ function utf8ByteLength(text: string): number {
  * thuộc có bản đó; không có (hồ sơ cũ được chuẩn hoá về chuỗi rỗng)
  * thì lùi về đầu ra THÔ (`output`) — khi công tắc lọc tắt, hai bản
  * vốn bằng nhau nên đường lùi này cũng là đường thường. Mỗi phần bị
- * cắt ở trần AGENT_CONTEXT_PER_DEPENDENCY_CHARS, tổng các phần ở
- * trần AGENT_CONTEXT_TOTAL_CHARS; phần bị cắt mang dòng ghi chú
- * ngay trong prompt, và việc phụ thuộc bị bỏ qua vì chạm trần tổng
- * cũng được ghi chú ở cuối khối.
+ * cắt ở trần mỗi-phụ-thuộc, tổng các phần ở trần tổng — hai trần
+ * lấy từ tham số `caps` (nhân truyền từ PolicyConfig, cải tiến
+ * 31), vắng tham số thì là hai hằng số mặc định
+ * AGENT_CONTEXT_PER_DEPENDENCY_CHARS / AGENT_CONTEXT_TOTAL_CHARS;
+ * phần bị cắt mang dòng ghi chú ngay trong prompt, và việc phụ
+ * thuộc bị bỏ qua vì chạm trần tổng cũng được ghi chú ở cuối khối
+ * (ghi chú nêu đúng trần tổng HIỆU LỰC đã áp).
  *
  * Trả null khi KHÔNG có phần nào để tiêm (mọi việc phụ thuộc đều
  * không có đầu ra, hoặc không tìm thấy hồ sơ "done" của chúng —
@@ -366,6 +385,10 @@ function utf8ByteLength(text: string): number {
 export function buildDependencyContext(
   job: Job,
   jobsById: Map<string, Job>,
+  caps: DependencyContextCaps = {
+    perDependencyChars: AGENT_CONTEXT_PER_DEPENDENCY_CHARS,
+    totalChars: AGENT_CONTEXT_TOTAL_CHARS,
+  },
 ): DependencyContext | null {
   const sections: string[] = [];
   const parts: DependencyContextPart[] = [];
@@ -380,12 +403,12 @@ export function buildDependencyContext(
     if (source === "") {
       continue;
     }
-    const remaining = AGENT_CONTEXT_TOTAL_CHARS - usedChars;
+    const remaining = caps.totalChars - usedChars;
     if (remaining <= 0) {
       omitted += 1;
       continue;
     }
-    const cap = Math.min(AGENT_CONTEXT_PER_DEPENDENCY_CHARS, remaining);
+    const cap = Math.min(caps.perDependencyChars, remaining);
     const truncated = source.length > cap;
     const text = truncated ? source.slice(0, cap) : source;
     usedChars += text.length;
@@ -407,7 +430,7 @@ export function buildDependencyContext(
   }
   if (omitted > 0) {
     sections.push(
-      `[ai-os: còn ${omitted} việc phụ thuộc nữa có đầu ra nhưng không được đính kèm — đã chạm trần tổng ngữ cảnh ${AGENT_CONTEXT_TOTAL_CHARS} ký tự.]`,
+      `[ai-os: còn ${omitted} việc phụ thuộc nữa có đầu ra nhưng không được đính kèm — đã chạm trần tổng ngữ cảnh ${caps.totalChars} ký tự.]`,
     );
   }
   return {
@@ -1184,7 +1207,13 @@ export class Kernel {
       let runJob = running;
       let dependencyContext: DependencyContext | null = null;
       if (planned.kind === "agent" && planned.dependsOn.length > 0) {
-        dependencyContext = buildDependencyContext(running, indexById(jobs));
+        // Trần tiêm lấy từ CẤU HÌNH (cải tiến 31): mặc định của
+        // PolicyConfig đúng bằng hai hằng số cũ nên không đặt
+        // khoá thì prompt tiêm ra y hệt trước.
+        dependencyContext = buildDependencyContext(running, indexById(jobs), {
+          perDependencyChars: config.agentContextPerDependencyChars,
+          totalChars: config.agentContextTotalChars,
+        });
         if (dependencyContext !== null) {
           runJob = { ...running, commandLine: dependencyContext.prompt };
           await this.log(
@@ -1223,7 +1252,12 @@ export class Kernel {
       ) {
         try {
           const entries = await this.deps.memoryStore.list();
-          memoryContext = buildMemoryContext(running, entries);
+          // Trần tiêm bộ nhớ cũng lấy từ CẤU HÌNH (cải tiến 31)
+          // như trần ngữ cảnh phụ thuộc ở trên.
+          memoryContext = buildMemoryContext(running, entries, {
+            perEntryChars: config.memoryPerEntryChars,
+            totalChars: config.memoryTotalChars,
+          });
         } catch (err) {
           await this.log(
             "job.memory.error",
