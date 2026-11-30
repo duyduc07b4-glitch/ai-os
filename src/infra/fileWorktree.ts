@@ -641,6 +641,11 @@ function changeIsSymlink(change: WorktreeChange): boolean {
  *   TỆP ở nguồn (trừ khi chính tệp đó cũng bị xoá trong cùng bảng
  *   kê), và nếu ở nguồn đang là THƯ MỤC thì mọi lá trong thư mục
  *   đó phải thuộc diện xoá của cùng bảng kê — ngoài ra là xung đột.
+ * - Gộp CHỌN LỌC (cải tiến 35): plan/apply nhận danh sách đường
+ *   chủ chọn — chỉ các dòng thuộc danh sách được kiểm chứng/ghi,
+ *   và "diện xoá" cho kiểm chứng hình học chỉ gồm các dòng xoá
+ *   ĐƯỢC CHỌN (dòng xoá không chọn không xảy ra trong lần gộp
+ *   này nên không che chắn cho dòng ghi nào được).
  */
 export class FileWorktreeApplier implements WorktreeApplier {
   constructor(
@@ -648,7 +653,10 @@ export class FileWorktreeApplier implements WorktreeApplier {
     private readonly maxHashBytes: number = DEFAULT_MAX_HASH_BYTES,
   ) {}
 
-  async plan(job: Job): Promise<WorktreeApplyEntry[]> {
+  async plan(
+    job: Job,
+    onlyPaths?: readonly string[],
+  ): Promise<WorktreeApplyEntry[]> {
     const source = job.worktreeSource;
     if (source === null) {
       throw new Error(
@@ -668,19 +676,50 @@ export class FileWorktreeApplier implements WorktreeApplier {
         `Không gộp được: thư mục nguồn worktree không còn là thư mục: ${source}.`,
       );
     }
+    const changes = this.selectChanges(job, onlyPaths);
     const sourceLeaves = await scanTree(source);
+    // Tập đường bị XOÁ chỉ gồm các dòng ĐƯỢC CHỌN: ở gộp chọn
+    // lọc, dòng xoá không được chọn sẽ không xảy ra trong lần
+    // gộp này, nên nó không được phép "che" cho kiểm chứng hình
+    // học của một dòng ghi được chọn (thư mục cha còn là tệp ở
+    // nguồn thì dòng ghi đó vẫn bị chặn như thường).
     const deletedPaths = new Set(
-      job.worktreeChanges
+      changes
         .filter((change) => change.kind === "deleted")
         .map((change) => change.path),
     );
     const entries: WorktreeApplyEntry[] = [];
-    for (const change of job.worktreeChanges) {
+    for (const change of changes) {
       entries.push(
         await this.planEntry(job, source, sourceLeaves, deletedPaths, change),
       );
     }
     return entries;
+  }
+
+  /**
+   * Lọc bảng kê theo DANH SÁCH CHỌN của gộp chọn lọc: vắng danh
+   * sách = toàn bộ bảng kê (đường cũ). Có danh sách mà một đường
+   * không có dòng nào trong bảng kê → ném lỗi rõ ràng: nhân đã
+   * đối chiếu từ trước, đây là chốt chặn cuối để bộ gộp không
+   * bao giờ lặng lẽ gộp thiếu so với điều chủ đã chọn.
+   */
+  private selectChanges(
+    job: Job,
+    onlyPaths?: readonly string[],
+  ): WorktreeChange[] {
+    if (onlyPaths === undefined) {
+      return job.worktreeChanges;
+    }
+    const wanted = new Set(onlyPaths);
+    for (const path of wanted) {
+      if (!job.worktreeChanges.some((change) => change.path === path)) {
+        throw new Error(
+          `Không gộp được: đường "${path}" trong danh sách chọn không có trong bảng kê thay đổi của việc ${job.id}.`,
+        );
+      }
+    }
+    return job.worktreeChanges.filter((change) => wanted.has(change.path));
   }
 
   private async planEntry(
@@ -982,7 +1021,10 @@ export class FileWorktreeApplier implements WorktreeApplier {
     return false;
   }
 
-  async apply(job: Job): Promise<WorktreeApplyResult> {
+  async apply(
+    job: Job,
+    onlyPaths?: readonly string[],
+  ): Promise<WorktreeApplyResult> {
     const source = job.worktreeSource;
     if (source === null) {
       throw new Error(
@@ -991,8 +1033,9 @@ export class FileWorktreeApplier implements WorktreeApplier {
     }
     // Tự kiểm chứng lại từ đầu ngay trước khi ghi: kế hoạch tính
     // từ trước (kể cả của chính lệnh này ở bước dry-run) không bao
-    // giờ là căn cứ để ghi — nguồn có thể vừa bị đổi xong.
-    const entries = await this.plan(job);
+    // giờ là căn cứ để ghi — nguồn có thể vừa bị đổi xong. Gộp
+    // chọn lọc cũng vậy: kiểm chứng lại đúng phần đã chọn.
+    const entries = await this.plan(job, onlyPaths);
     const blockers = entries.filter((entry) => entry.status !== "ready");
     if (blockers.length > 0) {
       throw new Error(

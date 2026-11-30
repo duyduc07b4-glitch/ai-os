@@ -101,6 +101,14 @@ export class FileJobStore implements JobStore {
         : [],
       worktreeAppliedAt:
         typeof job.worktreeAppliedAt === "string" ? job.worktreeAppliedAt : null,
+      // Hồ sơ của bản cũ (trước cải tiến 35) không có danh sách
+      // đường đã gộp chọn lọc — chuẩn hoá về [] (bảng kê chưa
+      // được gộp chọn lọc đường nào).
+      worktreeAppliedFiles: Array.isArray(job.worktreeAppliedFiles)
+        ? job.worktreeAppliedFiles.filter(
+            (path): path is string => typeof path === "string",
+          )
+        : [],
       artifacts: Array.isArray(job.artifacts) ? job.artifacts : [],
       timeoutMs: typeof job.timeoutMs === "number" ? job.timeoutMs : null,
       // Hồ sơ của bản cũ (trước cải tiến 24) không có bản đầu ra đã
