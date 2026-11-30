@@ -2,6 +2,7 @@
 // Điểm lắp ráp (composition root): nơi duy nhất nối ui -> domain -> infra.
 // Đọc cấu hình cổng chính sách từ <data>/config.json nếu có (không có thì
 // dùng cấu hình mặc định trong domain), dựng nhân, rồi giao cho CLI.
+import { writeSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Kernel } from "./domain/kernel.js";
 import {
@@ -39,6 +40,7 @@ import { ShellWorker } from "./infra/shellWorker.js";
 import { systemClock, uuidGen } from "./infra/system.js";
 import { SandboxWorkerEnvironment } from "./infra/workerEnvironment.js";
 import { runCli } from "./ui/cli.js";
+import { isVersionRequest, versionLine } from "./ui/version.js";
 
 function extractDataDir(argv: string[]): { dataDir: string; rest: string[] } {
   const idx = argv.indexOf("--data");
@@ -370,6 +372,24 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
 }
 
 const { dataDir, rest } = extractDataDir(process.argv.slice(2));
+// Yêu cầu xem phiên bản (cải tiến 36): trả lời NGAY TẠI ĐÂY, trước
+// khi nạp cấu hình và dựng bất kỳ hạ tầng nào. `ai-os --version`
+// phải chạy được ở bất kỳ thư mục nào — kể cả nơi thư mục dữ liệu
+// chưa tồn tại hoặc config.json đang hỏng; nạp cấu hình trước sẽ
+// biến một câu hỏi vô hại thành lỗi khởi động. runCli cũng tự
+// nhận diện cùng ba dạng này (cho đường gọi lập trình/test), điểm
+// khởi động chặn trước để bảo đảm tính chất trên ở tiến trình
+// thật. Ghi bằng writeSync lên fd 1 rồi thoát ngay: dòng không
+// bị cắt như khi process.exit chen vào một write chưa xả hết,
+// và ống dẫn đã đóng sớm (EPIPE) cũng chỉ là thoát 0 lặng lẽ.
+if (isVersionRequest(rest)) {
+  try {
+    writeSync(1, versionLine());
+  } catch {
+    // Đầu ra đã đóng — không còn gì để in, vẫn thoát 0.
+  }
+  process.exit(0);
+}
 let loaded: LoadedConfig;
 try {
   loaded = await loadConfig(dataDir);
