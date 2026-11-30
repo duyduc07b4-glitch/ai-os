@@ -13,12 +13,14 @@ import type {
   StopSignal,
   TraceSpan,
   TraceStore,
+  TraceExporter,
   WorkerResult,
   WorkerRunInput,
   WorkerRunner,
 } from "./ports.js";
 import { memoryEntryId } from "./memory.js";
 import { defaultPolicyConfig, type PolicyConfig } from "./policy.js";
+import { buildOtlpTracePayload } from "./tracing.js";
 
 /**
  * Worker giả định nghĩa ngay trong test (domain không được import infra —
@@ -3155,6 +3157,7 @@ describe("Kernel — ghi vết OpenTelemetry GenAI (cải tiến 29)", () => {
     workers: Partial<Record<JobKind, WorkerRunner>>,
     traceStore?: TraceStore,
     verifyWorker?: WorkerRunner,
+    traceExporter?: TraceExporter,
   ) {
     const store = new MemStore();
     const journal = new MemJournal();
@@ -3172,6 +3175,7 @@ describe("Kernel — ghi vết OpenTelemetry GenAI (cải tiến 29)", () => {
       config,
       ...(traceStore ? { traceStore } : {}),
       ...(verifyWorker ? { verifyWorker } : {}),
+      ...(traceExporter ? { traceExporter } : {}),
     });
     return { kernel, journal };
   }
@@ -3375,6 +3379,206 @@ describe("Kernel — ghi vết OpenTelemetry GenAI (cải tiến 29)", () => {
     await expect(noStore.kernel.listTraces()).rejects.toThrow(
       "chưa được lắp",
     );
+  });
+});
+
+describe("Kernel — xuất vết OTLP ra collector ngoài (cải tiến 38)", () => {
+  /** Kho vết giả trong bộ nhớ (bản riêng của describe này như quy ước các describe khác). */
+  class MemTraceStore38 implements TraceStore {
+    spans: TraceSpan[] = [];
+    async list(): Promise<TraceSpan[]> {
+      return [...this.spans];
+    }
+    async append(span: TraceSpan): Promise<void> {
+      this.spans.push(span);
+    }
+  }
+
+  /** Bộ xuất giả GHI LẠI mọi span được đẩy — để đối chiếu với kho vết. */
+  class CapturingExporter implements TraceExporter {
+    spans: TraceSpan[] = [];
+    async exportSpan(span: TraceSpan): Promise<void> {
+      this.spans.push(span);
+    }
+  }
+
+  /** Bộ xuất giả LUÔN LỖI — chứng minh xuất hỏng không làm hỏng việc. */
+  class BrokenExporter implements TraceExporter {
+    async exportSpan(): Promise<void> {
+      throw new Error("collector giả lập không tới được (dữ kiện giả cho test)");
+    }
+  }
+
+  /** Worker agent giả có báo usage và NHẠI prompt vào đầu ra — mồi cho test không-rò-nội-dung. */
+  class EchoUsageAgentWorker implements WorkerRunner {
+    async run(job: Job): Promise<WorkerResult> {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: `agent-fake: đã xử lý prompt "${job.commandLine}".`,
+        usage: { model: "model-gia-1", inputTokens: 10, outputTokens: 5 },
+      };
+    }
+  }
+
+  function makeKernel38(
+    config: PolicyConfig,
+    workers: Partial<Record<JobKind, WorkerRunner>>,
+    traceStore?: TraceStore,
+    traceExporter?: TraceExporter,
+    verifyWorker?: WorkerRunner,
+  ) {
+    const store = new MemStore();
+    const journal = new MemJournal();
+    const stop = new MemStop();
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers,
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config,
+      ...(traceStore ? { traceStore } : {}),
+      ...(traceExporter ? { traceExporter } : {}),
+      ...(verifyWorker ? { verifyWorker } : {}),
+    });
+    return { kernel, journal };
+  }
+
+  const exportOn: PolicyConfig = {
+    ...defaultPolicyConfig,
+    tracing: true,
+    tracingExport: { url: "http://localhost:4318/v1/traces", timeoutMs: 1000 },
+  };
+
+  it("(a) xuất bật: mỗi span ghi vào kho xong được đẩy qua bộ xuất — đủ cả span gốc + span con kiểm chứng, đúng thứ tự", async () => {
+    const traceStore = new MemTraceStore38();
+    const exporter = new CapturingExporter();
+    const { kernel } = makeKernel38(
+      exportOn,
+      { shell: new FakeWorker() },
+      traceStore,
+      exporter,
+      new FakeWorker(),
+    );
+    await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo xin-chao-gia",
+      verifyCommand: "grep -q xin-chao",
+    });
+    await kernel.runHeartbeat(1);
+    expect(traceStore.spans).toHaveLength(2);
+    // Bộ xuất nhận đúng các span của kho, cùng thứ tự ghi.
+    expect(exporter.spans).toEqual(traceStore.spans);
+    expect(exporter.spans[0]?.parentSpanId).toBeUndefined();
+    expect(exporter.spans[1]?.parentSpanId).toBe(exporter.spans[0]?.spanId);
+  });
+
+  it("(b) payload xuất KHÔNG chứa nội dung prompt/đầu ra — đường xuất giữ nguyên content capture TẮT", async () => {
+    const traceStore = new MemTraceStore38();
+    const exporter = new CapturingExporter();
+    const { kernel } = makeKernel38(
+      exportOn,
+      { agent: new EchoUsageAgentWorker() },
+      traceStore,
+      exporter,
+    );
+    await kernel.enqueue({
+      title: "Việc agent bí mật giả",
+      kind: "agent",
+      commandLine: "PROMPT-BI-MAT-GIA-67890",
+    });
+    await kernel.runHeartbeat(1);
+    expect(exporter.spans).toHaveLength(1);
+    const payloadJson = JSON.stringify(
+      exporter.spans.map((span) => buildOtlpTracePayload(span)),
+    );
+    expect(payloadJson).not.toContain("PROMPT-BI-MAT-GIA-67890");
+    expect(payloadJson).not.toContain("đã xử lý prompt");
+    // Payload vẫn mang đủ siêu dữ liệu để collector dùng:
+    expect(payloadJson).toContain("invoke_agent");
+    expect(payloadJson).toContain("model-gia-1");
+  });
+
+  it("(c) bộ xuất LỖI: việc vẫn done, nhật ký có job.trace.export_failed cho TỪNG span, không có job.trace.error", async () => {
+    const traceStore = new MemTraceStore38();
+    const { kernel, journal } = makeKernel38(
+      exportOn,
+      { shell: new FakeWorker() },
+      traceStore,
+      new BrokenExporter(),
+      new FakeWorker(),
+    );
+    await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo xac-minh",
+      verifyCommand: "grep -q xac",
+    });
+    const summaries = await kernel.runHeartbeat(1);
+    expect(summaries[0]?.ran).toBe(1);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    // File vết tại chỗ vẫn đủ 2 span — chỉ đường ra ngoài hỏng.
+    expect(traceStore.spans).toHaveLength(2);
+    const exportFailures = journal.entries.filter(
+      (entry) => entry.event === "job.trace.export_failed",
+    );
+    expect(exportFailures).toHaveLength(2);
+    expect(exportFailures[0]?.message).toContain("collector giả lập");
+    expect(
+      journal.entries.filter((entry) => entry.event === "job.trace.error"),
+    ).toEqual([]);
+  });
+
+  it("(d) cấu hình tracingExport vắng/null (dù bộ xuất được lắp): không span nào được xuất, kho vẫn ghi như thường", async () => {
+    const traceStore = new MemTraceStore38();
+    const exporter = new CapturingExporter();
+    const { kernel } = makeKernel38(
+      { ...defaultPolicyConfig, tracing: true },
+      { shell: new FakeWorker() },
+      traceStore,
+      exporter,
+    );
+    await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo khong-xuat",
+    });
+    await kernel.runHeartbeat(1);
+    expect(traceStore.spans).toHaveLength(1);
+    expect(exporter.spans).toEqual([]);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+  });
+
+  it("(d2) cấu hình xuất bật nhưng KHÔNG lắp bộ xuất: việc chạy bình thường, kho vẫn ghi, không lỗi", async () => {
+    const traceStore = new MemTraceStore38();
+    const { kernel, journal } = makeKernel38(
+      exportOn,
+      { shell: new FakeWorker() },
+      traceStore,
+      undefined,
+    );
+    await kernel.enqueue({
+      title: "Việc shell giả",
+      kind: "shell",
+      commandLine: "echo khong-bo-xuat",
+    });
+    await kernel.runHeartbeat(1);
+    expect(traceStore.spans).toHaveLength(1);
+    const jobs = await kernel.listJobs();
+    expect(jobs[0]?.status).toBe("done");
+    expect(
+      journal.entries.filter(
+        (entry) => entry.event === "job.trace.export_failed",
+      ),
+    ).toEqual([]);
   });
 });
 

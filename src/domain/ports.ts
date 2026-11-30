@@ -241,6 +241,26 @@ export interface TraceStore {
   readWarning?(): string | null;
 }
 
+/**
+ * Cổng XUẤT VẾT ra hệ quan trắc bên ngoài (cải tiến 38): đẩy
+ * MỘT span đã ghi vào kho vết tới một collector OTLP qua HTTP
+ * (cài đặt HTTP ở infra — xem infra/httpTraceExporter.ts; bộ
+ * dựng payload OTLP/JSON thuần ở domain/tracing.ts). Nhân gọi
+ * cổng này SAU khi span đã nằm an toàn trong kho vết, và chỉ
+ * khi cấu hình PolicyConfig.tracingExport khác null (điểm lắp
+ * ráp cũng chỉ dựng bộ xuất khi cấu hình bật — vắng cấu hình
+ * thì cổng này không được gọi và không kết nối mạng nào mở).
+ * Hợp đồng lỗi: cài đặt NÉM lỗi khi xuất hỏng (mạng, collector
+ * từ chối, quá timeout) — nhân bắt lỗi đó và nuốt thành sự
+ * kiện nhật ký job.trace.export_failed; xuất hỏng KHÔNG BAO
+ * GIỜ đổi kết cục lần chạy. Mỗi span tối đa MỘT lần thử:
+ * cài đặt không được thử lại âm thầm bên trong.
+ */
+export interface TraceExporter {
+  /** Đẩy một span tới collector; ném lỗi khi lần đẩy này hỏng. */
+  exportSpan(span: TraceSpan): Promise<void>;
+}
+
 /** Trí nhớ của OS: nhật ký chỉ-ghi-thêm (append-only), không sửa không xoá. */
 export interface Journal {
   append(entry: JournalEntry): Promise<void>;

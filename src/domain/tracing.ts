@@ -361,3 +361,121 @@ export function summarizeTraceUsage(spans: TraceSpan[]): TraceUsageSummary {
   }
   return { jobs, totals };
 }
+
+// ---------------------------------------------------------------------------
+// XUẤT VẾT KIỂU OTLP/JSON (cải tiến 38): dịch MỘT span của file
+// vết sang đúng cấu trúc tối thiểu mà một collector OTLP
+// (Jaeger, Grafana Tempo, OpenTelemetry Collector...) nhận qua
+// HTTP POST /v1/traces: { resourceSpans: [ { resource, scopeSpans:
+// [ { scope, spans } ] } ] }. Đây là chỗ DUY NHẤT hình dạng phẳng
+// có chủ đích của file vết (thuộc tính là object key→value, kind
+// là chuỗi "internal", status.code là chuỗi "STATUS_CODE_*") được
+// dịch sang hình dạng OTLP chuẩn (thuộc tính là mảng {key, value}
+// có kiểu, kind là số enum SPAN_KIND_INTERNAL = 1, status.code là
+// số enum STATUS_CODE_OK = 1 / STATUS_CODE_ERROR = 2, số nguyên
+// trong value mã hoá dạng CHUỖI như protobuf JSON quy định cho
+// int64). traceId/spanId giữ nguyên hex thường như OTLP/JSON vẫn
+// dùng. Hàm THUẦN: nhân/infra gọi nó cho từng span rồi POST đi —
+// payload chứa đúng những gì span chứa, nên nguyên tắc content
+// capture TẮT của cải tiến 29 áp nguyên cho đường xuất.
+// ---------------------------------------------------------------------------
+
+/** Giá trị thuộc tính kiểu OTLP/JSON: đúng một trong các trường *Value theo kiểu của giá trị gốc. */
+export interface OtlpAttributeValue {
+  stringValue?: string;
+  intValue?: string;
+  doubleValue?: number;
+  boolValue?: boolean;
+}
+
+/** Một cặp khoá–giá trị thuộc tính kiểu OTLP/JSON. */
+export interface OtlpKeyValue {
+  key: string;
+  value: OtlpAttributeValue;
+}
+
+/** Một span ở hình dạng OTLP/JSON chuẩn (khác hình dạng phẳng của file vết — xem đầu mục này). */
+export interface OtlpSpan {
+  traceId: string;
+  spanId: string;
+  /** Chỉ span con (bước kiểm chứng) mới có — span gốc vắng hẳn như trong file vết. */
+  parentSpanId?: string;
+  name: string;
+  /** SPAN_KIND_INTERNAL = 1: ai-os luôn chạy việc như tiến trình con cục bộ. */
+  kind: 1;
+  startTimeUnixNano: string;
+  endTimeUnixNano: string;
+  attributes: OtlpKeyValue[];
+  /** STATUS_CODE_OK = 1 / STATUS_CODE_ERROR = 2 (số enum như protobuf JSON). */
+  status: { code: 1 | 2 };
+}
+
+/** Toàn bộ thân POST /v1/traces cho MỘT span (một resourceSpans, một scopeSpans, một span). */
+export interface OtlpTracePayload {
+  resourceSpans: {
+    resource: { attributes: OtlpKeyValue[] };
+    scopeSpans: {
+      scope: { name: string };
+      spans: OtlpSpan[];
+    }[];
+  }[];
+}
+
+/** Tên scope đo lường (instrumentation scope) của ai-os trong payload OTLP. */
+export const AI_OS_OTLP_SCOPE_NAME = "ai-os";
+
+/** Dịch một giá trị thuộc tính phẳng của file vết sang giá trị có kiểu của OTLP. */
+function toOtlpAttributeValue(
+  value: string | number | boolean,
+): OtlpAttributeValue {
+  if (typeof value === "string") {
+    return { stringValue: value };
+  }
+  if (typeof value === "boolean") {
+    return { boolValue: value };
+  }
+  // Số nguyên (mọi thuộc tính số của ai-os đều nguyên: độ dài
+  // ký tự, mã thoát, số token) → intValue dạng chuỗi như
+  // protobuf JSON mã hoá int64; số lẻ (không xảy ra với span
+  // ai-os hiện tại) → doubleValue để không lặng lẽ làm tròn.
+  return Number.isInteger(value)
+    ? { intValue: String(value) }
+    : { doubleValue: value };
+}
+
+/**
+ * Dựng payload OTLP/JSON cho MỘT span của file vết. Resource
+ * chỉ khai tối thiểu `service.name = "ai-os"` — đủ để collector
+ * phân loại nguồn; ai-os không bịa thêm thuộc tính resource
+ * (host, version...) mà tầng này không có nguồn tin cậy.
+ */
+export function buildOtlpTracePayload(span: TraceSpan): OtlpTracePayload {
+  const otlpSpan: OtlpSpan = {
+    traceId: span.traceId,
+    spanId: span.spanId,
+    ...(span.parentSpanId !== undefined
+      ? { parentSpanId: span.parentSpanId }
+      : {}),
+    name: span.name,
+    kind: 1,
+    startTimeUnixNano: span.startTimeUnixNano,
+    endTimeUnixNano: span.endTimeUnixNano,
+    attributes: Object.entries(span.attributes).map(([key, value]) => ({
+      key,
+      value: toOtlpAttributeValue(value),
+    })),
+    status: { code: span.status.code === "STATUS_CODE_OK" ? 1 : 2 },
+  };
+  return {
+    resourceSpans: [
+      {
+        resource: {
+          attributes: [
+            { key: "service.name", value: { stringValue: "ai-os" } },
+          ],
+        },
+        scopeSpans: [{ scope: { name: AI_OS_OTLP_SCOPE_NAME }, spans: [otlpSpan] }],
+      },
+    ],
+  };
+}

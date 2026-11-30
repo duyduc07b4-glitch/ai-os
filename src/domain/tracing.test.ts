@@ -4,6 +4,7 @@
 // (span không bao giờ chứa nội dung prompt/đầu ra).
 import type { TraceSpan } from "./ports.js";
 import {
+  buildOtlpTracePayload,
   buildRunSpans,
   deriveSpanId,
   deriveTraceId,
@@ -252,5 +253,100 @@ describe("tracing — tổng hợp token theo việc (summarizeTraceUsage)", () 
       inputTokens: 0,
       outputTokens: 0,
     });
+  });
+});
+
+describe("tracing — dựng payload OTLP/JSON để xuất (cải tiến 38)", () => {
+  it("cấu trúc tối thiểu resourceSpans → scopeSpans → spans; span giữ traceId/spanId/name/mốc nano", () => {
+    const span = firstSpan(
+      buildRunSpans(
+        baseInput({
+          usage: { model: "model-gia-1", inputTokens: 120, outputTokens: 45 },
+        }),
+      ),
+    );
+    const payload = buildOtlpTracePayload(span);
+    expect(payload.resourceSpans).toHaveLength(1);
+    const resource = payload.resourceSpans[0];
+    expect(resource?.resource.attributes).toEqual([
+      { key: "service.name", value: { stringValue: "ai-os" } },
+    ]);
+    expect(resource?.scopeSpans).toHaveLength(1);
+    expect(resource?.scopeSpans[0]?.scope.name).toBe("ai-os");
+    const spans = resource?.scopeSpans[0]?.spans ?? [];
+    expect(spans).toHaveLength(1);
+    const otlpSpan = spans[0];
+    expect(otlpSpan?.traceId).toBe(span.traceId);
+    expect(otlpSpan?.spanId).toBe(span.spanId);
+    expect(otlpSpan?.name).toBe("execute_tool");
+    expect(otlpSpan?.kind).toBe(1);
+    expect(otlpSpan?.startTimeUnixNano).toBe(span.startTimeUnixNano);
+    expect(otlpSpan?.endTimeUnixNano).toBe(span.endTimeUnixNano);
+    // Span gốc: parentSpanId vắng hẳn (không null, không chuỗi rỗng).
+    expect(otlpSpan).not.toHaveProperty("parentSpanId");
+    // Trạng thái OK → mã enum số 1.
+    expect(otlpSpan?.status).toEqual({ code: 1 });
+  });
+
+  it("thuộc tính dịch đúng kiểu: chuỗi → stringValue, số nguyên → intValue dạng chuỗi, boolean → boolValue", () => {
+    const span = firstSpan(
+      buildRunSpans(
+        baseInput({
+          usage: { model: "model-gia-1", inputTokens: 120, outputTokens: 45 },
+        }),
+      ),
+    );
+    const otlpSpan =
+      buildOtlpTracePayload(span).resourceSpans[0]?.scopeSpans[0]?.spans[0];
+    const byKey = new Map(
+      (otlpSpan?.attributes ?? []).map((attr) => [attr.key, attr.value]),
+    );
+    expect(byKey.get("gen_ai.operation.name")).toEqual({
+      stringValue: "execute_tool",
+    });
+    expect(byKey.get("gen_ai.request.model")).toEqual({
+      stringValue: "model-gia-1",
+    });
+    expect(byKey.get("gen_ai.usage.input_tokens")).toEqual({
+      intValue: "120",
+    });
+    expect(byKey.get("gen_ai.usage.output_tokens")).toEqual({
+      intValue: "45",
+    });
+    expect(byKey.get("ai_os.exit_code")).toEqual({ intValue: "0" });
+    expect(byKey.get("ai_os.prompt.chars")).toEqual({ intValue: "12" });
+  });
+
+  it("span con kiểm chứng mang parentSpanId trỏ về span gốc + ai_os.verify boolValue; span lỗi → status code 2", () => {
+    const spans = buildRunSpans(
+      baseInput({
+        ok: false,
+        verifyFailed: true,
+        verify: {
+          startedAt: "2026-11-30T01:00:01.000Z",
+          finishedAt: "2026-11-30T01:00:02.000Z",
+          ok: false,
+          exitCode: 1,
+        },
+      }),
+    );
+    expect(spans).toHaveLength(2);
+    const root = firstSpan(spans);
+    const child = spans[1];
+    if (!child) {
+      throw new Error("Phải có span con kiểm chứng.");
+    }
+    const rootPayload =
+      buildOtlpTracePayload(root).resourceSpans[0]?.scopeSpans[0]?.spans[0];
+    expect(rootPayload?.status).toEqual({ code: 2 });
+    const childPayload =
+      buildOtlpTracePayload(child).resourceSpans[0]?.scopeSpans[0]?.spans[0];
+    expect(childPayload?.parentSpanId).toBe(root.spanId);
+    expect(childPayload?.traceId).toBe(root.traceId);
+    const childAttrs = new Map(
+      (childPayload?.attributes ?? []).map((attr) => [attr.key, attr.value]),
+    );
+    expect(childAttrs.get("ai_os.verify")).toEqual({ boolValue: true });
+    expect(childPayload?.status).toEqual({ code: 2 });
   });
 });

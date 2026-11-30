@@ -189,6 +189,30 @@ export interface PolicyConfig {
    */
   tracing: boolean;
   /**
+   * Đường XUẤT VẾT ra hệ quan trắc bên ngoài (cải tiến 38 — xem
+   * domain/tracing.ts + cổng TraceExporter ở domain/ports.ts):
+   * null (mặc định) = KHÔNG xuất — span chỉ ghi vào file vết tại
+   * chỗ như cải tiến 29, và điểm lắp ráp không dựng bộ xuất nào
+   * nên không một kết nối mạng nào được mở vì vết. Khi chủ đặt
+   * một object {url, timeoutMs} trong config.json, mỗi span sau
+   * khi ghi vào kho vết được nhân đẩy thêm tới `url` bằng HTTP
+   * POST ở định dạng OTLP/JSON chuẩn (collector OTLP nào cũng
+   * nhận: Jaeger, Grafana Tempo, OpenTelemetry Collector...).
+   * timeoutMs vắng trong file thì điểm lắp ráp điền mặc định
+   * TRACING_EXPORT_DEFAULT_TIMEOUT_MS sau khi kiểm hợp lệ bằng
+   * findInvalidTracingExport (URL phải là http/https parse
+   * được, timeout là số nguyên trong khoảng
+   * TRACING_EXPORT_TIMEOUT_RANGE) — giá trị lạ là
+   * ConfigFileError dừng khởi động như mọi khoá cấu hình khác.
+   * Xuất là lớp PHỤ tuyệt đối: tối đa MỘT lần thử mỗi span,
+   * không thử lại âm thầm; lỗi mạng/collector/timeout chỉ sinh
+   * sự kiện nhật ký job.trace.export_failed, KHÔNG BAO GIỜ đổi
+   * kết cục lần chạy. Và nguyên tắc content capture TẮT của
+   * cải tiến 29 áp nguyên cho đường xuất: payload chỉ chứa
+   * đúng những gì span chứa — siêu dữ liệu, không nội dung.
+   */
+  tracingExport: TracingExportConfig | null;
+  /**
    * Trần ký tự đầu ra của MỖI việc phụ thuộc được tiêm vào prompt
    * của việc agent (cải tiến 31 — trước là hằng số
    * AGENT_CONTEXT_PER_DEPENDENCY_CHARS trong domain/kernel.ts):
@@ -261,6 +285,7 @@ export const defaultPolicyConfig: PolicyConfig = {
   outputFilter: true,
   agentMemory: false,
   tracing: false,
+  tracingExport: null,
   agentContextPerDependencyChars: 3_000,
   agentContextTotalChars: 8_000,
   memoryPerEntryChars: 1_000,
@@ -317,6 +342,103 @@ export function findInvalidInjectionCap(
     }
   }
   return null;
+}
+
+/**
+ * Cấu hình ĐƯỜNG XUẤT VẾT OTLP (cải tiến 38) SAU KHI đã kiểm
+ * hợp lệ + điền mặc định ở điểm lắp ráp: `url` là địa chỉ
+ * HTTP/HTTPS của collector nhận OTLP/JSON (thường kết thúc
+ * bằng /v1/traces, ví dụ http://localhost:4318/v1/traces của
+ * OpenTelemetry Collector chạy cục bộ); `timeoutMs` là trần
+ * chờ cho MỖI lần POST một span — quá trần thì lần xuất đó
+ * tính là hỏng (sự kiện job.trace.export_failed), không thử
+ * lại. Hình dạng THÔ trong config.json cho phép vắng
+ * timeoutMs; hình dạng đã chuẩn hoá ở đây luôn có đủ hai
+ * trường (xem normalizeTracingExport).
+ */
+export interface TracingExportConfig {
+  url: string;
+  timeoutMs: number;
+}
+
+/** Trần chờ mặc định cho một lần POST xuất vết khi config.json không đặt timeoutMs (5 giây). */
+export const TRACING_EXPORT_DEFAULT_TIMEOUT_MS = 5_000;
+
+/**
+ * Khoảng hợp lệ của timeoutMs đường xuất vết: tối thiểu
+ * 100ms (nhỏ hơn thì ngay cả collector cục bộ cũng khó trả
+ * lời kịp — gần như chắc chắn là gõ nhầm), tối đa 60.000ms
+ * (lớn hơn thì một collector treo sẽ ghim chu kỳ của nhân
+ * quá lâu cho một lớp quan trắc phụ — xuất vết không bao giờ
+ * đáng chờ một phút). Điểm lắp ráp dùng đúng khoảng này để
+ * kiểm config.json (xem findInvalidTracingExport).
+ */
+export const TRACING_EXPORT_TIMEOUT_RANGE = { min: 100, max: 60_000 };
+
+/**
+ * Kiểm giá trị THÔ của khoá "tracingExport" trong config.json:
+ * trả về mô tả vấn đề ĐẦU TIÊN gặp (chuỗi ngắn để điểm lắp ráp
+ * nhúng vào ConfigFileError nêu rõ trường), hoặc null khi hợp
+ * lệ. Hợp lệ gồm cả hai dạng "tắt": vắng hẳn (undefined) và
+ * null tường minh. Khi là object: `url` bắt buộc là chuỗi
+ * parse được thành URL http/https; `timeoutMs` vắng thì hợp
+ * lệ (điểm lắp ráp điền mặc định), có mặt thì phải là số
+ * nguyên trong TRACING_EXPORT_TIMEOUT_RANGE. Hàm thuần để
+ * kiểm thử độc lập, cùng tiền lệ findInvalidInjectionCap.
+ */
+export function findInvalidTracingExport(value: unknown): string | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== "object" || Array.isArray(value)) {
+    return 'phải là một object { "url": ..., "timeoutMs": ... } hoặc null (null/vắng = không xuất vết)';
+  }
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.url !== "string" || raw.url.length === 0) {
+    return '"url" phải là một chuỗi địa chỉ collector OTLP (ví dụ "http://localhost:4318/v1/traces")';
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(raw.url);
+  } catch {
+    return `"url" không parse được thành URL hợp lệ: ${JSON.stringify(raw.url)}`;
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    return `"url" phải dùng giao thức http hoặc https — hiện tại: ${JSON.stringify(raw.url)}`;
+  }
+  if (raw.timeoutMs !== undefined) {
+    if (
+      typeof raw.timeoutMs !== "number" ||
+      !Number.isInteger(raw.timeoutMs) ||
+      raw.timeoutMs < TRACING_EXPORT_TIMEOUT_RANGE.min ||
+      raw.timeoutMs > TRACING_EXPORT_TIMEOUT_RANGE.max
+    ) {
+      return `"timeoutMs" phải là một số nguyên từ ${TRACING_EXPORT_TIMEOUT_RANGE.min} tới ${TRACING_EXPORT_TIMEOUT_RANGE.max} (mili-giây chờ mỗi lần POST xuất vết) — giá trị hiện tại: ${JSON.stringify(raw.timeoutMs)}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Chuẩn hoá giá trị THÔ của khoá "tracingExport" (đã qua
+ * findInvalidTracingExport) thành TracingExportConfig | null:
+ * null/vắng → null (không xuất); object hợp lệ → đủ hai
+ * trường, timeoutMs vắng được điền
+ * TRACING_EXPORT_DEFAULT_TIMEOUT_MS. Điểm lắp ráp gọi hàm
+ * này ngay sau bước kiểm để PolicyConfig mà nhân nhận luôn
+ * mang hình dạng đã chuẩn hoá.
+ */
+export function normalizeTracingExport(
+  value: unknown,
+): TracingExportConfig | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const raw = value as { url: string; timeoutMs?: number };
+  return {
+    url: raw.url,
+    timeoutMs: raw.timeoutMs ?? TRACING_EXPORT_DEFAULT_TIMEOUT_MS,
+  };
 }
 
 export type PolicyDecision =

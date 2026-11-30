@@ -3,8 +3,12 @@ import {
   defaultPolicyConfig,
   evaluateJob,
   findInvalidInjectionCap,
+  findInvalidTracingExport,
   INJECTION_CAP_RANGES,
+  normalizeTracingExport,
   planCycle,
+  TRACING_EXPORT_DEFAULT_TIMEOUT_MS,
+  TRACING_EXPORT_TIMEOUT_RANGE,
   type PolicyConfig,
 } from "./policy.js";
 
@@ -240,6 +244,93 @@ describe("trần tiêm vào prompt agent (cải tiến 31) — mặc định + k
       expect(invalid?.field).toBe(field);
       expect(invalid?.min).toBe(INJECTION_CAP_RANGES[field].min);
       expect(invalid?.max).toBe(INJECTION_CAP_RANGES[field].max);
+    }
+  });
+});
+
+describe("đường xuất vết OTLP (cải tiến 38) — mặc định tắt + kiểm hợp lệ", () => {
+  it("mặc định trong defaultPolicyConfig là null (không xuất)", () => {
+    expect(defaultPolicyConfig.tracingExport).toBeNull();
+  });
+
+  it("(e) vắng hẳn và null tường minh đều hợp lệ (dạng tắt); chuẩn hoá → null", () => {
+    expect(findInvalidTracingExport(undefined)).toBeNull();
+    expect(findInvalidTracingExport(null)).toBeNull();
+    expect(normalizeTracingExport(undefined)).toBeNull();
+    expect(normalizeTracingExport(null)).toBeNull();
+  });
+
+  it("object hợp lệ qua kiểm; chuẩn hoá điền timeout mặc định khi vắng, giữ nguyên khi có", () => {
+    expect(
+      findInvalidTracingExport({ url: "http://localhost:4318/v1/traces" }),
+    ).toBeNull();
+    expect(
+      normalizeTracingExport({ url: "http://localhost:4318/v1/traces" }),
+    ).toEqual({
+      url: "http://localhost:4318/v1/traces",
+      timeoutMs: TRACING_EXPORT_DEFAULT_TIMEOUT_MS,
+    });
+    expect(
+      normalizeTracingExport({
+        url: "https://collector.example.com:4318/v1/traces",
+        timeoutMs: 2500,
+      }),
+    ).toEqual({
+      url: "https://collector.example.com:4318/v1/traces",
+      timeoutMs: 2500,
+    });
+    // Hai đầu khoảng timeout đều hợp lệ:
+    expect(
+      findInvalidTracingExport({
+        url: "http://localhost:4318/v1/traces",
+        timeoutMs: TRACING_EXPORT_TIMEOUT_RANGE.min,
+      }),
+    ).toBeNull();
+    expect(
+      findInvalidTracingExport({
+        url: "http://localhost:4318/v1/traces",
+        timeoutMs: TRACING_EXPORT_TIMEOUT_RANGE.max,
+      }),
+    ).toBeNull();
+  });
+
+  it("(e) URL sai bị bắt: không phải chuỗi, rỗng, không parse được, giao thức lạ, thiếu url", () => {
+    const badUrls: unknown[] = [
+      { url: 4318 },
+      { url: "" },
+      { url: "khong-phai-url" },
+      { url: "ftp://localhost:4318/v1/traces" },
+      { timeoutMs: 1000 },
+      "http://localhost:4318/v1/traces",
+      ["http://localhost:4318/v1/traces"],
+    ];
+    for (const bad of badUrls) {
+      const problem = findInvalidTracingExport(bad);
+      expect(problem).not.toBeNull();
+      expect(typeof problem).toBe("string");
+    }
+    expect(findInvalidTracingExport({ url: "khong-phai-url" })).toContain(
+      '"url"',
+    );
+  });
+
+  it("(e) timeoutMs sai bị bắt: 0, dưới min, trên max, số lẻ, chuỗi", () => {
+    const badTimeouts: unknown[] = [
+      { url: "http://localhost:4318/v1/traces", timeoutMs: 0 },
+      {
+        url: "http://localhost:4318/v1/traces",
+        timeoutMs: TRACING_EXPORT_TIMEOUT_RANGE.min - 1,
+      },
+      {
+        url: "http://localhost:4318/v1/traces",
+        timeoutMs: TRACING_EXPORT_TIMEOUT_RANGE.max + 1,
+      },
+      { url: "http://localhost:4318/v1/traces", timeoutMs: 1500.5 },
+      { url: "http://localhost:4318/v1/traces", timeoutMs: "5000" },
+    ];
+    for (const bad of badTimeouts) {
+      const problem = findInvalidTracingExport(bad);
+      expect(problem).toContain('"timeoutMs"');
     }
   });
 });
