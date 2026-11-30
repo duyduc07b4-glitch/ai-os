@@ -1508,3 +1508,148 @@ describe("CLI — cờ xem phiên bản --version / -v / version (cải tiến 3
     expect(out.text()).toContain("AI OS v0.8 — hệ điều hành cho đội agent tự hành");
   });
 });
+
+describe("CLI — nhiều hàng đợi: add --queue / list / status (cải tiến 47)", () => {
+  const config47: PolicyConfig = {
+    ...defaultPolicyConfig,
+    queues: {
+      batch: { maxJobsPerCycle: 1, budgetPerCycle: 100 },
+      urgent: { maxJobsPerCycle: 5, budgetPerCycle: 5 },
+    },
+  };
+
+  function makeDeps47(journal: MemJournal): CliDeps {
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const stop: StopSignal = { isStopped: async () => false };
+    const kernel = new Kernel({
+      store: new MemStore(),
+      journal,
+      stopSignal: stop,
+      workers: {},
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: config47,
+    });
+    const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+    return {
+      kernel,
+      journal,
+      hasher,
+      config: config47,
+      isStopped: async () => false,
+      engageStop: async () => {},
+      releaseStop: async () => {},
+      dashboardToken: null,
+    };
+  }
+
+  it("add --queue batch: việc vào đúng hàng đợi; thông điệp nạp hiện tên hàng đợi", async () => {
+    const deps = makeDeps47(new MemJournal());
+    const out = collect();
+    expect(
+      await runCli(
+        ["add", "--title", "Việc lô", "--cmd", "echo lo", "--queue", "batch"],
+        deps,
+        out.out,
+      ),
+    ).toBe(0);
+    expect(out.text()).toContain('hàng đợi "batch"');
+    const jobs = await deps.kernel.listJobs();
+    expect(jobs[0]?.queue).toBe("batch");
+  });
+
+  it("add không có --queue: việc vào hàng đợi mặc định, thông điệp không nhắc hàng đợi", async () => {
+    const deps = makeDeps47(new MemJournal());
+    const out = collect();
+    expect(
+      await runCli(
+        ["add", "--title", "Việc thường", "--cmd", "echo thuong"],
+        deps,
+        out.out,
+      ),
+    ).toBe(0);
+    expect(out.text()).not.toContain("hàng đợi");
+    const jobs = await deps.kernel.listJobs();
+    expect(jobs[0]?.queue).toBe("default");
+  });
+
+  it("add --queue vào hàng đợi chưa khai báo: thoát 1 với lỗi rõ ràng, không tạo việc", async () => {
+    const deps = makeDeps47(new MemJournal());
+    const out = collect();
+    expect(
+      await runCli(
+        ["add", "--title", "Việc mồ côi", "--cmd", "echo x", "--queue", "ghost"],
+        deps,
+        out.out,
+      ),
+    ).toBe(1);
+    expect(out.text()).toContain('hàng đợi "ghost" chưa được khai báo');
+    expect(await deps.kernel.listJobs()).toHaveLength(0);
+  });
+
+  it("list: việc ở hàng đợi có tên hiện nhãn hàng đợi; việc ở \"default\" giữ nguyên dòng như trước", async () => {
+    const deps = makeDeps47(new MemJournal());
+    await deps.kernel.enqueue({
+      title: "Việc lô",
+      kind: "mock",
+      commandLine: "echo lo",
+      queue: "batch",
+    });
+    await deps.kernel.enqueue({
+      title: "Việc thường",
+      kind: "mock",
+      commandLine: "echo thuong",
+    });
+    const out = collect();
+    expect(await runCli(["list"], deps, out.out)).toBe(0);
+    const lines = out.text().split("\n");
+    const batchLine = lines.find((l) => l.includes("Việc lô"));
+    const defaultLine = lines.find((l) => l.includes("Việc thường"));
+    expect(batchLine).toContain("hàng đợi: batch");
+    expect(defaultLine).not.toContain("hàng đợi:");
+  });
+
+  it("status: có mục thống kê theo hàng đợi kèm trần hiệu lực khi cấu hình có nhiều hàng đợi", async () => {
+    const deps = makeDeps47(new MemJournal());
+    await deps.kernel.enqueue({
+      title: "Việc lô",
+      kind: "mock",
+      commandLine: "echo lo",
+      queue: "batch",
+    });
+    await deps.kernel.enqueue({
+      title: "Việc thường",
+      kind: "mock",
+      commandLine: "echo thuong",
+    });
+    const out = collect();
+    expect(await runCli(["status"], deps, out.out)).toBe(0);
+    expect(out.text()).toContain("Thống kê theo hàng đợi:");
+    expect(out.text()).toContain('hàng đợi "batch": tổng 1 việc');
+    expect(out.text()).toContain("trần mỗi chu kỳ: tối đa 1 việc, ngân sách 100");
+    expect(out.text()).toContain('hàng đợi "urgent": tổng 0 việc');
+    // Dòng chi tiết việc cũng ghi hàng đợi cho việc ngoài mặc định:
+    expect(out.text()).toContain("    hàng đợi: batch");
+  });
+
+  it("status với cấu hình một hàng đợi (mặc định): KHÔNG có mục thống kê theo hàng đợi — đầu ra như trước", async () => {
+    const deps = makeDeps(new MemJournal());
+    await deps.kernel.enqueue({
+      title: "Việc thường",
+      kind: "mock",
+      commandLine: "echo thuong",
+    });
+    const out = collect();
+    expect(await runCli(["status"], deps, out.out)).toBe(0);
+    expect(out.text()).not.toContain("Thống kê theo hàng đợi:");
+  });
+
+  it("help có mô tả --queue", async () => {
+    const deps = makeDeps(new MemJournal());
+    const out = collect();
+    expect(await runCli(["help"], deps, out.out)).toBe(0);
+    expect(out.text()).toContain("--queue <tên>");
+  });
+});

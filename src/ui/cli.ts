@@ -3,7 +3,11 @@
 // không chạm thẳng vào infra; điểm lắp ráp (main.ts) nối dây.
 import { resolve } from "node:path";
 import { parseCronExpression } from "../domain/cron.js";
-import { formatTimeoutSeconds, type JobKind } from "../domain/job.js";
+import {
+  DEFAULT_QUEUE_NAME,
+  formatTimeoutSeconds,
+  type JobKind,
+} from "../domain/job.js";
 import { verifyChain } from "../domain/journalChain.js";
 import { memoryEntryId } from "../domain/memory.js";
 import {
@@ -54,7 +58,7 @@ Lệnh:
       [--priority <n>] [--retries <n>] [--timeout <giây>]
       [--after <jobId>]... [--every <khoảng> | --at <thời điểm> | --daily <HH:MM>
       | --weekly <thứ> <HH:MM> | --monthly <ngày> <HH:MM> | --cron "<biểu thức>"]
-      [--worktree <thư-mục-nguồn>] [--verify "<lệnh kiểm chứng>"]
+      [--worktree <thư-mục-nguồn>] [--verify "<lệnh kiểm chứng>"] [--queue <tên>]
                                   Thêm một việc vào hàng đợi (priority càng
                                   lớn càng chạy trước; retries = số lần thử
                                   lại tối đa khi thất bại; --timeout <giây> =
@@ -121,6 +125,22 @@ Lệnh:
                                   kiện job.rescheduled.wallclock); failed
                                   hết lượt thử lại thì dừng hẳn như các
                                   lịch khác.
+                                  --queue <tên> đặt việc vào HÀNG ĐỢI có
+                                  tên đó (không đặt = hàng đợi mặc định
+                                  "default", hành vi như trước). Mỗi hàng
+                                  đợi có TRẦN RIÊNG mỗi chu kỳ (số việc +
+                                  ngân sách) khai trong config.json ở khoá
+                                  "queues"; trần toàn cục của OS vẫn là
+                                  trần trên cùng cho tổng mọi hàng đợi.
+                                  Việc được chọn theo VÒNG TRÒN giữa các
+                                  hàng đợi còn chỗ (mỗi vòng mỗi hàng đợi
+                                  tối đa một việc) — một hàng đợi đông
+                                  việc không chết đói các hàng đợi khác;
+                                  trong từng hàng đợi, ưu tiên vẫn quyết
+                                  định thứ tự. Hàng đợi có tên phải được
+                                  khai báo trước trong cấu hình — nạp
+                                  việc vào hàng đợi chưa khai báo bị từ
+                                  chối ngay kèm danh sách hàng đợi đang có.
                                   --worktree <thư-mục-nguồn> biến việc thành
                                   việc WORKTREE (kiểu git worktree): mỗi lần
                                   chạy, OS sao chép thư mục nguồn thành một
@@ -592,6 +612,12 @@ async function cmdAdd(
   // createJob chuẩn hoá chuỗi rỗng thành "không có lệnh kiểm chứng".
   const verifyRaw = flagValue(args, "--verify");
   const verifyCommand = verifyRaw !== null ? verifyRaw : undefined;
+  // Hàng đợi có tên tuỳ chọn (--queue, cải tiến 47): truyền thẳng
+  // xuống nhân — createJob kiểm dạng tên, nhân kiểm hàng đợi đã
+  // được khai báo trong cấu hình chưa; cả hai lỗi đều hiện rõ tại
+  // đây qua đường bắt lỗi của lệnh add ở dưới.
+  const queueRaw = flagValue(args, "--queue");
+  const queue = queueRaw !== null ? queueRaw : undefined;
   // Một việc chỉ mang MỘT kiểu lịch: chặn xung đột ngay tại CLI cho dễ
   // hiểu (createJob ở domain cũng chặn lại lần nữa cho mọi đường nạp).
   const scheduleFlags = [
@@ -628,8 +654,14 @@ async function cmdAdd(
       cronExpr,
       worktreeSource,
       verifyCommand,
+      queue,
     });
-    out(`Đã thêm việc ${job.id} [${job.status}] ${job.title}\n`);
+    // Nhắc tên hàng đợi trong thông điệp thành công chỉ khi việc
+    // vào hàng đợi có tên (cải tiến 47) — việc ở "default" giữ
+    // nguyên dòng thông báo như trước.
+    out(
+      `Đã thêm việc ${job.id} [${job.status}] ${job.title}${job.queue !== DEFAULT_QUEUE_NAME ? ` (hàng đợi "${job.queue}")` : ""}\n`,
+    );
     return 0;
   } catch (err) {
     out(`${err instanceof Error ? err.message : String(err)}\n`);
@@ -721,8 +753,12 @@ async function cmdList(
         : "";
     const arts =
       job.status === "done" ? `, ${job.artifacts.length} sản phẩm đầu ra` : "";
+    // Hàng đợi của việc (cải tiến 47): chỉ hiện khi khác hàng đợi
+    // mặc định — việc ở "default" giữ nguyên dòng list như trước.
+    const q =
+      job.queue !== DEFAULT_QUEUE_NAME ? `, hàng đợi: ${job.queue}` : "";
     out(
-      `${job.id}  [${job.status}]  (${job.kind}, cost ${job.cost}, ưu tiên ${job.priority}, đã thử lại ${job.attempts}/${job.maxRetries}${deps}${tmo}${recur}${wall}${wt}${arts})  ${job.title} :: ${job.commandLine}${extra}\n`,
+      `${job.id}  [${job.status}]  (${job.kind}, cost ${job.cost}, ưu tiên ${job.priority}, đã thử lại ${job.attempts}/${job.maxRetries}${q}${deps}${tmo}${recur}${wall}${wt}${arts})  ${job.title} :: ${job.commandLine}${extra}\n`,
     );
   }
   return 0;
@@ -1352,6 +1388,17 @@ async function cmdStatus(
   lines.push(
     `Hàng đợi: tổng ${report.total} việc — queued ${report.counts.queued}, running ${report.counts.running}, done ${report.counts.done}, failed ${report.counts.failed}, blocked ${report.counts.blocked}`,
   );
+  if (report.queues.length > 1) {
+    // Thống kê THEO HÀNG ĐỢI (cải tiến 47): chỉ hiện khi có từ
+    // hai hàng đợi trở lên — báo cáo một-hàng-đợi (mọi cấu hình
+    // trước cải tiến này) giữ nguyên như trước.
+    lines.push("Thống kê theo hàng đợi:");
+    for (const queue of report.queues) {
+      lines.push(
+        `  hàng đợi "${queue.name}": tổng ${queue.total} việc — queued ${queue.counts.queued}, running ${queue.counts.running}, done ${queue.counts.done}, failed ${queue.counts.failed}, blocked ${queue.counts.blocked} (trần mỗi chu kỳ: tối đa ${queue.maxJobsPerCycle} việc, ngân sách ${queue.budgetPerCycle})`,
+      );
+    }
+  }
   lines.push(
     `Cổng chính sách: tối đa ${report.policy.maxJobsPerCycle} việc/chu kỳ, ngân sách ${report.policy.budgetPerCycle}/chu kỳ, worker tối đa ${report.policy.workerTimeoutMs}ms, ${report.policy.forbiddenCount} mẫu lệnh cấm.`,
   );
@@ -1362,6 +1409,11 @@ async function cmdStatus(
   }
   for (const job of report.jobs) {
     lines.push(`[${job.status}] ${job.title} :: ${job.commandLine}`);
+    if (job.queue !== DEFAULT_QUEUE_NAME) {
+      // Hàng đợi của việc (cải tiến 47): chỉ hiện khi khác hàng
+      // đợi mặc định — việc ở "default" giữ nguyên như trước.
+      lines.push(`    hàng đợi: ${job.queue}`);
+    }
     if (job.status === "blocked") {
       lines.push(`    lý do chặn: ${job.blockedReason ?? ""}`);
     }

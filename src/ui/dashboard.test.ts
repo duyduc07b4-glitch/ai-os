@@ -1554,3 +1554,175 @@ describe("Bảng điều khiển — dòng thời gian tracing (cải tiến 33)
     expect(plain).not.toContain("Dòng thời gian lần chạy gần nhất");
   });
 });
+
+describe("Bảng điều khiển — nhiều hàng đợi (cải tiến 47)", () => {
+  const config47 = {
+    ...defaultPolicyConfig,
+    queues: {
+      batch: { maxJobsPerCycle: 1, budgetPerCycle: 100 },
+      urgent: { maxJobsPerCycle: 5, budgetPerCycle: 5 },
+    },
+  };
+
+  function makeQueueFixture(): Fixture {
+    const hasher = new StubHasher();
+    const store = new FakeJobStore();
+    const journal = new FakeJournal(hasher);
+    const stop = new FakeStopSignal();
+    const kernel = new Kernel({
+      store,
+      journal,
+      stopSignal: stop,
+      workers: { mock: new FakeWorker(), shell: new FakeWorker() },
+      clock: new FakeClock(),
+      idGen: new SeqIdGen(),
+      sleeper: { sleep: () => Promise.resolve() } satisfies Sleeper,
+      config: config47,
+    });
+    const deps: DashboardDeps = {
+      kernel,
+      journal,
+      hasher,
+      config: config47,
+      isStopped: () => stop.isStopped(),
+      engageStop: () => {
+        stop.stopped = true;
+        return Promise.resolve();
+      },
+      authToken: TEST_TOKEN,
+    };
+    return { deps, kernel, journal, stop };
+  }
+
+  it("buildStatusReport: mục queues liệt kê mọi hàng đợi đã biết theo thứ tự chuẩn, kèm số đếm + trần hiệu lực", () => {
+    const jobs = [
+      createJob({
+        id: "job-q-1",
+        title: "Việc lô",
+        kind: "shell",
+        commandLine: "echo lo",
+        cost: 1,
+        createdAt: "2026-11-28T00:00:00.000Z",
+        queue: "batch",
+      }),
+      createJob({
+        id: "job-q-2",
+        title: "Việc thường",
+        kind: "shell",
+        commandLine: "echo thuong",
+        cost: 1,
+        createdAt: "2026-11-28T00:01:00.000Z",
+      }),
+    ];
+    const report = buildStatusReport(jobs, [], false, config47);
+    expect(report.queues.map((q) => q.name)).toEqual([
+      "default",
+      "batch",
+      "urgent",
+    ]);
+    const batch = report.queues.find((q) => q.name === "batch");
+    expect(batch?.total).toBe(1);
+    expect(batch?.counts.queued).toBe(1);
+    expect(batch?.maxJobsPerCycle).toBe(1);
+    expect(batch?.budgetPerCycle).toBe(100);
+    const urgent = report.queues.find((q) => q.name === "urgent");
+    expect(urgent?.total).toBe(0);
+    // "default" chưa đặt trần riêng → trần hiệu lực là trần toàn cục:
+    const dflt = report.queues.find((q) => q.name === "default");
+    expect(dflt?.maxJobsPerCycle).toBe(config47.maxJobsPerCycle);
+    expect(dflt?.budgetPerCycle).toBe(config47.budgetPerCycle);
+  });
+
+  it("buildStatusReport không cấu hình hàng đợi: queues chỉ có \"default\" — tương thích ngược", () => {
+    const report = buildStatusReport([], [], false, defaultPolicyConfig);
+    expect(report.queues).toHaveLength(1);
+    expect(report.queues[0]?.name).toBe("default");
+    expect(report.queues[0]?.total).toBe(0);
+  });
+
+  it("trang (đầu-cuối qua nhân): cột Hàng đợi hiện tên hàng đợi của việc; mục thống kê theo hàng đợi hiện số + trần", async () => {
+    const fx = makeQueueFixture();
+    await fx.kernel.enqueue({
+      title: "Việc lô web",
+      kind: "mock",
+      commandLine: "echo lo",
+      queue: "batch",
+    });
+    await fx.kernel.enqueue({
+      title: "Việc thường web",
+      kind: "mock",
+      commandLine: "echo thuong",
+    });
+    const html = await fetchDashboardPage(fx.deps);
+    expect(html).toContain("<th>Hàng đợi</th>");
+    expect(html).toContain(
+      "<td>Việc lô web</td><td>queued</td><td>0</td><td>0/0</td><td>batch</td>",
+    );
+    expect(html).toContain(
+      "<td>Việc thường web</td><td>queued</td><td>0</td><td>0/0</td><td>default</td>",
+    );
+    expect(html).toContain("Số việc theo hàng đợi");
+    expect(html).toContain(
+      "<td>batch</td><td>1</td><td>0</td><td>0</td><td>0</td><td>0</td><td>1</td><td>tối đa 1 việc, ngân sách 100</td>",
+    );
+    expect(html).toContain(
+      "<td>urgent</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>tối đa 5 việc, ngân sách 5</td>",
+    );
+  });
+
+  it("trang một hàng đợi (cấu hình mặc định): cột Hàng đợi vẫn có nhưng KHÔNG có mục thống kê theo hàng đợi", async () => {
+    const fx = makeFixture();
+    await seedScenario(fx);
+    const html = await fetchDashboardPage(fx.deps);
+    expect(html).toContain("<th>Hàng đợi</th>");
+    expect(html).toContain(
+      "<td>Việc xong xuôi</td><td>done</td><td>5</td><td>0/0</td><td>default</td>",
+    );
+    expect(html).not.toContain("Số việc theo hàng đợi");
+  });
+
+  it("form thêm việc có ô hàng đợi; POST kèm queue vào đúng hàng đợi; queue chưa khai báo → 400 kèm lý do, không lọt việc", async () => {
+    const fx = makeQueueFixture();
+    const handle = await startDashboardServer(fx.deps, 0);
+    try {
+      const { cookie, csrf } = await login(handle.port);
+      const page = await httpRequest(handle.port, "GET", "/", {
+        headers: { cookie },
+      });
+      expect(page.body).toContain('name="queue"');
+
+      const add = await httpRequest(handle.port, "POST", "/actions/add", {
+        headers: { cookie },
+        body: new URLSearchParams({
+          csrf,
+          title: "Việc lô qua web",
+          cmd: "echo lo-web",
+          queue: "batch",
+        }).toString(),
+      });
+      expect(add.status).toBe(303);
+      const jobs = await fx.kernel.listJobs();
+      const added = jobs.find((j) => j.title === "Việc lô qua web");
+      expect(added?.queue).toBe("batch");
+
+      const addBad = await httpRequest(handle.port, "POST", "/actions/add", {
+        headers: { cookie },
+        body: new URLSearchParams({
+          csrf,
+          title: "Việc mồ côi qua web",
+          cmd: "echo mo-coi",
+          queue: "ghost",
+        }).toString(),
+      });
+      expect(addBad.status).toBe(400);
+      expect(addBad.body).toContain('hàng đợi "ghost" chưa được khai báo');
+      expect(
+        (await fx.kernel.listJobs()).some(
+          (j) => j.title === "Việc mồ côi qua web",
+        ),
+      ).toBe(false);
+    } finally {
+      await handle.close();
+    }
+  });
+});

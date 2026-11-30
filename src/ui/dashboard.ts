@@ -146,14 +146,42 @@ function renderControlsSection(controls: DashboardControls): string {
   <p><label>Tên việc <input type="text" name="title" required size="30"></label>
   <label>Lệnh shell <input type="text" name="cmd" required size="40"></label>
   <label>Lịch cron (tuỳ chọn) <input type="text" name="cron" size="24" placeholder="*/15 9-17 * * 1-5"></label>
+  <label>Hàng đợi (tuỳ chọn) <input type="text" name="queue" size="14" placeholder="default"></label>
   <button type="submit">Thêm việc</button></p>
   <p>Lịch cron để trống = việc một lần. Biểu thức cron 5 trường chuẩn theo giờ của máy chủ; sai dạng sẽ bị từ chối kèm lý do. Chú ý quy tắc OR kinh điển: cả ngày-trong-tháng và ngày-trong-tuần cùng bị giới hạn thì khớp một trong hai là chạy.</p>
+  <p>Hàng đợi để trống = hàng đợi mặc định "default". Hàng đợi có tên phải đã được khai báo trong cấu hình (khoá "queues") — chưa khai báo sẽ bị từ chối kèm lý do.</p>
 </form>
 <form method="post" action="/actions/stop">
   <input type="hidden" name="csrf" value="${csrf}">
   <p><button type="submit">Bật công tắc STOP (dừng nhận việc)</button>
   — việc thêm qua web vẫn qua cổng chính sách như qua CLI; lệnh cấm vẫn bị chặn.</p>
 </form>
+`;
+}
+
+/**
+ * Mục THỐNG KÊ THEO HÀNG ĐỢI trên bảng điều khiển (cải tiến 47):
+ * số việc theo trạng thái của TỪNG hàng đợi kèm trần mỗi chu kỳ
+ * hiệu lực của nó — cùng số liệu với mục "Thống kê theo hàng
+ * đợi" của lệnh `status`. Chỉ hiện khi có từ hai hàng đợi trở
+ * lên: trang một-hàng-đợi (mọi cấu hình trước cải tiến này) giữ
+ * nguyên như trước.
+ */
+function renderQueueStatsSection(report: StatusReport): string {
+  if (report.queues.length <= 1) {
+    return "";
+  }
+  const rows = report.queues
+    .map(
+      (queue) =>
+        `<tr><td>${escapeHtml(queue.name)}</td><td>${queue.counts.queued}</td><td>${queue.counts.running}</td><td>${queue.counts.done}</td><td>${queue.counts.failed}</td><td>${queue.counts.blocked}</td><td>${queue.total}</td><td>tối đa ${queue.maxJobsPerCycle} việc, ngân sách ${queue.budgetPerCycle}</td></tr>`,
+    )
+    .join("\n      ");
+  return `<h2>Số việc theo hàng đợi</h2>
+<table>
+  <tr><th>Hàng đợi</th><th>queued</th><th>running</th><th>done</th><th>failed</th><th>blocked</th><th>Tổng</th><th>Trần mỗi chu kỳ</th></tr>
+      ${rows}
+</table>
 `;
 }
 
@@ -515,7 +543,7 @@ export function renderDashboardPage(
     .slice(0, DASHBOARD_RECENT_JOBS);
   const jobRows =
     recentJobs.length === 0
-      ? `<tr><td colspan="${controls ? 7 : 6}">(hàng đợi trống)</td></tr>`
+      ? `<tr><td colspan="${controls ? 8 : 7}">(hàng đợi trống)</td></tr>`
       : recentJobs
           .map((job) => {
             // Dấu KIỂM CHỨNG (cải tiến 27): chỉ gắn khi lần chạy gần
@@ -530,6 +558,7 @@ export function renderDashboardPage(
             const base =
               `<tr><td>${escapeHtml(job.title)}</td><td>${job.status}${verifyMark}</td>` +
               `<td>${job.priority}</td><td>${job.attempts}/${job.maxRetries}</td>` +
+              `<td>${escapeHtml(job.queue)}</td>` +
               `<td>${escapeHtml(scheduleLabel(job))}</td>` +
               `<td>${escapeHtml(durationLabel(job, report.durations, report.verifications))}</td>`;
             return controls
@@ -591,10 +620,10 @@ ${gateLine}
       ${countRows}
 </table>
 <p>Tổng số việc: <strong>${report.total}</strong></p>
-
+${renderQueueStatsSection(report)}
 <h2>Việc gần nhất</h2>
 <table>
-  <tr><th>Tên việc</th><th>Trạng thái</th><th>Ưu tiên</th><th>Đã thử lại</th><th>Lịch</th><th>Thời lượng</th>${controls ? "<th>Hành động</th>" : ""}</tr>
+  <tr><th>Tên việc</th><th>Trạng thái</th><th>Ưu tiên</th><th>Đã thử lại</th><th>Hàng đợi</th><th>Lịch</th><th>Thời lượng</th>${controls ? "<th>Hành động</th>" : ""}</tr>
       ${jobRows}
 </table>
 ${renderJobOutputsSection(recentJobs, report.injections)}
@@ -916,12 +945,18 @@ async function handleRequest(
         // Biểu thức sai bị nhân (createJob) từ chối — bắt lỗi ở đây
         // để trả 400 kèm lý do rõ ràng thay vì lỗi 500 chung chung.
         const cronRaw = (form.get("cron") ?? "").trim();
+        // Ô hàng đợi tuỳ chọn (cải tiến 47): để trống = hàng đợi
+        // mặc định "default". Hàng đợi chưa khai báo trong cấu
+        // hình bị nhân từ chối ở cổng nạp — cùng đường bắt lỗi
+        // 400 kèm lý do như lịch cron ở trên.
+        const queueRaw = (form.get("queue") ?? "").trim();
         try {
           const job = await deps.kernel.enqueue({
             title,
             kind: "shell",
             commandLine: cmd,
             cronExpr: cronRaw !== "" ? cronRaw : undefined,
+            queue: queueRaw !== "" ? queueRaw : undefined,
           });
           await logDashboardAction(
             deps,
