@@ -31,16 +31,20 @@ export interface JobInjectionSummary {
 }
 
 /**
- * Tóm tắt THỜI LƯỢNG KIỂM CHỨNG của MỘT việc (cải tiến 41): số
- * lần bước kiểm chứng đã chạy, số lần đo được và tổng thời lượng
- * kiểm chứng đo được — rút từ sổ công sức tổng hợp
- * (domain/stats.ts, số liệu của cải tiến 34). Việc chỉ có mục
- * trong bản đồ `verifications` của StatusReport khi tổng đo
- * được KHÁC null — tức ít nhất một lần kiểm chứng thật sự đo
- * được; việc chưa từng kiểm chứng, hoặc kiểm chứng có chạy mà
- * không lần nào đo được, thì KHÔNG có mục — bề mặt hiển thị nhờ
- * vậy giữ nguyên như cũ, không hiện số giả cho bước không đo
- * được (đúng kỷ luật "không đo được ≠ 0" của cải tiến 34).
+ * Tóm tắt THỜI LƯỢNG KIỂM CHỨNG của MỘT việc (cải tiến 41, mở
+ * rộng ở cải tiến 45): số lần bước kiểm chứng đã chạy, số lần
+ * đo được và tổng thời lượng kiểm chứng đo được — rút từ sổ
+ * công sức tổng hợp (domain/stats.ts, số liệu của cải tiến 34).
+ * Việc có mục trong bản đồ `verifications` của StatusReport
+ * khi bước kiểm chứng đã CHẠY ít nhất một lần
+ * (verifiedRuns > 0) — kể cả khi không lần nào đo được (khi đó
+ * measuredVerifiedRuns = 0 và tổng là null): trang quản trị
+ * nhờ vậy phân biệt được "đã kiểm chứng nhưng chưa đo được
+ * thời lượng" với "chưa từng kiểm chứng" (việc chưa từng kiểm
+ * chứng thì KHÔNG có mục), đúng như lệnh `stats` đã phân biệt
+ * từ cải tiến 34. Tổng vẫn chỉ cộng các lần đo được — không
+ * hiện số giả cho bước không đo được (đúng kỷ luật "không đo
+ * được ≠ 0" của cải tiến 34).
  */
 export interface JobVerifySummary {
   verifiedRuns: number;
@@ -72,11 +76,13 @@ export interface StatusReport {
   /**
    * Thời lượng kiểm chứng theo việc (jobId → tóm tắt) cho đoạn
    * "kiểm chứng" nối vào cột Thời lượng trên dashboard (cải tiến
-   * 41); chỉ có khi nơi gọi truyền sổ công sức vào như durations,
-   * và chỉ chứa việc có ít nhất một lần kiểm chứng ĐO ĐƯỢC (xem
-   * JobVerifySummary). Mọi khoá của bản đồ này đều là khoá của
-   * `durations` — việc có kiểm chứng đo được thì chắc chắn có sổ
-   * lần chạy.
+   * 41, mở rộng ở cải tiến 45); chỉ có khi nơi gọi truyền sổ
+   * công sức vào như durations, và chứa mọi việc có bước kiểm
+   * chứng đã chạy ít nhất một lần — việc có lần đo được hiện
+   * tổng thời lượng, việc chưa lần nào đo được hiện số lần kèm
+   * ghi chú chưa đo được (xem JobVerifySummary). Mọi khoá của
+   * bản đồ này đều là khoá của `durations` — việc có kiểm
+   * chứng thì chắc chắn có sổ lần chạy.
    */
   verifications?: Record<string, JobVerifySummary>;
   policy: {
@@ -130,7 +136,7 @@ export function buildStatusReport(
       ? undefined
       : Object.fromEntries(
           runStats.jobs
-            .filter((stats) => stats.totalVerifyDurationMs !== null)
+            .filter((stats) => stats.verifiedRuns > 0)
             .map((stats) => [
               stats.jobId,
               {
