@@ -7,6 +7,7 @@ import { Kernel } from "./domain/kernel.js";
 import { defaultPolicyConfig, type PolicyConfig } from "./domain/policy.js";
 import {
   AgentWorker,
+  type AgentKeyProxyConfig,
   type AgentWorkerConfig,
 } from "./infra/agentWorker.js";
 import { ConfigFileError, readConfigFile } from "./infra/configFile.js";
@@ -49,6 +50,13 @@ interface OsConfigFile extends Partial<PolicyConfig> {
     command?: unknown;
     args?: unknown;
     envPassthrough?: unknown;
+    keyProxy?: {
+      enabled?: unknown;
+      upstream?: unknown;
+      keyEnv?: unknown;
+      urlEnv?: unknown;
+      port?: unknown;
+    };
   };
   /** Công tắc mạng RIÊNG cho việc agent (mặc định false) — xem LoadedConfig.agentAllowNetwork. */
   agentAllowNetwork?: unknown;
@@ -142,6 +150,99 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
     }
     envPassthrough = agentWorker.envPassthrough as string[];
   }
+  // Proxy giấu khoá của agentWorker (cải tiến 26): công tắc AN TOÀN
+  // dạng opt-in — mặc định TẮT và khi tắt thì không gắn gì vào cấu
+  // hình agent (hành vi đúng như trước). Khi chủ bật tường minh,
+  // mọi trường của nó phải đúng dạng: đây là cơ chế quyết định
+  // khoá API đi đường nào, hiểu nhầm một trường là agent gọi sai
+  // upstream hoặc khoá đi sai đường trong im lặng — cùng kỷ luật
+  // dừng khởi động như agentAllowNetwork/outputFilter ở trên.
+  let keyProxy: AgentKeyProxyConfig | undefined;
+  if (agentWorker && agentWorker.keyProxy !== undefined) {
+    const rawProxy = agentWorker.keyProxy;
+    if (
+      typeof rawProxy !== "object" ||
+      rawProxy === null ||
+      Array.isArray(rawProxy)
+    ) {
+      throw new ConfigFileError(
+        `File cấu hình ${configPath}: trường "agentWorker.keyProxy" phải là một object ({ ... }) — giá trị hiện tại: ${JSON.stringify(rawProxy)}. Sửa file rồi chạy lại.`,
+      );
+    }
+    if (
+      rawProxy.enabled !== undefined &&
+      typeof rawProxy.enabled !== "boolean"
+    ) {
+      throw new ConfigFileError(
+        `File cấu hình ${configPath}: trường "agentWorker.keyProxy.enabled" phải là boolean (true/false) — giá trị hiện tại: ${JSON.stringify(rawProxy.enabled)}. Sửa file rồi chạy lại.`,
+      );
+    }
+    if (rawProxy.enabled === true) {
+      let upstreamValid = false;
+      if (
+        typeof rawProxy.upstream === "string" &&
+        rawProxy.upstream.length > 0
+      ) {
+        try {
+          const parsedUpstream = new URL(rawProxy.upstream);
+          upstreamValid =
+            parsedUpstream.protocol === "http:" ||
+            parsedUpstream.protocol === "https:";
+        } catch {
+          upstreamValid = false;
+        }
+      }
+      if (!upstreamValid) {
+        throw new ConfigFileError(
+          `File cấu hình ${configPath}: trường "agentWorker.keyProxy.upstream" phải là một URL http/https đầy đủ của API agent (ví dụ "https://api.openai.com") — giá trị hiện tại: ${JSON.stringify(rawProxy.upstream)}. Sửa file rồi chạy lại.`,
+        );
+      }
+      if (
+        typeof rawProxy.keyEnv !== "string" ||
+        !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawProxy.keyEnv)
+      ) {
+        throw new ConfigFileError(
+          `File cấu hình ${configPath}: trường "agentWorker.keyProxy.keyEnv" phải là một TÊN biến môi trường hợp lệ chứa khoá API (chỉ tên biến — giá trị khoá không bao giờ nằm trong file này) — giá trị hiện tại: ${JSON.stringify(rawProxy.keyEnv)}. Sửa file rồi chạy lại.`,
+        );
+      }
+      // Biến URL cho agent đọc: mặc định là biến bộ chuyển đóng gói
+      // sẵn (adapters/openai-agent.mjs) vẫn đọc; chủ đổi được cho
+      // agent CLI khác. Tên sai dạng là lỗi dừng ngay như keyEnv.
+      let urlEnv = "AIOS_AGENT_API_URL";
+      if (rawProxy.urlEnv !== undefined) {
+        if (
+          typeof rawProxy.urlEnv !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawProxy.urlEnv)
+        ) {
+          throw new ConfigFileError(
+            `File cấu hình ${configPath}: trường "agentWorker.keyProxy.urlEnv" phải là một TÊN biến môi trường hợp lệ — giá trị hiện tại: ${JSON.stringify(rawProxy.urlEnv)}. Sửa file rồi chạy lại.`,
+          );
+        }
+        urlEnv = rawProxy.urlEnv;
+      }
+      let proxyPort = 0;
+      if (rawProxy.port !== undefined) {
+        if (
+          typeof rawProxy.port !== "number" ||
+          !Number.isInteger(rawProxy.port) ||
+          rawProxy.port < 0 ||
+          rawProxy.port > 65535
+        ) {
+          throw new ConfigFileError(
+            `File cấu hình ${configPath}: trường "agentWorker.keyProxy.port" phải là một số nguyên từ 0 tới 65535 (0 = hệ điều hành chọn cổng trống theo lần chạy) — giá trị hiện tại: ${JSON.stringify(rawProxy.port)}. Sửa file rồi chạy lại.`,
+          );
+        }
+        proxyPort = rawProxy.port;
+      }
+      keyProxy = {
+        enabled: true,
+        upstream: rawProxy.upstream as string,
+        keyEnv: rawProxy.keyEnv,
+        urlEnv,
+        port: proxyPort,
+      };
+    }
+  }
   const agentConfig: AgentWorkerConfig | null =
     agentWorker && typeof agentWorker.command === "string"
       ? {
@@ -152,6 +253,7 @@ async function loadConfig(dataDir: string): Promise<LoadedConfig> {
               )
             : [],
           ...(envPassthrough.length > 0 ? { envPassthrough } : {}),
+          ...(keyProxy ? { keyProxy } : {}),
         }
       : null;
   const policy: PolicyConfig = { ...defaultPolicyConfig, ...policyOverrides };
