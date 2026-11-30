@@ -488,16 +488,21 @@ export interface RunMetrics {
  * phép ước lượng nào. Mọi trường đều tuỳ chọn riêng lẻ: biết model
  * mà không biết token (hoặc ngược lại) vẫn báo phần mình biết.
  *
- * THỰC TRẠNG TRUNG THỰC: chưa worker nào trong infra hiện tại điền
- * trường này — worker agent chạy lệnh agent ngoài như một tiến
- * trình con mà stdout/stderr của nó được GỘP thành đầu ra của việc
- * (đầu ra đó còn là nguyên liệu cho ngữ cảnh phụ thuộc + thu hoạch
- * bộ nhớ), nên không có kênh phụ sạch để adapter đóng gói sẵn
- * (adapters/openai-agent.mjs) chuyển số usage về: adapter NHẬN
- * được `usage` từ API nhưng hiện THẢ nó đi, chỉ in nội dung trả
- * lời. Hệ quả: span của các lần chạy hôm nay KHÔNG có thuộc tính
- * token — thuộc tính chỉ xuất hiện khi một worker tương lai báo
- * qua trường này. Ghi rõ ở README (mục Tracing) + CHANGELOG.
+ * THỰC TRẠNG (cải tiến 30): worker agent (infra/agentWorker.ts)
+ * ĐIỀN trường này qua KÊNH PHỤ FILE — stdout/stderr của lệnh agent
+ * được gộp thành đầu ra của việc (đầu ra đó còn là nguyên liệu cho
+ * ngữ cảnh phụ thuộc + thu hoạch bộ nhớ) nên không đi qua đó được.
+ * Worker đặt biến môi trường AIOS_USAGE_FILE trỏ vào thư mục làm
+ * việc của lần chạy; adapter đóng gói (adapters/openai-agent.mjs)
+ * ghi vào đó một JSON nhỏ {model, inputTokens, outputTokens} lấy
+ * từ trường `usage` của phản hồi API (prompt_tokens/
+ * completion_tokens); worker đọc lại sau khi lần chạy kết thúc,
+ * validate chặt, điền vào đây rồi xoá file. Giá trị của biến chỉ
+ * là TÊN FILE hiểu theo thư mục làm việc của lần chạy — dạng duy
+ * nhất đúng ở mọi backend sandbox (đường dẫn tuyệt đối phía máy
+ * chủ không tồn tại trong jail/Docker/microVM, nơi thư mục việc
+ * nằm ở /work). Lệnh agent tuỳ biến không ghi file thì usage
+ * vắng như trước (xem ghi chú ở infra/agentWorker.ts).
  */
 export interface WorkerUsage {
   /** Tên model đã thật sự trả lời (ví dụ do adapter đọc từ cấu hình/phản hồi); null/không có = không biết. */

@@ -33,12 +33,14 @@
 //   WorkerResult.usage — nhân không đoán model từ dòng lệnh.
 // - gen_ai.usage.input_tokens / gen_ai.usage.output_tokens:
 //   CHỈ khi worker tự báo số token qua WorkerResult.usage.
-//   THỰC TRẠNG: chưa worker nào trong infra báo về (adapter
-//   đóng gói nhận `usage` từ API nhưng thả đi — stdout/stderr
-//   của lệnh agent được gộp thành đầu ra của việc nên không có
-//   kênh phụ sạch), nên hai thuộc tính này hiện VẮNG trong mọi
-//   span thật — span nói "không đo được" bằng sự vắng mặt, nhân
-//   KHÔNG bao giờ ước lượng token từ độ dài văn bản.
+//   Từ cải tiến 30, worker agent báo thật qua kênh phụ file
+//   AIOS_USAGE_FILE (adapter đóng gói ghi {model, inputTokens,
+//   outputTokens} từ trường `usage` của phản hồi API — xem
+//   infra/agentWorker.ts); lần chạy nào không có nguồn báo (lệnh
+//   agent tuỳ biến không ghi file, agent tự đổi thư mục làm việc
+//   trước khi ghi) thì hai thuộc tính này VẮNG — span nói "không
+//   đo được" bằng sự vắng mặt, nhân KHÔNG bao giờ ước lượng
+//   token từ độ dài văn bản.
 // - ai_os.job.id / ai_os.job.kind: việc nào, loại gì (khoá
 //   riêng của ai-os cho phần không thuộc quy ước GenAI).
 // - ai_os.prompt.chars / ai_os.output.chars: ĐỘ DÀI KÝ TỰ của
