@@ -46,7 +46,7 @@ Lệnh:
       [--priority <n>] [--retries <n>] [--timeout <giây>]
       [--after <jobId>]... [--every <khoảng> | --at <thời điểm> | --daily <HH:MM>
       | --weekly <thứ> <HH:MM> | --monthly <ngày> <HH:MM>]
-      [--worktree <thư-mục-nguồn>]
+      [--worktree <thư-mục-nguồn>] [--verify "<lệnh kiểm chứng>"]
                                   Thêm một việc vào hàng đợi (priority càng
                                   lớn càng chạy trước; retries = số lần thử
                                   lại tối đa khi thất bại; --timeout <giây> =
@@ -110,7 +110,20 @@ Lệnh:
                                   apply-worktree (xem dưới). Nguồn quá
                                   200MB, không tồn tại, hoặc là thư mục hệ
                                   thống/thư mục dữ liệu của OS/thư mục nhà
-                                  thì việc bị từ chối rõ ràng
+                                  thì việc bị từ chối rõ ràng.
+                                  --verify "<lệnh kiểm chứng>" đặt BƯỚC
+                                  KIỂM CHỨNG cho việc: mỗi lần chạy THÀNH
+                                  CÔNG, OS chạy thêm lệnh này trong thư
+                                  mục riêng của việc (đầu ra của việc
+                                  được đưa qua stdin của lệnh kiểm
+                                  chứng); lệnh thoát 0 mới tính là done,
+                                  thoát khác 0 hoặc quá trần thời gian
+                                  thì lần chạy tính là FAILED (sự kiện
+                                  job.verify_failed) và được thử lại như
+                                  thất bại thường — lần thử lại chạy lại
+                                  cả việc lẫn lệnh kiểm chứng. Cổng chính
+                                  sách soi lệnh kiểm chứng bằng đúng danh
+                                  sách cấm như dòng lệnh chính
   add --title "<tên>" --kind agent --prompt "<prompt>" [các tuỳ chọn như trên]
                                   Việc agent: prompt được truyền qua stdin cho
                                   lệnh agent ngoài đã cấu hình trong config.json
@@ -441,6 +454,10 @@ async function cmdAdd(
   // vào thư mục chạy của bất kỳ tiến trình nào khác.
   const worktreeSource =
     worktreeRaw !== null ? resolve(worktreeRaw) : undefined;
+  // Lệnh kiểm chứng tuỳ chọn (--verify): truyền thẳng xuống nhân;
+  // createJob chuẩn hoá chuỗi rỗng thành "không có lệnh kiểm chứng".
+  const verifyRaw = flagValue(args, "--verify");
+  const verifyCommand = verifyRaw !== null ? verifyRaw : undefined;
   // Một việc chỉ mang MỘT kiểu lịch: chặn xung đột ngay tại CLI cho dễ
   // hiểu (createJob ở domain cũng chặn lại lần nữa cho mọi đường nạp).
   const scheduleFlags = [
@@ -474,6 +491,7 @@ async function cmdAdd(
       monthlyDay,
       monthlyAt,
       worktreeSource,
+      verifyCommand,
     });
     out(`Đã thêm việc ${job.id} [${job.status}] ${job.title}\n`);
     return 0;
@@ -935,6 +953,17 @@ async function cmdStatus(
       lines.push(`    đầu ra cho agent (đã lọc): ${firstLine.slice(0, 120)}`);
       lines.push(
         `    (bản cho agent tiết kiệm ${rawBytes - agentBytes} byte so với bản thô: ${rawBytes} → ${agentBytes} byte)`,
+      );
+    }
+    if (job.verified !== null) {
+      // Kết quả KIỂM CHỨNG của lần chạy gần nhất (cải tiến 27): chỉ
+      // hiện khi lần chạy gần nhất thật sự qua bước kiểm chứng —
+      // việc không đặt lệnh kiểm chứng thì verified luôn null và
+      // báo cáo giữ nguyên như trước.
+      lines.push(
+        job.verified
+          ? "    kiểm chứng: ĐẠT (lệnh kiểm chứng thoát 0)"
+          : "    kiểm chứng: TRƯỢT (lần chạy gần nhất tính là thất bại vì kiểm chứng — chi tiết ở sự kiện job.verify_failed)",
       );
     }
   }

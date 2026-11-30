@@ -14,6 +14,7 @@ import type {
   Sleeper,
   StopSignal,
   WorkerResult,
+  WorkerRunInput,
   WorkerRunner,
   WorktreeApplier,
 } from "../domain/ports.js";
@@ -596,5 +597,137 @@ describe("CLI — lệnh status hiện bản đầu ra đã lọc cho agent (c�
     expect(code).toBe(0);
     expect(run.text()).toContain("đầu ra:");
     expect(run.text()).not.toContain("đầu ra cho agent");
+  });
+});
+
+describe("CLI — bước kiểm chứng: add --verify + dòng trạng thái ở status (cải tiến 27)", () => {
+  // Worker việc giả: luôn thành công. Bộ chạy kiểm chứng giả: đạt
+  // trừ khi lệnh kiểm chứng chứa chữ "truot" thì trượt (thoát 1).
+  class PassWorker implements WorkerRunner {
+    async run(job: Job): Promise<WorkerResult> {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: `cli-fake: đã chạy "${job.commandLine}".`,
+      };
+    }
+  }
+  class ScriptedVerifyWorker implements WorkerRunner {
+    async run(job: Job, input?: WorkerRunInput): Promise<WorkerResult> {
+      void input;
+      return job.commandLine.includes("truot")
+        ? { ok: false, exitCode: 1, output: "cli-verify: trượt." }
+        : { ok: true, exitCode: 0, output: "cli-verify: đạt." };
+    }
+  }
+
+  function makeVerifyDeps(journal: MemJournal): CliDeps {
+    let counter = 0;
+    const idGen: IdGen = { next: () => `job-${(counter += 1)}` };
+    const stop: StopSignal = { isStopped: async () => false };
+    const worker = new PassWorker();
+    const kernel = new Kernel({
+      store: new MemStore(),
+      journal,
+      stopSignal: stop,
+      workers: { shell: worker, mock: worker },
+      verifyWorker: new ScriptedVerifyWorker(),
+      clock: fixedClock,
+      idGen,
+      sleeper: noSleep,
+      config: defaultPolicyConfig,
+    });
+    const hasher: Hasher = { sha256: (text: string) => `h-${text.length}` };
+    return {
+      kernel,
+      journal,
+      hasher,
+      config: defaultPolicyConfig,
+      isStopped: async () => false,
+      engageStop: async () => {},
+      releaseStop: async () => {},
+      dashboardToken: null,
+    };
+  }
+
+  it("add --verify lưu lệnh kiểm chứng; status hiện ĐẠT cho việc đạt và TRƯỢT cho việc trượt", async () => {
+    const journal = new MemJournal();
+    const deps = makeVerifyDeps(journal);
+    const sink = collect();
+    expect(
+      await runCli(
+        [
+          "add",
+          "--title",
+          "Việc CLI kiểm chứng đạt",
+          "--kind",
+          "shell",
+          "--cmd",
+          "tao du lieu gia",
+          "--verify",
+          "grep -q ok",
+        ],
+        deps,
+        sink.out,
+      ),
+    ).toBe(0);
+    expect(
+      await runCli(
+        [
+          "add",
+          "--title",
+          "Việc CLI kiểm chứng trượt",
+          "--kind",
+          "shell",
+          "--cmd",
+          "tao du lieu gia",
+          "--verify",
+          "lenh-truot",
+        ],
+        deps,
+        sink.out,
+      ),
+    ).toBe(0);
+
+    const jobs = await deps.kernel.listJobs();
+    expect(jobs[0]?.verifyCommand).toBe("grep -q ok");
+    expect(jobs[1]?.verifyCommand).toBe("lenh-truot");
+
+    const runSink = collect();
+    expect(await runCli(["run", "--cycles", "3"], deps, runSink.out)).toBe(0);
+    const after = await deps.kernel.listJobs();
+    expect(after[0]?.status).toBe("done");
+    expect(after[0]?.verified).toBe(true);
+    expect(after[1]?.status).toBe("failed");
+    expect(after[1]?.verified).toBe(false);
+
+    const statusSink = collect();
+    expect(await runCli(["status"], deps, statusSink.out)).toBe(0);
+    expect(statusSink.text()).toContain("kiểm chứng: ĐẠT");
+    expect(statusSink.text()).toContain("kiểm chứng: TRƯỢT");
+  });
+
+  it("việc không đặt --verify: status không hiện dòng kiểm chứng nào", async () => {
+    const journal = new MemJournal();
+    const deps = makeVerifyDeps(journal);
+    const sink = collect();
+    await runCli(
+      [
+        "add",
+        "--title",
+        "Việc CLI thường",
+        "--kind",
+        "shell",
+        "--cmd",
+        "date",
+      ],
+      deps,
+      sink.out,
+    );
+    const runSink = collect();
+    await runCli(["run", "--cycles", "1"], deps, runSink.out);
+    const statusSink = collect();
+    await runCli(["status"], deps, statusSink.out);
+    expect(statusSink.text()).not.toContain("kiểm chứng:");
   });
 });

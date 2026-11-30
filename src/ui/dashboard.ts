@@ -298,8 +298,17 @@ export function renderDashboardPage(
       ? `<tr><td colspan="${controls ? 7 : 6}">(hàng đợi trống)</td></tr>`
       : recentJobs
           .map((job) => {
+            // Dấu KIỂM CHỨNG (cải tiến 27): chỉ gắn khi lần chạy gần
+            // nhất thật sự qua bước kiểm chứng (verified khác null) —
+            // việc không đặt lệnh kiểm chứng hiện nguyên như trước.
+            const verifyMark =
+              job.verified === null
+                ? ""
+                : job.verified
+                  ? ' <span title="Lệnh kiểm chứng của lần chạy gần nhất đạt (thoát 0)">✓ kiểm chứng</span>'
+                  : ' <span title="Lệnh kiểm chứng của lần chạy gần nhất trượt — lần chạy tính là thất bại">✗ kiểm chứng</span>';
             const base =
-              `<tr><td>${escapeHtml(job.title)}</td><td>${job.status}</td>` +
+              `<tr><td>${escapeHtml(job.title)}</td><td>${job.status}${verifyMark}</td>` +
               `<td>${job.priority}</td><td>${job.attempts}/${job.maxRetries}</td>` +
               `<td>${escapeHtml(scheduleLabel(job))}</td>` +
               `<td>${escapeHtml(durationLabel(job, report.durations))}</td>`;
